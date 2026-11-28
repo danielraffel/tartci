@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import testing_support  # noqa: E402
 import io
+import json
 import os
 import pathlib
 import shutil
@@ -472,16 +473,22 @@ class MainReport(unittest.TestCase):
 
 
 class ShippedProfilesTest(unittest.TestCase):
-    def test_no_shipped_profile_enables_it(self):
+    def test_only_m3_and_m5studio_enable_it(self):
         profiles = pathlib.Path(__file__).resolve().parent.parent / "profiles"
         files = sorted(profiles.glob("*.toml"))
         self.assertTrue(files)
+        enabled = {}
         for f in files:
             for line in f.read_text().splitlines():
-                self.assertFalse(
-                    line.strip().startswith(wo.ROOTS_KEY),
-                    f"{f.name} enables the worktree-output reaper",
-                )
+                if line.strip().startswith(wo.ROOTS_KEY):
+                    enabled[f.name] = line.split("=", 1)[1].strip()
+        self.assertEqual(
+            sorted(enabled), ["m3-macos-fleet.toml", "m5studio-macos-fleet.toml"]
+        )
+        for name, value in enabled.items():
+            roots = json.loads(value)
+            self.assertEqual(len(roots), 1, name)
+            self.assertTrue(roots[0].endswith("/agent-worktrees"), name)
 
 
 if __name__ == "__main__":
