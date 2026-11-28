@@ -523,7 +523,7 @@ class ProfileTests(unittest.TestCase):
         for drop in ("refresh_after_every_serve = true\n",):
             self.assertIn(drop, body)
             body = body.replace(drop, "", 1)
-        body = body.replace("forced_discoveries_per_hour = 8\n", "forced_discoveries_per_hour = 13\n")
+        body = body.replace("forced_discoveries_per_hour = 8\n", "forced_discoveries_per_hour = 9\n")
         data = self.load(body)
         seen = 0
         for plist in fleet.rendered_plists(data).values():
@@ -532,7 +532,7 @@ class ProfileTests(unittest.TestCase):
                 seen += 1
                 self.assertEqual(env["TARTCI_PR_CLASS_YIELD"], "1")
                 self.assertNotIn("TARTCI_REFRESH_AFTER_EVERY_SERVE", env)
-                self.assertEqual(env["TARTCI_QUEUE_FORCED_DISCOVERIES_PER_HOUR"], "13")
+                self.assertEqual(env["TARTCI_QUEUE_FORCED_DISCOVERIES_PER_HOUR"], "9")
         self.assertGreaterEqual(seen, 1)
 
     def test_a_minimum_queue_age_or_a_missing_budget_share_is_refused(self) -> None:
