@@ -200,7 +200,7 @@ class StalenessTests(unittest.TestCase):
     def test_backoff_heartbeat_after_run_one(self) -> None:
         source = (ROOT / "providers/tart-macos/runner.sh").read_text()
         self.assertIn('if [ "$run_rc" = 0 ]; then heartbeat loop; else heartbeat backoff; '
-                      'sleep "$POLL"; fi', source)
+                      'sleep "$(tartci_guest_proxy_backoff_secs "$POLL")"; fi', source)
         self.assertIn("backoff", lane_busy.IDLE_PHASES)
         self.assertIn("admission-precheck", lane_busy.IDLE_PHASES)
 

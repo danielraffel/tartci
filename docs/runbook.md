@@ -2852,7 +2852,7 @@ lane is busy when any of these hold:
   takes its lease and clones BEFORE `tart run` exists, so this is the only
   signal during the clone;
 - its fresh heartbeat (`$TARTCI_STATE_DIR/<runner>.state.json`) names a phase
-  past waiting: `booting`, `ensuring-runner`,
+  past waiting: `booting`, `guest-proxy-probe`, `ensuring-runner`,
   `aqua-preflight`, `chrome-preflight`, `admission-check`,
   `admission-deferred`, `admission-error`, `minting-jit`, `idle-wait`,
   `idle-retarget-check`, `job-running`, `cancel-pending-terminal`. The
