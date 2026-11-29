@@ -49,7 +49,9 @@ class RunnerRotationTests(unittest.TestCase):
     def rotate(self, cap: int) -> None:
         source = RUNNER.read_text()
         script = "\n".join([
-            "set -u", "RUNNER_NAME=lane-01",
+            # runner.sh runs under these flags; a test under `set -u` alone
+            # missed a missing log killing every fresh lane.
+            "set -euo pipefail", "RUNNER_NAME=lane-01",
             f"EVENT_LOG_MAX_BYTES={cap}",
             _function(source, "json_sanitize"),
             _function(source, "event"),
@@ -67,6 +69,13 @@ class RunnerRotationTests(unittest.TestCase):
         rows = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertEqual([r["event"] for r in rows], ["event_log_rotated"])
         self.assertEqual(rows[0]["fields"]["bytes"], 400)
+
+    def test_a_lane_with_no_log_yet_survives(self) -> None:
+        # A new lane rotates before its first event; m3's vellum-gate-pr
+        # exited 1 on this about 1,800 times on 2026-11-29.
+        self.assertFalse(self.log.exists())
+        self.rotate(cap=200)
+        self.assertFalse(Path(f"{self.log}.1").exists())
 
     def test_a_log_under_the_cap_is_left_alone(self) -> None:
         self.log.write_text("old\n" * 10)
