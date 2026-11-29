@@ -3016,9 +3016,14 @@ def served_by_blind_lanes_only(cfg: Config, me: str, jobs: list[dict]
     idle: list[dict] = []
     lanes: set[str] = set()
     for job in jobs:
-        serving = {str(reg.get("lane")) for reg in regs if reg.get("lane")
-                   and gate_job_demand.serving_hosts(job, str(job.get("repo") or ""),
-                                                     str(job.get("workflow") or ""), [reg])}
+        regs_for_job = [reg for reg in regs
+                        if gate_job_demand.serving_hosts(job, str(job.get("repo") or ""),
+                                                         str(job.get("workflow") or ""), [reg])]
+        # A registration that names no lane may be served by a lane that sees:
+        # the job counts.
+        if any(not reg.get("lane") for reg in regs_for_job):
+            continue
+        serving = {str(reg["lane"]) for reg in regs_for_job}
         if serving and serving <= blind:
             idle.append(job)
             lanes.update(serving)
@@ -6154,10 +6159,42 @@ def _rollback_terminal_message(reason: str, previous: str) -> str:
 
 
 SCAN_ARGS_TIMEOUT_SECONDS = 60
+# What System.run returns when it could not run the command to the end: no
+# interpreter (OSError) or the timeout. Neither says the arguments are bad.
+SCAN_ARGS_NOT_RUN = frozenset({127, EXIT_TIMED_OUT})
 
 
-def scan_arg_problems(cfg: Config, sys_: System) -> tuple[list[str], str]:
-    """(lanes whose queue scan refuses its own arguments, what was checked).
+@dataclasses.dataclass
+class ScanArgs:
+    """scan_arg_problems' reading.
+
+    refused: lanes whose scan refuses its arguments (exit 2, or a crash with a
+    traceback), deterministic, so the generation is rolled back. unchecked:
+    commands that did not run to an answer twice (spawn failure, 127, or the
+    timeout); recorded as a failed receipt step, never a rollback by itself.
+    """
+    refused: list[str]
+    note: str
+    unchecked: list[str] = dataclasses.field(default_factory=list)
+
+
+def _run_twice(sys_: System, argv: list[str], **kwargs: Any) -> Result:
+    """Run `argv`, and once more when it did not run to an answer."""
+    result = sys_.run(argv, **kwargs)
+    if result.rc in SCAN_ARGS_NOT_RUN:
+        result = sys_.run(argv, **kwargs)
+    return result
+
+
+def _refuses(result: Result) -> bool:
+    """queue_scan.py --check-args exits 2 on a refusal; a crash in parsing is
+    a Python traceback (exit 1). Anything else is not an answer."""
+    return result.rc == 2 or (result.rc == 1 and "Traceback (most recent call last)" in
+                              (result.err or "") + (result.out or ""))
+
+
+def scan_arg_problems(cfg: Config, sys_: System) -> ScanArgs:
+    """Whether every lane's queue scan accepts its own arguments.
 
     Each lane's scan command, as runner.sh builds it from the lane's rendered
     environment, is run through the installed generation's
@@ -6169,7 +6206,8 @@ def scan_arg_problems(cfg: Config, sys_: System) -> tuple[list[str], str]:
 
     A generation whose queue_scan.py has no --check-args (a rollback to one
     older than the flag) or a receipt without a support root is not checked:
-    that is said, and is not a failure.
+    that is said, and is not a failure. Neither is a command that could not
+    be run to an answer (ScanArgs.unchecked).
     """
     import plistlib  # noqa: PLC0415
     import queue_scan  # noqa: PLC0415 - sibling module; mirrors runner.sh's scan arguments
@@ -6177,27 +6215,31 @@ def scan_arg_problems(cfg: Config, sys_: System) -> tuple[list[str], str]:
     support = receipt.get("support") if isinstance(receipt.get("support"), dict) else {}
     root = support.get("root")
     if not isinstance(root, str) or not root:
-        return [], "not checked: the install receipt names no support root"
+        return ScanArgs([], "not checked: the install receipt names no support root")
     scanner = Path(root) / "scripts" / "queue_scan.py"
     try:
         supported = '"--check-args"' in scanner.read_text(errors="replace")
     except OSError as exc:
-        return [f"{scanner} is unreadable: {exc}"], ""
+        return ScanArgs([f"{scanner} is unreadable: {exc}"], "")
     if not supported:
-        return [], f"not checked: {scanner} has no --check-args"
+        return ScanArgs([], f"not checked: {scanner} has no --check-args")
     python = installed_lane_python(cfg.home) or "python3"
     rendered = cfg.state_dir / "verify-scan-render"
     shutil.rmtree(rendered, ignore_errors=True)
-    result = sys_.run([python, "scripts/macos_fleet_lanes.py", "render", str(cfg.installed_profile),
-                       "--output", str(rendered)], cwd=root,
-                      env={"TARTCI_RENDER_PYTHON": python} if python.startswith("/") else None,
-                      timeout=SCAN_ARGS_TIMEOUT_SECONDS)
+    result = _run_twice(sys_, [python, "scripts/macos_fleet_lanes.py", "render",
+                               str(cfg.installed_profile), "--output", str(rendered)], cwd=root,
+                        env={"TARTCI_RENDER_PYTHON": python} if python.startswith("/") else None,
+                        timeout=SCAN_ARGS_TIMEOUT_SECONDS)
+    if result.rc in SCAN_ARGS_NOT_RUN:
+        return ScanArgs([], "", [f"the profile render did not run (exit {result.rc}): "
+                                 f"{result.text.strip()[-300:]}"])
     if result.rc != 0:
-        return [f"the installed profile does not render: {result.text.strip()[-300:]}"], ""
+        return ScanArgs([f"the installed profile does not render: {result.text.strip()[-300:]}"], "")
     plists = sorted(rendered.glob("*.plist"))
     if not plists:
-        return ["the installed profile rendered no lane"], ""
+        return ScanArgs(["the installed profile rendered no lane"], "")
     problems: list[str] = []
+    unchecked: list[str] = []
     checked = 0
     for plist in plists:
         try:
@@ -6212,16 +6254,23 @@ def scan_arg_problems(cfg: Config, sys_: System) -> tuple[list[str], str]:
             if tuple(argv) in seen:
                 continue
             seen.add(tuple(argv))
-            check = sys_.run(["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in sorted(env.items())),
-                              env.get("TARTCI_PYTHON") or python, "scripts/queue_scan.py",
-                              "--check-args", *argv],
-                             cwd=root, timeout=SCAN_ARGS_TIMEOUT_SECONDS)
-            checked += 1
-            if check.rc != 0:
+            check = _run_twice(sys_, ["/usr/bin/env", "-i",
+                                      *(f"{k}={v}" for k, v in sorted(env.items())),
+                                      env.get("TARTCI_PYTHON") or python, "scripts/queue_scan.py",
+                                      "--check-args", *argv],
+                               cwd=root, timeout=SCAN_ARGS_TIMEOUT_SECONDS)
+            if check.rc == 0:
+                checked += 1
+            elif _refuses(check):
                 problems.append(f"lane {lane}: its queue scan refuses its arguments "
                                 f"(exit {check.rc}): {check.text.strip()[-300:]}")
                 break
-    return problems, f"{checked} queue-scan commands across {len(plists)} lanes parse"
+            else:
+                unchecked.append(f"lane {lane}: the argument check did not run to an answer "
+                                 f"(exit {check.rc}): {check.text.strip()[-200:]}")
+                break
+    return ScanArgs(problems, f"{checked} queue-scan commands across {len(plists)} lanes parse",
+                    unchecked)
 
 
 def verify(cfg: Config, sys_: System, target: str, receipt: Receipt) -> None:
@@ -6241,11 +6290,17 @@ def verify(cfg: Config, sys_: System, target: str, receipt: Receipt) -> None:
             problems.extend(_heartbeat_failure_diagnostics(sys_, heartbeat_labels))
             raise Failed(f"verification of {target[:12]}: " + "; ".join(problems))
         sys_.sleep(VERIFY_SETTLE_POLL_SECONDS)
-    refused, checked = scan_arg_problems(cfg, sys_)
-    if refused:
-        receipt.step("scan-args", "; ".join(refused)[:1500], ok=False)
-        raise Failed(f"verification of {target[:12]}: queue scans refused: " + "; ".join(refused))
-    receipt.step("scan-args", checked)
+    scan = scan_arg_problems(cfg, sys_)
+    if scan.refused:
+        receipt.step("scan-args", "; ".join(scan.refused)[:1500], ok=False)
+        raise Failed(f"verification of {target[:12]}: queue scans refused: "
+                     + "; ".join(scan.refused))
+    if scan.unchecked:
+        # Not evidence against the generation: said, and verify goes on.
+        receipt.step("scan-args", "; ".join(scan.unchecked)[:1500]
+                     + (f"; {scan.note}" if scan.note else ""), ok=False)
+    else:
+        receipt.step("scan-args", scan.note)
     receipt.step("verify", f"pool on and ready, executing {target[:12]}, guard present")
 
 

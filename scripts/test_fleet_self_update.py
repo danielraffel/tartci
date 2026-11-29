@@ -671,7 +671,7 @@ class Base(unittest.TestCase):
         # lane; ScanArgsVerifyTests exercises it, the rest take it as passed.
         if self.scan_args_stubbed:
             scan_args = mock.patch.object(su, "scan_arg_problems",
-                                          return_value=([], "stubbed: every lane's scan parses"))
+                                          return_value=su.ScanArgs([], "stubbed: every lane's scan parses"))
             scan_args.start()
             self.addCleanup(scan_args.stop)
         # Starvation opens and closes a GitHub issue through host_off; record,
@@ -7523,15 +7523,63 @@ class ScanArgsVerifyTests(Base):
         self.assertEqual(self.real_run, [])
 
 
+    def answer(self, *results: su.Result) -> list[list[str]]:
+        """The argument checks answer `results` in turn, then run for real."""
+        calls: list[list[str]] = []
+        queue = list(results)
+        real = self.sys.run
+
+        def run(argv, *, cwd=None, env=None, timeout=900):
+            if argv[0] == "/usr/bin/env":
+                calls.append(list(argv))
+                if queue:
+                    return queue.pop(0)
+            return real(argv, cwd=cwd, env=env, timeout=timeout)
+        self.sys.run = run
+        return calls
+
+    def verify_steps(self) -> dict:
+        receipt = su.Receipt(self.cfg, self.sys, INSTALLED, "verify")
+        su.verify(self.cfg, self.sys, INSTALLED, receipt)
+        return next(s for s in receipt.value["steps"] if s["step"] == "scan-args")
+
+    def test_a_check_that_cannot_spawn_twice_is_unchecked_not_a_failure(self) -> None:
+        calls = self.answer(su.Result(127, "", "OSError: No such file or directory"),
+                            su.Result(127, "", "OSError: No such file or directory"))
+        step = self.verify_steps()
+        self.assertFalse(step["ok"])
+        self.assertIn("did not run to an answer (exit 127)", step["detail"])
+        self.assertEqual(calls[0], calls[1])  # retried once, the same command
+
+    def test_a_timeout_is_retried_once_and_then_parses(self) -> None:
+        calls = self.answer(su.Result(su.EXIT_TIMED_OUT, "", "timed out after 60s"))
+        step = self.verify_steps()
+        self.assertTrue(step["ok"], step)
+        self.assertEqual(calls[0], calls[1])
+
+    def test_a_crash_with_a_traceback_is_a_refusal(self) -> None:
+        self.answer(su.Result(1, "", "Traceback (most recent call last):\n  ...\n"
+                                     "ImportError: cannot import name 'x'"))
+        with self.assertRaises(su.Failed) as caught:
+            self.verify_steps()
+        self.assertIn("refuses its arguments (exit 1)", str(caught.exception))
+
+    def test_exit_1_without_a_traceback_is_not_a_refusal(self) -> None:
+        self.answer(su.Result(1, "", "killed"))
+        step = self.verify_steps()
+        self.assertFalse(step["ok"])
+        self.assertIn("did not run to an answer (exit 1)", step["detail"])
+
+
 class ScanArgsRollbackTests(Base):
     """A refused queue scan after the install rolls the host back."""
 
     def test_a_refused_scan_rolls_back_to_the_previous_generation(self) -> None:
         def problems(cfg, sys_):
             if sys_.running() == INSTALLED:
-                return [], "the previous generation parses"
-            return (["lane studio-vellum-gate: its queue scan refuses its arguments (exit 2): "
-                     "shared discovery settings exceed fleet API budget (4046 > 4000 calls/hour)"], "")
+                return su.ScanArgs([], "the previous generation parses")
+            return su.ScanArgs(["lane studio-vellum-gate: its queue scan refuses its arguments (exit 2): "
+                                "shared discovery settings exceed fleet API budget (4046 > 4000 calls/hour)"], "")
         with mock.patch.object(su, "scan_arg_problems", problems):
             self.assertEqual(self.apply(), su.EXIT_FAILED)
         last = self.last()
@@ -7542,8 +7590,18 @@ class ScanArgsRollbackTests(Base):
         self.assertIn(f"rolled back to {INSTALLED[:12]} and verified", last["error"])
 
     def test_control_every_scan_parses_and_the_update_succeeds(self) -> None:
-        with mock.patch.object(su, "scan_arg_problems", return_value=([], "all parse")):
+        with mock.patch.object(su, "scan_arg_problems", return_value=su.ScanArgs([], "all parse")):
             self.assertUpdated(self.apply())
+
+    def test_an_unchecked_scan_alone_never_rolls_back(self) -> None:
+        unchecked = su.ScanArgs([], "", ["lane m1-vellum-gate: the argument check did not run "
+                                         "to an answer (exit 127): No such file"])
+        with mock.patch.object(su, "scan_arg_problems", return_value=unchecked):
+            self.assertUpdated(self.apply())
+        steps = json.loads(Path(self.last()["receipt"]).read_text())["steps"]
+        step = next(s for s in steps if s["step"] == "scan-args")
+        self.assertFalse(step["ok"])
+        self.assertIn("exit 127", step["detail"])
 
 
 class ScanBlindDemandTests(Base):
@@ -7651,6 +7709,41 @@ class ScanBlindDemandTests(Base):
         self.log("vellum-gate", blind=5)
         self.demand(4)
         self.assertSteppedAside(self.apply())
+
+    def test_a_registration_without_a_lane_keeps_the_job(self) -> None:
+        # The same job is also served by a registration that names no lane,
+        # which may be a lane that sees: the job counts.
+        supply = fleet_source.resolve(self.cfg.checkout).published_supply
+        value = json.loads(supply.read_text())
+        value["registrations"].append({key: val for key, val in self.REGS[1].items()
+                                       if key != "lane"})
+        supply.write_text(json.dumps(value))
+        self.log("vellum-gate", blind=5)
+        self.demand(4)
+        self.assertSteppedAside(self.apply())
+
+    def test_receipts_name_logs_by_the_rendered_standard_out_path(self) -> None:
+        # Real receipts: agents_dir holds the rendered plists, whose
+        # StandardOutPath names the log (scan_blind_status.lane_log_name).
+        agents = Path(self.td.name) / "LaunchAgents"
+        envs = render_lane_envs(ROOT / "profiles" / "m1-macos-fleet.toml", agents)
+        self.assertIn("m1-pulp-gate-slot2", envs)
+        receipt = json.loads(self.cfg.install_receipt.read_text())
+        receipt["agents_dir"] = str(agents)
+        receipt["plists"] = {plist.name: {} for plist in agents.glob("*.plist")}
+        self.cfg.install_receipt.write_text(json.dumps(receipt))
+        for plist in agents.glob("*.plist"):
+            declared = Path(plistlib.loads(plist.read_bytes())["StandardOutPath"]).name
+            self.assertTrue(declared.startswith("macos-fleet-"), declared)
+            self.log(declared.removeprefix("macos-fleet-").removesuffix(".log"), blind=0)
+        self.log("vellum-gate", blind=5)
+        self.assertEqual(su.scan_blind_lanes(self.cfg), {"vellum-gate"})
+        self.log("pulp-gate", blind=5)
+        self.assertEqual(su.scan_blind_lanes(self.cfg), {"vellum-gate"})  # slot2 still sees
+        self.log("pulp-gate-slot2", blind=5)
+        self.assertEqual(su.scan_blind_lanes(self.cfg), {"vellum-gate", "pulp-gate"})
+        self.demand(4)
+        self.assertUpdated(self.apply())
 
     def test_the_blindness_reader_failing_counts_every_job(self) -> None:
         self.log("vellum-gate", blind=5)
