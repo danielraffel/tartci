@@ -20,9 +20,10 @@
 TARTCI_GUEST_PROXY_PROBE_URL="${TARTCI_GUEST_PROXY_PROBE_URL:-https://api.github.com/}"
 # The overrides are spliced into the guest's shell source, so each is checked
 # here: a URL that is not https (an http URL would send a plain request to the
-# CONNECT-only relay, and a relay rejection can exit curl 0), or has a quote, space or other shell metacharacter, or a timeout
+# CONNECT-only relay, and a relay rejection can exit curl 0), or carries userinfo, a query, a port other than 443, a quote, space or other
+# shell metacharacter (the URL is logged on failure and the relay admits only 443), or a timeout
 # that is not a positive integer, falls back to its default.
-[[ "$TARTCI_GUEST_PROXY_PROBE_URL" =~ ^https://[A-Za-z0-9._~:/?#@%+=,-]+$ ]] \
+[[ "$TARTCI_GUEST_PROXY_PROBE_URL" =~ ^https://[A-Za-z0-9.-]+(:443)?(/[A-Za-z0-9._~/%+=,-]*)?$ ]] \
   || TARTCI_GUEST_PROXY_PROBE_URL="https://api.github.com/"
 # The connect timeout is what catches an unreachable gateway (a reset or no
 # route fails at TCP connect). The total stays above the relay's own 30 s
@@ -31,12 +32,17 @@ TARTCI_GUEST_PROXY_CONNECT_TIMEOUT="${TARTCI_GUEST_PROXY_CONNECT_TIMEOUT:-35}"
 TARTCI_GUEST_PROXY_MAX_TIME="${TARTCI_GUEST_PROXY_MAX_TIME:-60}"
 # Normalized as decimal (10#: "08" is not octal) and capped at 4 digits, so the
 # arithmetic below cannot fail or overflow.
-case "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" in ''|*[!0-9]*|?????*) TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=35 ;; esac
-case "$TARTCI_GUEST_PROXY_MAX_TIME" in ''|*[!0-9]*|?????*) TARTCI_GUEST_PROXY_MAX_TIME=60 ;; esac
+case "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" in ''|*[!0-9]*|??????*) TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=35 ;; esac
+case "$TARTCI_GUEST_PROXY_MAX_TIME" in ''|*[!0-9]*|??????*) TARTCI_GUEST_PROXY_MAX_TIME=60 ;; esac
 TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=$((10#$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT))
 TARTCI_GUEST_PROXY_MAX_TIME=$((10#$TARTCI_GUEST_PROXY_MAX_TIME))
-[ "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" -gt 0 ] || TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=35
-[ "$TARTCI_GUEST_PROXY_MAX_TIME" -gt 0 ] || TARTCI_GUEST_PROXY_MAX_TIME=60
+# Bounded so the probe's host deadline (max + connect + 15) stays inside the
+# lane heartbeat's freshness window (120 s at the default poll); curl's max time
+# already includes its connect phase.
+[ "$TARTCI_GUEST_PROXY_MAX_TIME" -ge 1 ] && [ "$TARTCI_GUEST_PROXY_MAX_TIME" -le 60 ] || TARTCI_GUEST_PROXY_MAX_TIME=60
+[ "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" -ge 1 ] && [ "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" -le "$TARTCI_GUEST_PROXY_MAX_TIME" ] \
+  || TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=35
+[ "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" -le "$TARTCI_GUEST_PROXY_MAX_TIME" ] || TARTCI_GUEST_PROXY_CONNECT_TIMEOUT="$TARTCI_GUEST_PROXY_MAX_TIME"
 
 # Succeeds when $1 is a configured guest proxy: http://192.168.6[4-7].1:PORT
 # with PORT in 1-65535. Prints the port.

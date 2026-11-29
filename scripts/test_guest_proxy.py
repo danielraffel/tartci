@@ -115,6 +115,17 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(got["out"], "rc=0 proxy=http://192.168.65.1:49125")
         self.assertIn("--connect-timeout '8' --max-time '60' 'https://api.github.com/'", got["ssh"])
 
+    def test_unsafe_urls_and_oversized_timeouts_fall_back_to_defaults(self) -> None:
+        for url in ("https://user:pw@api.github.com/", "https://api.github.com/?sig=secret",
+                    "https://api.github.com:8443/", "https://api.github.com:bad/"):
+            with self.subTest(url=url):
+                got = self.prepare("192.168.65.4", CONFIGURED, env=(
+                    f"export TARTCI_GUEST_PROXY_PROBE_URL='{url}'"))
+                self.assertIn("'https://api.github.com/'", got["ssh"])
+        got = self.prepare("192.168.65.4", CONFIGURED, env=(
+            "export TARTCI_GUEST_PROXY_MAX_TIME=9999 TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=9999"))
+        self.assertIn("--connect-timeout '35' --max-time '60'", got["ssh"])
+
     def test_overrides_that_could_alter_the_guest_command_are_ignored(self) -> None:
         got = self.prepare("192.168.65.4", CONFIGURED, env=(
             "export TARTCI_GUEST_PROXY_PROBE_URL=\"https://x/'; touch /tmp/pwn; '\" "
