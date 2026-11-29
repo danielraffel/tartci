@@ -37,7 +37,8 @@ def function(source: str, name: str) -> str:
 
 
 class Listener:
-    def __init__(self, test: unittest.TestCase, guest_body: str) -> None:
+    def __init__(self, test: unittest.TestCase, guest_body: str,
+                 probe: str = "unreachable", reattach_body: str = "exit 0\n") -> None:
         self.tmp = Path(tempfile.mkdtemp())
         test.addCleanup(shutil.rmtree, self.tmp, True)
         self.bin = self.tmp / "bin"
@@ -46,7 +47,13 @@ class Listener:
         self.events.write_text("")
         ssh = self.bin / "ssh"
         # First call streams the JIT config (stdin); the second is the runner.
+        # `probe` is the fresh-connection check: alive, dead or unreachable.
+        probe_body = {"alive": "echo TARTCI_PROBE alive; exit 0\n",
+                      "dead": "echo TARTCI_PROBE dead; exit 0\n",
+                      "unreachable": "exit 255\n"}[probe]
         ssh.write_text("#!/bin/bash\ncase \"$*\" in *jit.cfg*) cat >/dev/null; exit 0;; esac\n"
+                       f"case \"$*\" in *TARTCI_PROBE*) echo probe >>{str(self.events)!r}; {probe_body};; esac\n"
+                       f"case \"$*\" in *'tail -n +1 -F'*) echo reattach >>{str(self.events)!r}; {reattach_body};; esac\n"
                        + guest_body)
         ssh.chmod(0o755)
 
@@ -66,6 +73,7 @@ class Listener:
             "set -uo pipefail\n"
             f"STATE_DIR={str(self.tmp)!r}\n"
             "SSH_OPTS=(-o BatchMode=yes); SSH_KEY_PRIV=/dev/null; VM_USER=admin\n"
+            "TARTCI_GUEST_PROBE_TRIES=2; TARTCI_GUEST_PROBE_RETRY_SECS=0\n"
             f"ASSIGNMENT_V2_IDLE_RETARGET_SECS=0; IDLE_TIMEOUT={idle}; JOB_WARN=600; JOB_TIMEOUT=7200\n"
             + (f"LISTENER_STARTUP_CAP={cap}\n" if cap is not None else "")
             + threshold +
@@ -78,9 +86,11 @@ class Listener:
             "tartci_pool_lock_handoff_to_listener(){ return 0; }\n"
             "capture_current_job(){ return 1; }; tartci_job_claim_release(){ :; }\n"
             f"cancel_current_run(){{ echo cancel >>{str(self.events)!r}; }}\n"
-            "finalize_listener_receipt(){ :; }\n"
+            "finalize_listener_receipt(){ :; }; tartci_lifecycle_mark(){ :; }; runner_version_note_deprecated(){ :; }\n"
             + prelude
             + function(source, "tartci_guest_silent_secs") + "\n"
+            + function(source, "tartci_guest_fresh_probe") + "\n"
+            + function(source, "tartci_guest_reattach_stream") + "\n"
             + function(source, "run_runner_until_done_unlayered") + "\n"
             "run_runner_until_done_unlayered vm1 192.0.2.1 jit 0; echo \"rc=$?\"\n"
         )
@@ -145,6 +155,62 @@ class GuestHeartbeatTests(unittest.TestCase):
         result, _ = listener.run(stale=3)
         self.assertIn("rc=0", result.stdout, result.stderr)
         self.assertNotIn("guest_heartbeat_stale", listener.event_text())
+
+
+class SshSessionDropTests(unittest.TestCase):
+    """The listener ssh can drop while the guest keeps working (m1)."""
+
+    def test_ssh_options_keep_sessions_alive(self) -> None:
+        for path in (RUNNER, ROOT / "providers" / "tart-macos" / "run.sh"):
+            line = next(l for l in path.read_text().splitlines() if l.startswith("SSH_OPTS=("))
+            for opt in ("ServerAliveInterval=15", "ServerAliveCountMax=4", "TCPKeepAlive=yes"):
+                self.assertIn(opt, line, path.name)
+
+    def test_listener_and_probe_use_the_keepalive_options(self) -> None:
+        source = RUNNER.read_text()
+        for name in ("run_runner_until_done_unlayered", "tartci_guest_fresh_probe",
+                     "tartci_guest_reattach_stream"):
+            self.assertIn('${SSH_OPTS[@]+"${SSH_OPTS[@]}"}', function(source, name), name)
+
+    def test_stale_stream_with_a_live_guest_is_reattached_not_acted_on(self) -> None:
+        # Stream goes silent (and stays open), the fresh check shows the job runs.
+        listener = Listener(self, FROZEN, probe="alive", reattach_body="echo 'TARTCI_GUEST_HEARTBEAT 2'; exit 0\n")
+        result, _ = listener.run(stale=3)
+        events = listener.event_text()
+        self.assertIn("heartbeat_ssh_reconnected", events, result.stderr)
+        self.assertIn("reattach", events)
+        self.assertNotIn("guest_heartbeat_stale", events)
+        self.assertNotIn("cancel", events)
+        self.assertIn("rc=0", result.stdout, result.stderr)
+
+    def test_stale_stream_with_a_dead_guest_acts_as_before(self) -> None:
+        for probe in ("dead", "unreachable"):
+            with self.subTest(probe=probe):
+                listener = Listener(self, FROZEN, probe=probe)
+                result, _ = listener.run(stale=3)
+                events = listener.event_text()
+                self.assertIn("guest_heartbeat_stale", events, result.stderr)
+                self.assertIn(f"probe={probe}", events)
+                self.assertIn("cancel", events)
+                self.assertNotIn("heartbeat_ssh_reconnected", events)
+                self.assertIn("rc=124", result.stdout, result.stderr)
+
+    def test_a_dropped_session_with_a_live_guest_is_reattached(self) -> None:
+        # ssh dies with 255 after a beat; the guest is fine.
+        dropped = "echo 'TARTCI_GUEST_HEARTBEAT 1'; echo 'Running job: build'; exit 255\n"
+        listener = Listener(self, dropped, probe="alive", reattach_body="echo 'TARTCI_GUEST_HEARTBEAT 2'; exit 0\n")
+        result, _ = listener.run(stale=60)
+        events = listener.event_text()
+        self.assertIn("heartbeat_ssh_reconnected", events, result.stderr)
+        self.assertIn("stream_died=1", events)
+        self.assertIn("rc=0", result.stdout, result.stderr)
+
+    def test_a_dropped_session_with_a_dead_guest_is_not_reattached(self) -> None:
+        dropped = "echo 'TARTCI_GUEST_HEARTBEAT 1'; echo 'Running job: build'; exit 255\n"
+        listener = Listener(self, dropped, probe="dead")
+        result, _ = listener.run(stale=60)
+        self.assertNotIn("heartbeat_ssh_reconnected", listener.event_text())
+        self.assertIn("rc=255", result.stdout, result.stderr)
 
 
 class GuestLauncherTests(unittest.TestCase):
