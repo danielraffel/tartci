@@ -482,6 +482,14 @@ class ProfileTests(unittest.TestCase):
         body = self.PATH.read_text()
         anchor = 'priority = "vm"\n'
         self.assertEqual(body.count(anchor), 1)
+        # The yield needs a tier after merge-group; m5studio serves PR first, so
+        # these tests put its two tiers in merge-group-first order (as m3 has).
+        pr = ('[[lane.tier]]\nlabel = "vellum-build-macos"\n'
+              'workflow = "Locked macOS GPU proof"\nrunner_group_id = 8\n\n')
+        mg = ('[[lane.tier]]\nlabel = "vellum-build-macos-merge-group"\n'
+              'workflow = "Locked macOS GPU proof"\nrunner_group_id = 8\n')
+        self.assertEqual(body.count(pr + mg), 1)
+        body = body.replace(pr + mg, mg + "\n" + pr.rstrip("\n") + "\n", 1)
         return body.replace(anchor, anchor + lines, 1)
 
     # Owner decision 2026-11-28: only m3 enables it.
