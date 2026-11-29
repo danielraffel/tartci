@@ -657,6 +657,7 @@ class Base(unittest.TestCase):
     # Sealed-launcher tests about other gates treat the launcher change as
     # acknowledged; LauncherConsentTests exercises the consent gate itself.
     consent_gate = False
+    scan_args_stubbed = True
 
     def setUp(self) -> None:
         self.td = tempfile.TemporaryDirectory()
@@ -666,6 +667,13 @@ class Base(unittest.TestCase):
         # No [peers]: targets come from the published supply.
         self.cfg = su.Config(home=self.home, poll_seconds=45, wait_seconds=600)
         self.sys = FakeSystem(self.home, sealed=self.sealed)
+        # Each lane's queue-scan argument check runs real interpreters per
+        # lane; ScanArgsVerifyTests exercises it, the rest take it as passed.
+        if self.scan_args_stubbed:
+            scan_args = mock.patch.object(su, "scan_arg_problems",
+                                          return_value=([], "stubbed: every lane's scan parses"))
+            scan_args.start()
+            self.addCleanup(scan_args.stop)
         # Starvation opens and closes a GitHub issue through host_off; record,
         # never call ghapp.
         import host_off
@@ -7405,6 +7413,250 @@ class LauncherV2FleetSourceTests(FleetSourceFixture):
 
     # Base's pause test does not configure a v2 host's source; Base covers it.
     test_scheduled_pause_refuses_real_apply_before_any_mutation = None
+
+
+def render_lane_envs(profile: Path, out: Path) -> dict[str, dict[str, str]]:
+    """lane id -> rendered EnvironmentVariables for a checked-in profile."""
+    subprocess.run([sys.executable, str(ROOT / "scripts/macos_fleet_lanes.py"), "render",
+                    str(profile), "--output", str(out)], check=True, capture_output=True)
+    envs = {}
+    for plist in sorted(out.glob("*.plist")):
+        env = plistlib.loads(plist.read_bytes())["EnvironmentVariables"]
+        envs[env["TARTCI_QUEUE_LANE_ID"]] = env
+    return envs
+
+
+class ScanArgsVerifyTests(Base):
+    """Verify fails when a lane's queue scan refuses its own arguments.
+
+    2026-11-28: m3 installed a profile whose vellum-gate setting made
+    queue_scan.py refuse every scan (4046 > 4000 calls/hour) from 22:45:51Z,
+    and self-update's verify passed at 22:46:03Z. The lanes stayed blind.
+    """
+
+    scan_args_stubbed = False
+
+    def setUp(self) -> None:
+        super().setUp()
+        # The installed generation: this checkout's scripts, as the receipt
+        # names them, and m1's profile as installed (make_home).
+        receipt = json.loads(self.cfg.install_receipt.read_text())
+        receipt["support"]["root"] = str(ROOT)
+        self.cfg.install_receipt.write_text(json.dumps(receipt))
+        self.real_run = []
+        fake_run = self.sys.run
+
+        def run(argv, *, cwd=None, env=None, timeout=900):
+            a = list(argv)
+            if (a[0] == "/usr/bin/env" or (len(a) > 1 and a[1] == "scripts/macos_fleet_lanes.py")) \
+                    and cwd == str(ROOT):
+                self.real_run.append(a)
+                if a[0] != "/usr/bin/env":
+                    a[0] = sys.executable
+                proc = subprocess.run(a, cwd=cwd, capture_output=True, text=True,
+                                      env={**os.environ, **(env or {})}, timeout=timeout)
+                return su.Result(proc.returncode, proc.stdout, proc.stderr)
+            return fake_run(argv, cwd=cwd, env=env, timeout=timeout)
+        self.sys.run = run
+
+    def over_budget(self) -> None:
+        """What the render would have shipped before tartci#1372's validator:
+        the lanes' rendered env carries forced discoveries 13."""
+        original = su.Path.glob
+
+        def glob(path, pattern):
+            found = list(original(path, pattern))
+            if path.name == "verify-scan-render" and pattern == "*.plist":
+                for plist in found:
+                    value = plistlib.loads(plist.read_bytes())
+                    if value["EnvironmentVariables"].get("TARTCI_QUEUE_LANE_ID") == "m1-vellum-gate":
+                        value["EnvironmentVariables"]["TARTCI_QUEUE_FORCED_DISCOVERIES_PER_HOUR"] = "13"
+                        plist.write_bytes(plistlib.dumps(value))
+            return iter(found)
+        patch = mock.patch.object(su.Path, "glob", glob)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_every_m3_lane_parses_and_verify_passes(self) -> None:
+        receipt = su.Receipt(self.cfg, self.sys, INSTALLED, "verify")
+        su.verify(self.cfg, self.sys, INSTALLED, receipt)
+        step = next(s for s in receipt.value["steps"] if s["step"] == "scan-args")
+        self.assertTrue(step["ok"])
+        self.assertRegex(step["detail"], r"\d+ queue-scan commands across 5 lanes parse")
+        checks = [a for a in self.real_run if a[0] == "/usr/bin/env"]
+        self.assertTrue(checks and all(a[1] == "-i" and "--check-args" in a for a in checks))
+
+    def test_a_refused_lane_fails_verify_naming_it_and_the_numbers(self) -> None:
+        self.over_budget()
+        receipt = su.Receipt(self.cfg, self.sys, INSTALLED, "verify")
+        with self.assertRaises(su.Failed) as caught:
+            su.verify(self.cfg, self.sys, INSTALLED, receipt)
+        message = str(caught.exception)
+        self.assertIn("lane m1-vellum-gate", message)
+        self.assertIn("4046 > 4000", message)
+        self.assertNotIn("heartbeat_missing", message)
+        self.assertNotIn("m1-pulp-gate", message)
+        step = next(s for s in receipt.value["steps"] if s["step"] == "scan-args")
+        self.assertFalse(step["ok"])
+
+    def test_an_unrenderable_installed_profile_fails_verify(self) -> None:
+        # Valid TOML that tartci#1372's validator refuses at render.
+        profile = self.cfg.installed_profile.read_text()
+        self.assertEqual(profile.count('id = "vellum-gate"\n'), 1)
+        self.cfg.installed_profile.write_text(profile.replace(
+            'id = "vellum-gate"\n', 'id = "vellum-gate"\nforced_discoveries_per_hour = 13\n'))
+        with self.assertRaises(su.Failed) as caught:
+            su.verify(self.cfg, self.sys, INSTALLED, su.Receipt(self.cfg, self.sys, INSTALLED, "verify"))
+        self.assertIn("does not render", str(caught.exception))
+
+    def test_a_generation_without_the_flag_is_not_checked(self) -> None:
+        old = Path(self.td.name) / "old-generation"
+        (old / "scripts").mkdir(parents=True)
+        (old / "scripts" / "queue_scan.py").write_text("# predates --check-args\n")
+        receipt = json.loads(self.cfg.install_receipt.read_text())
+        receipt["support"]["root"] = str(old)
+        self.cfg.install_receipt.write_text(json.dumps(receipt))
+        value = su.Receipt(self.cfg, self.sys, INSTALLED, "verify")
+        su.verify(self.cfg, self.sys, INSTALLED, value)
+        step = next(s for s in value.value["steps"] if s["step"] == "scan-args")
+        self.assertIn("has no --check-args", step["detail"])
+        self.assertEqual(self.real_run, [])
+
+
+class ScanArgsRollbackTests(Base):
+    """A refused queue scan after the install rolls the host back."""
+
+    def test_a_refused_scan_rolls_back_to_the_previous_generation(self) -> None:
+        def problems(cfg, sys_):
+            if sys_.running() == INSTALLED:
+                return [], "the previous generation parses"
+            return (["lane studio-vellum-gate: its queue scan refuses its arguments (exit 2): "
+                     "shared discovery settings exceed fleet API budget (4046 > 4000 calls/hour)"], "")
+        with mock.patch.object(su, "scan_arg_problems", problems):
+            self.assertEqual(self.apply(), su.EXIT_FAILED)
+        last = self.last()
+        self.assertEqual(last["status"], "rolled_back", last)
+        self.assertEqual(self.sys.running(), INSTALLED)
+        self.assertEqual(self.sys.pool_state, "on")
+        self.assertIn("studio-vellum-gate", last["error"])
+        self.assertIn(f"rolled back to {INSTALLED[:12]} and verified", last["error"])
+
+    def test_control_every_scan_parses_and_the_update_succeeds(self) -> None:
+        with mock.patch.object(su, "scan_arg_problems", return_value=([], "all parse")):
+            self.assertUpdated(self.apply())
+
+
+class ScanBlindDemandTests(Base):
+    """Queued demand that only scan-blind lanes serve does not hold an update back."""
+
+    REGS = [
+        {"host_id": "m1", "lane": "pulp-gate", "repo": "Generous-Corp/pulp",
+         "workflows": ["Build and Test"], "labels": ["self-hosted", "macOS", "pulp-build-vm"]},
+        {"host_id": "m1", "lane": "vellum-gate", "repo": "Generous-Corp/vellum",
+         "workflows": ["Locked macOS GPU proof"],
+         "labels": ["self-hosted", "macOS", "vellum-host-m1"]},
+    ]
+    PREFIX = "com.danielraffel.tartci.tart-runner-macos-fleet.m1."
+
+    def setUp(self) -> None:
+        super().setUp()
+        checkout = self.cfg.checkout
+        (checkout / "fleet").mkdir(parents=True, exist_ok=True)
+        supply = fleet_source.resolve(checkout).published_supply
+        supply.parent.mkdir(parents=True, exist_ok=True)
+        supply.write_text(json.dumps({**PUBLISHED, "registrations": PUBLISHED["registrations"]
+                                      + self.REGS}))
+        receipt = json.loads(self.cfg.install_receipt.read_text())
+        receipt["plists"] = {f"{self.PREFIX}{name}.plist": {} for name in
+                             ("pulp-gate", "pulp-gate.slot2", "vellum-gate")}
+        self.cfg.install_receipt.write_text(json.dumps(receipt))
+        self.logs = self.home / "Library" / "Logs" / "tartci"
+        self.logs.mkdir(parents=True)
+        for name in ("pulp-gate", "pulp-gate-slot2", "vellum-gate"):
+            self.log(name, blind=0)
+
+    def log(self, identity: str, *, blind: int) -> None:
+        lines = ["• scan ok: 0 queued"] + [
+            f"• SCAN BLIND {n}/3 — queue scan failed: queue_scan.py: error: shared discovery "
+            "settings exceed fleet API budget (4046 > 4000 calls/hour)" for n in range(1, blind + 1)]
+        (self.logs / f"macos-fleet-{identity}.log").write_text("\n".join(lines) + "\n")
+
+    def demand(self, vellum: int, pulp: int = 0) -> None:
+        def refresh(cfg, me, now):
+            jobs = [{"id": i, "hosts": [me], "repo": "Generous-Corp/vellum",
+                     "workflow": "Locked macOS GPU proof", "name": "gpu",
+                     "labels": ["self-hosted", "macOS", "vellum-host-m1"],
+                     "created_at": su._iso(now - 600 - i)} for i in range(vellum)]
+            jobs += [{"id": 100 + i, "hosts": [me], "repo": "Generous-Corp/pulp",
+                      "workflow": "Build and Test", "name": "macos",
+                      "labels": ["self-hosted", "macOS", "pulp-build-vm"],
+                      "created_at": su._iso(now - 600 - i)} for i in range(pulp)]
+            snapshot = {"observed_at": su._iso(now), "host_id": me, "errors": [], "jobs": jobs}
+            su._write_json(cfg.state_dir / "gate-queue.json", snapshot)
+            return snapshot
+        patch = mock.patch.object(su, "refresh_gate_demand", refresh)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def queue_step(self) -> str:
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"), key=lambda p: p.stat().st_mtime)
+        steps = json.loads(newest.read_text())["steps"]
+        return next(s["detail"] for s in steps if s["step"] == "queue-light")
+
+    def assertSteppedAside(self, rc: int) -> None:
+        self.assertEqual(rc, su.EXIT_DEFERRED)
+        self.assertEqual(self.sys.mutations(), [])
+        aside = json.loads((self.cfg.state_dir / su.STEPPED_ASIDE_NAME).read_text())
+        self.assertIn("gate queue is heavy", aside["reason"])
+
+    def test_a_blind_lanes_queue_does_not_hold_the_update(self) -> None:
+        self.log("vellum-gate", blind=5)
+        self.demand(4)
+        self.assertUpdated(self.apply())
+        step = self.queue_step()
+        self.assertIn("0 queued gate jobs", step)
+        self.assertIn("4 more served only by scan-blind lane(s) vellum-gate", step)
+
+    def test_control_the_same_queue_with_a_seeing_lane_steps_aside(self) -> None:
+        self.demand(4)
+        self.assertSteppedAside(self.apply())
+
+    def test_two_blind_cycles_are_below_the_threshold(self) -> None:
+        self.log("vellum-gate", blind=2)
+        self.demand(4)
+        self.assertSteppedAside(self.apply())
+
+    def test_a_seeing_lanes_queue_still_counts_beside_a_blind_one(self) -> None:
+        self.log("vellum-gate", blind=5)
+        self.demand(4, pulp=2)
+        self.assertSteppedAside(self.apply())
+
+    def test_one_seeing_slot_keeps_the_lanes_demand(self) -> None:
+        self.log("pulp-gate", blind=5)
+        self.demand(0, pulp=3)
+        self.assertSteppedAside(self.apply())
+
+    def test_every_slot_blind_sets_the_lanes_demand_aside(self) -> None:
+        self.log("pulp-gate", blind=5)
+        self.log("pulp-gate-slot2", blind=4)
+        self.demand(0, pulp=3)
+        self.assertUpdated(self.apply())
+
+    def test_a_blind_log_the_receipt_does_not_name_counts(self) -> None:
+        # A log left by a lane this generation does not install is not this
+        # host's lane: its blindness says nothing about what serves the job.
+        receipt = json.loads(self.cfg.install_receipt.read_text())
+        receipt["plists"].pop(f"{self.PREFIX}vellum-gate.plist")
+        self.cfg.install_receipt.write_text(json.dumps(receipt))
+        self.log("vellum-gate", blind=5)
+        self.demand(4)
+        self.assertSteppedAside(self.apply())
+
+    def test_the_blindness_reader_failing_counts_every_job(self) -> None:
+        self.log("vellum-gate", blind=5)
+        self.demand(4)
+        with mock.patch.object(su, "scan_blind_lanes", side_effect=OSError("logs unreadable")):
+            self.assertSteppedAside(self.apply())
 
 
 if __name__ == "__main__":

@@ -2961,6 +2961,70 @@ def last_turn_at(state_dir: Path) -> float:
                default=0.0)
 
 
+SCAN_BLIND_LOG_PREFIX = "macos-fleet-"
+
+
+def scan_blind_lanes(cfg: Config) -> set[str]:
+    """Lane ids on this host every installed slot of which is scan-blind now:
+    its log ends in TARTCI_SCAN_BLIND_STATUS_THRESHOLD (default 3) or more
+    consecutive SCAN BLIND lines, the reading `tartci pool status` reports as
+    `scan_blind` (scripts/scan_blind_status.py). Raises when it cannot tell."""
+    import scan_blind_status  # noqa: PLC0415 - sibling module; pool status's own reader
+    receipt = _read_json(cfg.install_receipt)
+    if not isinstance(receipt, dict):
+        raise ValueError(f"no readable install receipt at {cfg.install_receipt}")
+    threshold = int(os.environ.get("TARTCI_SCAN_BLIND_STATUS_THRESHOLD") or "3")
+    logs = sorted(str(path) for path in
+                  (cfg.home / "Library" / "Logs" / "tartci").glob(f"{SCAN_BLIND_LOG_PREFIX}*.log"))
+
+    def identity(name: str) -> str:
+        return name.removeprefix(SCAN_BLIND_LOG_PREFIX).removesuffix(".log")
+
+    installed = {identity(name) for name in scan_blind_status.active_log_names(receipt)}
+    blind = {identity(Path(str(problem.get("label"))).name)
+             for problem in scan_blind_status.blind_problems(receipt, logs, threshold)}
+    lanes = set()
+    for lane in {re.sub(r"-slot\d+$", "", name) for name in blind}:
+        slots = {name for name in installed
+                 if name == lane or re.fullmatch(re.escape(lane) + r"-slot\d+", name)}
+        if slots and slots <= blind:
+            lanes.add(lane)
+    return lanes
+
+
+def served_by_blind_lanes_only(cfg: Config, me: str, jobs: list[dict]
+                               ) -> tuple[list[dict], list[str]]:
+    """(the jobs whose every serving lane on this host is scan-blind, those lanes).
+
+    A scan-blind lane serves nothing, so draining it idles nothing: its queued
+    demand must not hold this host's update back. m3's vellum-gate lanes,
+    blind from a refused queue-scan argument, kept the host stepping aside for
+    a heavy Vellum queue that only an update could unblind (2026-11-28). A job
+    with no lane known to serve it, or a blindness reading that fails, still
+    counts: an unread lane is not an idle one.
+    """
+    if not jobs:
+        return [], []
+    try:
+        blind = scan_blind_lanes(cfg)
+        if not blind:
+            return [], []
+        advertised = _read_json(fleet_source.resolve(cfg.checkout).published_supply)
+        regs = gate_job_demand.registrations(advertised, me)
+    except Exception:  # noqa: BLE001 - fail closed: every job counts
+        return [], []
+    idle: list[dict] = []
+    lanes: set[str] = set()
+    for job in jobs:
+        serving = {str(reg.get("lane")) for reg in regs if reg.get("lane")
+                   and gate_job_demand.serving_hosts(job, str(job.get("repo") or ""),
+                                                     str(job.get("workflow") or ""), [reg])}
+        if serving and serving <= blind:
+            idle.append(job)
+            lanes.update(serving)
+    return idle, sorted(lanes)
+
+
 def queue_light(cfg: Config, me: str, now: float) -> tuple[bool, str]:
     """(whether the gate backlog this host serves is light enough to drain, why).
 
@@ -2977,12 +3041,17 @@ def queue_light(cfg: Config, me: str, now: float) -> tuple[bool, str]:
     jobs, errors = gate_demand(cfg, me, now)
     if errors:
         return False, "gate demand unread (" + "; ".join(errors)[:200] + ")"
+    idle, blind = served_by_blind_lanes_only(cfg, me, jobs)
+    aside = (f"; {len(idle)} more served only by scan-blind lane(s) {', '.join(blind)}, which "
+             "serve nothing, not counted" if idle else "")
+    jobs = [job for job in jobs if job not in idle]
     if len(jobs) > cfg.queue_light_max_jobs:
         oldest = min((gate_job_demand.epoch(job.get("created_at")) or now) for job in jobs)
         return False, (f"{len(jobs)} queued gate jobs this host serves (light is at most "
-                       f"{cfg.queue_light_max_jobs}; oldest queued {(now - oldest) / 60:.0f} min)")
+                       f"{cfg.queue_light_max_jobs}; oldest queued {(now - oldest) / 60:.0f} min)"
+                       + aside)
     return True, (f"{len(jobs)} queued gate jobs this host serves (light is at most "
-                  f"{cfg.queue_light_max_jobs})")
+                  f"{cfg.queue_light_max_jobs})" + aside)
 
 
 def _gate_queue_path_in(state_dir: Path) -> Path:
@@ -6084,8 +6153,80 @@ def _rollback_terminal_message(reason: str, previous: str) -> str:
     return f"{reason}; rolled back to {previous[:12]} and verified"
 
 
+SCAN_ARGS_TIMEOUT_SECONDS = 60
+
+
+def scan_arg_problems(cfg: Config, sys_: System) -> tuple[list[str], str]:
+    """(lanes whose queue scan refuses its own arguments, what was checked).
+
+    Each lane's scan command, as runner.sh builds it from the lane's rendered
+    environment, is run through the installed generation's
+    `queue_scan.py --check-args` under exactly that environment (`env -i`):
+    argument parsing only, no lock, file or network. A refusal there is
+    deterministic, so the lane would be scan-blind on every poll; m3's
+    vellum-gate lanes were, for hours on 2026-11-28 (4046 > 4000 calls/hour),
+    while pool status and this verify reported the host ready.
+
+    A generation whose queue_scan.py has no --check-args (a rollback to one
+    older than the flag) or a receipt without a support root is not checked:
+    that is said, and is not a failure.
+    """
+    import plistlib  # noqa: PLC0415
+    import queue_scan  # noqa: PLC0415 - sibling module; mirrors runner.sh's scan arguments
+    receipt = _read_json(cfg.install_receipt) or {}
+    support = receipt.get("support") if isinstance(receipt.get("support"), dict) else {}
+    root = support.get("root")
+    if not isinstance(root, str) or not root:
+        return [], "not checked: the install receipt names no support root"
+    scanner = Path(root) / "scripts" / "queue_scan.py"
+    try:
+        supported = '"--check-args"' in scanner.read_text(errors="replace")
+    except OSError as exc:
+        return [f"{scanner} is unreadable: {exc}"], ""
+    if not supported:
+        return [], f"not checked: {scanner} has no --check-args"
+    python = installed_lane_python(cfg.home) or "python3"
+    rendered = cfg.state_dir / "verify-scan-render"
+    shutil.rmtree(rendered, ignore_errors=True)
+    result = sys_.run([python, "scripts/macos_fleet_lanes.py", "render", str(cfg.installed_profile),
+                       "--output", str(rendered)], cwd=root,
+                      env={"TARTCI_RENDER_PYTHON": python} if python.startswith("/") else None,
+                      timeout=SCAN_ARGS_TIMEOUT_SECONDS)
+    if result.rc != 0:
+        return [f"the installed profile does not render: {result.text.strip()[-300:]}"], ""
+    plists = sorted(rendered.glob("*.plist"))
+    if not plists:
+        return ["the installed profile rendered no lane"], ""
+    problems: list[str] = []
+    checked = 0
+    for plist in plists:
+        try:
+            env = plistlib.loads(plist.read_bytes()).get("EnvironmentVariables") or {}
+        except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+            problems.append(f"{plist.name} is unreadable: {exc}")
+            continue
+        env = {str(key): str(value) for key, value in env.items()}
+        lane = env.get("TARTCI_QUEUE_LANE_ID") or plist.stem
+        seen: set[tuple[str, ...]] = set()
+        for argv in queue_scan.lane_scan_argvs(env):
+            if tuple(argv) in seen:
+                continue
+            seen.add(tuple(argv))
+            check = sys_.run(["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in sorted(env.items())),
+                              env.get("TARTCI_PYTHON") or python, "scripts/queue_scan.py",
+                              "--check-args", *argv],
+                             cwd=root, timeout=SCAN_ARGS_TIMEOUT_SECONDS)
+            checked += 1
+            if check.rc != 0:
+                problems.append(f"lane {lane}: its queue scan refuses its arguments "
+                                f"(exit {check.rc}): {check.text.strip()[-300:]}")
+                break
+    return problems, f"{checked} queue-scan commands across {len(plists)} lanes parse"
+
+
 def verify(cfg: Config, sys_: System, target: str, receipt: Receipt) -> None:
-    """Pool on, fleet ready, executing `target`, guard present.
+    """Pool on, fleet ready, executing `target`, guard present, and every
+    lane's queue scan accepts its arguments.
 
     Verification runs seconds after `pool on`, before a just-loaded supervisor
     has written its first heartbeat. A result whose only problem is that is
@@ -6100,6 +6241,11 @@ def verify(cfg: Config, sys_: System, target: str, receipt: Receipt) -> None:
             problems.extend(_heartbeat_failure_diagnostics(sys_, heartbeat_labels))
             raise Failed(f"verification of {target[:12]}: " + "; ".join(problems))
         sys_.sleep(VERIFY_SETTLE_POLL_SECONDS)
+    refused, checked = scan_arg_problems(cfg, sys_)
+    if refused:
+        receipt.step("scan-args", "; ".join(refused)[:1500], ok=False)
+        raise Failed(f"verification of {target[:12]}: queue scans refused: " + "; ".join(refused))
+    receipt.step("scan-args", checked)
     receipt.step("verify", f"pool on and ready, executing {target[:12]}, guard present")
 
 

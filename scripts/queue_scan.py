@@ -1001,6 +1001,13 @@ def parse_args() -> argparse.Namespace:
     # Off by default: changing what counts as demand is a scheduling decision,
     # so a caller opts in per lane rather than inheriting it by upgrade.
     parser.add_argument("--exclude-assigned", type=int, choices=(0, 1), default=0)
+    parser.add_argument(
+        "--check-args",
+        action="store_true",
+        help="validate the arguments and environment, then exit 0 (or 2 on a "
+        "refusal) without any lock, file write or GitHub call; self-update runs "
+        "each lane's scan command this way before it accepts a generation",
+    )
     args = parser.parse_args()
     for field in (
         "gh_timeout",
@@ -1066,7 +1073,80 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def _env_lines(value: str) -> list[str]:
+    return [line.rstrip("\r") for line in value.splitlines() if line.rstrip("\r")]
+
+
+def lane_scan_argvs(env: dict[str, str]) -> list[list[str]]:
+    """The queue_scan.py arguments a tart-macos lane passes, from its rendered
+    environment, as providers/tart-macos/runner.sh builds them: the lane scan
+    (`queued_work`, or one `tier_queued_work` per tier class) and, when the
+    lane yields to a priority workflow, `priority_demand`. Every budget
+    setting is read from the environment, so these with that environment
+    are what the lane's scans parse.
+    """
+    repo = env.get("TARTCI_RUNNER_REPO") or env.get("PULP_RUNNER_REPO") or "Generous-Corp/pulp"
+    labels = (env.get("TARTCI_RUNNER_LABELS") or env.get("PULP_RUNNER_LABELS")
+              or "self-hosted,macOS,ARM64,pulp-build-vm")
+    lane_id = env.get("TARTCI_QUEUE_LANE_ID") or "lane"
+    state_dir = env.get("TARTCI_STATE_DIR") or "."
+    home = env.get("HOME") or str(Path.home())
+    cache = env.get("TARTCI_SHARED_QUEUE_CACHE") or f"{home}/.tartci/state/queue-discovery.json"
+    min_age = env.get("TARTCI_RUNNER_MIN_QUEUED_AGE_SECONDS") or "0"
+    event_log = env.get("TARTCI_EVENT_LOG") or ""
+    common = ["--state-file", f"{state_dir}/queue-scan.json", "--shared-cache-file", cache,
+              "--max-age-seconds", "0", "--min-age-seconds", min_age]
+    argvs: list[list[str]] = []
+    tiers: dict[str, list[str]] = {}
+    for entry in _env_lines(env.get("TARTCI_RUNNER_WORKFLOW_TIERS") or ""):
+        tier, _, workflow = entry.partition("|")
+        tiers.setdefault(tier, []).append(workflow)
+    if tiers:
+        for tier, workflows in tiers.items():
+            argvs.append(["--repo", repo, *(arg for w in workflows for arg in ("--workflow", w)),
+                          "--labels", f"{labels},{tier}", "--event-log", event_log,
+                          "--provider", "tart-macos-tier", "--lane-id", f"{lane_id}-{tier}",
+                          *common, "--match-labels", "1"])
+    else:
+        workflows = (_env_lines(env.get("TARTCI_RUNNER_WORKFLOW_NAMES") or "")
+                     or [env.get("TARTCI_RUNNER_WORKFLOW_NAME") or "Build and Test"])
+        argvs.append(["--repo", repo, *(arg for w in workflows for arg in ("--workflow", w)),
+                      "--event-log", event_log, "--labels", labels, "--provider", "tart-macos",
+                      "--lane-id", lane_id, *common, "--match-labels", "1"])
+    yield_workflow = env.get("TARTCI_YIELD_TO_WORKFLOW_NAME") or ""
+    if yield_workflow:
+        argvs.append(["--repo", env.get("TARTCI_YIELD_TO_REPO") or repo,
+                      "--workflow", yield_workflow,
+                      "--labels", env.get("TARTCI_YIELD_TO_LABELS") or "",
+                      "--job-statuses", "queued,in_progress", "--provider", "tart-macos-priority",
+                      "--exclude-assigned", "1", "--lane-id", f"{lane_id}-priority",
+                      "--state-file", f"{state_dir}/priority-queue-scan.json",
+                      "--shared-cache-file", cache, "--max-age-seconds", "0",
+                      "--match-labels", "1"])
+    return argvs
+
+
+def check_args_exit() -> int | None:
+    """Exit status for `--check-args`, or None when it was not given.
+
+    A malformed numeric environment value fails while argparse builds its
+    defaults, before parse_args can report it, as a ValueError. The lane's
+    scan fails the same way on every poll, so it is a refusal too (2).
+    """
+    if "--check-args" not in os.sys.argv[1:]:
+        return None
+    try:
+        parse_args()
+    except ValueError as exc:
+        print(f"queue_scan.py: error: {exc}", file=os.sys.stderr)
+        return 2
+    return 0
+
+
 def main() -> int:
+    checked = check_args_exit()
+    if checked is not None:
+        return checked
     args = parse_args()
     scanner: QueueScanner | None = None
     try:
