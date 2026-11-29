@@ -179,12 +179,15 @@ DEFAULT_RUNNER_VERSION=2.338.2
 DEFAULT_RUNNER_SHA256=25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388
 RUNNER_VERSION="${TARTCI_RUNNER_VERSION:-${PULP_RUNNER_VERSION:-$DEFAULT_RUNNER_VERSION}}"
 RUNNER_SHA256="${TARTCI_RUNNER_SHA256:-${PULP_RUNNER_SHA256:-}}"
-GUEST_HTTP_PROXY="${TARTCI_GUEST_HTTP_PROXY:-}"
-if [ -n "$GUEST_HTTP_PROXY" ]; then
-  [[ "$GUEST_HTTP_PROXY" =~ ^http://192\.168\.64\.1:([0-9]{1,5})$ ]] \
-    || { printf 'invalid TARTCI_GUEST_HTTP_PROXY: expected http://192.168.64.1:PORT\n' >&2; exit 1; }
-  [ "${BASH_REMATCH[1]}" -ge 1 ] && [ "${BASH_REMATCH[1]}" -le 65535 ] \
-    || { printf 'invalid TARTCI_GUEST_HTTP_PROXY port\n' >&2; exit 1; }
+# shellcheck source=providers/tart-macos/guest-proxy.lib.sh
+source "$TARTCI_ROOT/providers/tart-macos/guest-proxy.lib.sh"
+# The configured relay carries the port; each VM's proxy host is its own vmnet
+# gateway (tartci_guest_proxy_prepare in guest-proxy.lib.sh).
+GUEST_HTTP_PROXY_CONFIGURED="${TARTCI_GUEST_HTTP_PROXY:-}"
+GUEST_HTTP_PROXY=""
+if [ -n "$GUEST_HTTP_PROXY_CONFIGURED" ]; then
+  tartci_guest_proxy_configured_port "$GUEST_HTTP_PROXY_CONFIGURED" >/dev/null \
+    || { printf 'invalid TARTCI_GUEST_HTTP_PROXY: expected http://192.168.6[4-7].1:PORT\n' >&2; exit 1; }
 fi
 [ -n "$RUNNER_SHA256" ] || [ "$RUNNER_VERSION" != "$DEFAULT_RUNNER_VERSION" ] || \
   RUNNER_SHA256="$DEFAULT_RUNNER_SHA256"
@@ -2351,6 +2354,39 @@ capture_current_job(){
   esac
 }
 
+# What a stalled guest (stale heartbeat) or a job past JOB_TIMEOUT does, from
+# TARTCI_STALE_ACTION (profile key stale_action):
+#   cancel-run   (default) POST the workflow run's cancel, then stop the runner.
+#                That cancels every job of the run on every host, fails a
+#                merge_group entry and can cancel a release tag run.
+#   stop-runner  stop only this host's runner: the caller kills the listener
+#                and its rc 124 tears the VM down. Nothing is posted and the
+#                assignment receipt is kept. GitHub fails the orphaned job once
+#                its runner is gone; re-running it is the steward's call, never
+#                tartci's (docs/runbook.md, "A runner stopped mid-job").
+# Any value other than stop-runner keeps cancel-run.
+tartci_stale_action(){
+  case "${TARTCI_STALE_ACTION:-cancel-run}" in
+    stop-runner) printf stop-runner ;;
+    *) printf cancel-run ;;
+  esac
+}
+
+handle_stalled_assignment(){
+  local reason="$1" action receipt_event
+  action="$(tartci_stale_action)"
+  if [ "$action" = cancel-run ]; then
+    cancel_current_run || true
+    return 0
+  fi
+  receipt_event="$(printf '%s' "${CURRENT_JOB_RECEIPT:-}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("event") or "unknown")' 2>/dev/null || printf unknown)"
+  CURRENT_ASSIGNMENT_QUARANTINE="runner_stopped_$reason"
+  event runner_stopped "reason=$reason repo=$REPO run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-} event_type=$receipt_event stale_action=$action run_cancel=none" \
+    "reason=$reason" "repo=$REPO" "run_id=${CURRENT_RUN_ID:-}" "job_id=${CURRENT_JOB_ID:-}" \
+    "event_type=$receipt_event" "stale_action=$action"
+  return 0
+}
+
 cancel_current_run(){
   local receipt rc=0 deadline kind terminal_timeout run_conclusion
   terminal_timeout="${TARTCI_CANCEL_TERMINAL_TIMEOUT_SECS-30}"
@@ -2631,7 +2667,7 @@ run_runner_until_done_unlayered(){
        && [ "$guest_silent" -ge "$GUEST_HEARTBEAT_STALE" ]; then
       event guest_heartbeat_stale "silent=${guest_silent}s stale_after=${GUEST_HEARTBEAT_STALE}s assigned=$assigned run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-}" \
         "silent_s=$guest_silent" "assigned=$assigned"
-      [ "$assigned" = 0 ] || cancel_current_run || true
+      [ "$assigned" = 0 ] || handle_stalled_assignment guest_heartbeat_stale
       kill "$ssh_pid" 2>/dev/null || true
       wait "$ssh_pid" 2>/dev/null || true
       sed '/^TARTCI_GUEST_HEARTBEAT /d; s/^/[actions-runner] /' "$runner_log" >&2 || true
@@ -2736,12 +2772,16 @@ run_runner_until_done_unlayered(){
         event job_warn "elapsed=${job_elapsed}s"
       fi
       if [ "$job_elapsed" -ge "$JOB_TIMEOUT" ]; then
-        event job_timeout "elapsed=${job_elapsed}s run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-} rerun_eligible=pending-revalidation observation=$CURRENT_JOB_CAPTURE_STATUS"
-        cancel_current_run || true
-        for _ in $(seq 1 30); do
-          kill -0 "$ssh_pid" 2>/dev/null || break
-          sleep 2
-        done
+        event job_timeout "elapsed=${job_elapsed}s run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-} rerun_eligible=pending-revalidation observation=$CURRENT_JOB_CAPTURE_STATUS stale_action=$(tartci_stale_action)"
+        handle_stalled_assignment job_timeout
+        # A cancelled run gives the listener something to exit on; a stopped
+        # runner has nothing to wait for.
+        if [ "$(tartci_stale_action)" = cancel-run ]; then
+          for _ in $(seq 1 30); do
+            kill -0 "$ssh_pid" 2>/dev/null || break
+            sleep 2
+          done
+        fi
         kill -0 "$ssh_pid" 2>/dev/null && kill "$ssh_pid" 2>/dev/null || true
         wait "$ssh_pid" 2>/dev/null || true
         sed '/^TARTCI_GUEST_HEARTBEAT /d; s/^/[actions-runner] /' "$runner_log" >&2 || true
@@ -3391,6 +3431,21 @@ run_one(){
   # Opt-in ([guest_network] dns_servers); fail-open. Before the runner exists,
   # so every download the job makes resolves through the configured resolvers.
   tartci_apply_guest_dns "$ip"
+  heartbeat guest-proxy-probe
+  local proxy_rc=0
+  tartci_guest_proxy_prepare "$ip" "$GUEST_HTTP_PROXY_CONFIGURED" || proxy_rc=$?
+  if [ "$proxy_rc" -ne 0 ]; then
+    if [ "$proxy_rc" -eq 2 ]; then
+      note "[$i] guest stopped answering ssh before the proxy probe — discarding unregistered VM"
+      runtime_emit_complete fail guest_probe_ssh_failed 1 "" "$logdir"
+    else
+      note "[$i] guest cannot reach GitHub through the host relay — discarding unregistered VM"
+      runtime_emit_complete fail guest_proxy_unreachable 1 "" "$logdir"
+    fi
+    discard_current_vm
+    tartci_release_vm_lease
+    return 1
+  fi
   heartbeat ensuring-runner
   event runner_version "required=$RUNNER_VERSION"
   if ! ensure_runner_version "$ip"; then
@@ -4142,7 +4197,9 @@ if [ "$LOOP" = 1 ]; then
       # run_one returned and its VM is gone (checked above): say so before any
       # backoff, or the last in-run phase (admission-deferred, minting-jit,
       # job-running) reads as busy for the whole sleep.
-      if [ "$run_rc" = 0 ]; then heartbeat loop; else heartbeat backoff; sleep "$POLL"; fi
+      # A lane whose guests keep failing the proxy probe backs off further
+      # each time (tartci_guest_proxy_backoff_secs), up to 300 s.
+      if [ "$run_rc" = 0 ]; then heartbeat loop; else heartbeat backoff; sleep "$(tartci_guest_proxy_backoff_secs "$POLL")"; fi
       CURRENT_LABELS="$LABELS"
       # A denied warm hand-off leaves the VM parked on its own reservation.
       if [ -z "$WARM_VM" ] || [ "$resv" != "$WARM_RESV" ]; then

@@ -133,7 +133,9 @@ output nor an exit.
 `TARTCI_GUEST_HEARTBEAT_SECS` (30) into that session. Once the first one
 arrives, the host tears the VM down when the listener log has been silent for
 `TARTCI_GUEST_HEARTBEAT_STALE_SECS`: it records `guest_heartbeat_stale`,
-cancels an assigned job's run, and frees the slot. Every lane in the shipped
+cancels an assigned job's whole run (or, with `stale_action = "stop-runner"`,
+stops only this runner; see the runbook's "A runner stopped mid-job"), and
+frees the slot. Every lane in the shipped
 profiles sets it with `guest_heartbeat_stale_seconds = 600`. Before the first
 heartbeat (runner still starting, or a guest launcher from an older
 generation) silence proves nothing and the idle and job timeouts apply.

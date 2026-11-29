@@ -2541,6 +2541,54 @@ After any fix, `tartci vm-dhcp probe-now` makes the next lane probe at once
 instead of waiting out the 300 s cadence; a fix that changes the chain usually
 triggers it on its own.
 
+### A runner stopped mid-job (`stale_action`, `runner_stopped`)
+
+Two triggers end an assigned job from the host side: the guest heartbeat went
+silent for `guest_heartbeat_stale_seconds` (`guest_heartbeat_stale`), or the job
+reached `TARTCI_JOB_TIMEOUT_SECS` (`job_timeout`). The lane key `stale_action`
+(env `TARTCI_STALE_ACTION`) decides what happens next:
+
+| `stale_action` | What it does |
+|---|---|
+| `cancel-run` (default) | Revalidates the assignment, then `POST .../actions/runs/<id>/cancel`, then kills the listener and discards the VM. The cancel covers the whole workflow run: sibling jobs on other hosts, a `merge_group` entry (the queue ejects it) and a release tag run all end `cancelled`. |
+| `stop-runner` | Kills the listener and discards the VM. Posts nothing and keeps the assignment receipt. Records `runner_stopped` with `reason`, `repo`, `run_id`, `job_id` and `event_type`. Only this one job is affected. |
+
+The two values are the only accepted ones; the profile validator refuses any
+other. To canary `stop-runner` on one host, add `stale_action = "stop-runner"`
+to that host's lanes in `profiles/<host>-macos-fleet.toml`, render and reload
+the lanes, then watch `runner_stopped` events in each lane's `events.jsonl`.
+Rollback is removing the key.
+
+**Recovery after `stop-runner`.** tartci never re-runs anything. GitHub fails
+the orphaned job once it stops hearing from the runner, with a check-run
+annotation like "The self-hosted runner: ... lost communication with the
+server" (or "received a shutdown signal"). After that the steward decides:
+
+- **Pull request heads:** the steward's infra re-run (Shipyard
+  `merge_steward_cmd/infra_rerun.rs`) re-runs a required job that
+  `shipyard diagnose` classifies as `infra`. A lost-runner failure is `infra`
+  when the job recorded no steps (`lost_runner`), or when the failing step's
+  log carries "lost communication with the server" or "The runner has received
+  a shutdown signal" (`infra_marker`). The classifier does not yet read a failed
+  job's own annotations, so a runner lost after a step started, whose log
+  never received the line, reads as `real` and is not re-run. Whether GitHub
+  writes that line into the job log, and not only into the annotation, has not
+  been confirmed. Until Shipyard reads the annotation, check such a job by hand:
+  `ghapp api repos/<owner>/<repo>/check-runs/<job_id>/annotations`.
+- **Merge queue:** a failed `merge_group` job still ejects the entry. With
+  `queue.environment_requeue.enabled`, Shipyard's environment requeue allows one
+  re-enqueue per head when the check's annotations name a lost runner
+  (`RUNNER_LOST_ANNOTATIONS`). Only that job failed, so the batch's other
+  jobs and hosts were not cancelled with it.
+
+**Recovery after `cancel-run`** is worse. The run ends `cancelled` after a
+runner took the job, and Shipyard re-runs neither kind of check. The
+steward's transient re-run (`RerunTransient`, `transient_interruption.rs`)
+re-runs only a cancellation no runner ever took, created 16 to 20 minutes
+before it ended. One job cancelled after a runner took it makes the whole run
+a genuine result there. The infra re-run leaves cancelled checks to that path. So a
+`cancel-run` red stays red until someone re-runs it by hand.
+
 ### Holding a failed gate VM for debugging (`tartci held`, `[debug_hold]`)
 
 Off by default. Turning it on is a host behaviour change, so it is on per
@@ -2804,7 +2852,7 @@ lane is busy when any of these hold:
   takes its lease and clones BEFORE `tart run` exists, so this is the only
   signal during the clone;
 - its fresh heartbeat (`$TARTCI_STATE_DIR/<runner>.state.json`) names a phase
-  past waiting: `booting`, `ensuring-runner`,
+  past waiting: `booting`, `guest-proxy-probe`, `ensuring-runner`,
   `aqua-preflight`, `chrome-preflight`, `admission-check`,
   `admission-deferred`, `admission-error`, `minting-jit`, `idle-wait`,
   `idle-retarget-check`, `job-running`, `cancel-pending-terminal`. The
