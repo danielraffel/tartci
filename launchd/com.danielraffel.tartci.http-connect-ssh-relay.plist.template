@@ -14,6 +14,12 @@
         <string>127.0.0.0/8=127.0.0.1</string>
         <string>--allow-route</string>
         <string>192.168.64.0/24=192.168.64.1</string>
+        <string>--allow-route</string>
+        <string>192.168.65.0/24=192.168.65.1</string>
+        <string>--allow-route</string>
+        <string>192.168.66.0/24=192.168.66.1</string>
+        <string>--allow-route</string>
+        <string>192.168.67.0/24=192.168.67.1</string>
         <string>--relay-host</string>
         <string>$TARTCI_HTTP_RELAY_PRIMARY</string>
         <string>--relay-host</string>
