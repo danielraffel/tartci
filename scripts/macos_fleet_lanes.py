@@ -133,6 +133,7 @@ LANE_KEYS = {
     "fallback_preferred_hosts",
     "fallback_peer_max_age_seconds",
     "warm_vm", "warm_vm_max_park_seconds", "guest_heartbeat_stale_seconds",
+    "stale_action",
     "admission_precheck_overlap", "admission_precheck_overlap_backoff_seconds",
     "v2_gate_classes", "queue_merge_group_quota", "refresh_after_every_serve",
     "forced_discoveries_per_hour",
@@ -1173,6 +1174,11 @@ def load(path: Path) -> dict:
             fail(
                 f"lane {lane_id}: guest_heartbeat_stale_seconds must be an "
                 "integer from 120 through 3600"
+            )
+        stale_action = lane.get("stale_action")
+        if stale_action is not None and stale_action not in ("cancel-run", "stop-runner"):
+            fail(
+                f"lane {lane_id}: stale_action must be \"cancel-run\" or \"stop-runner\""
             )
         idle_timeout = lane.get("runner_idle_timeout_seconds")
         if idle_timeout is not None and (
@@ -3450,6 +3456,8 @@ def lane_plist(
         env["TARTCI_ASSIGNMENT_V2_TIER_ORDER"] = ",".join(slot_order)
     if "guest_heartbeat_stale_seconds" in lane:
         env["TARTCI_GUEST_HEARTBEAT_STALE_SECS"] = str(lane["guest_heartbeat_stale_seconds"])
+    if "stale_action" in lane:
+        env["TARTCI_STALE_ACTION"] = lane["stale_action"]
     if "runner_idle_timeout_seconds" in lane:
         env["TARTCI_RUNNER_IDLE_TIMEOUT_SECS"] = str(
             lane["runner_idle_timeout_seconds"]
