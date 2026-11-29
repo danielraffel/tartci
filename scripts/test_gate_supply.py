@@ -59,7 +59,7 @@ class ClassifyAndFitTests(unittest.TestCase):
         now = time.time()
         cases = {
             "waiting": "free", "backoff": "free", "loop": "free",
-            "booting": "in_flight", "minting-jit": "in_flight", "idle-wait": "in_flight",
+            "booting": "in_flight", "guest-proxy-probe": "in_flight", "minting-jit": "in_flight", "idle-wait": "in_flight",
             "job-running": "blocked", "vm-lease-denied": "blocked", "scan_blind": "blocked",
             "draining": "blocked", "yielded-storage-health": "blocked",
             "runner-version-deprecated": "blocked",

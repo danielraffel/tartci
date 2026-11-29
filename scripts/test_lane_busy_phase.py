@@ -83,6 +83,13 @@ class PhaseTests(unittest.TestCase):
         source = (ROOT / "providers/tart-macos/runner.sh").read_text()
         self.assertLess(source.index("heartbeat cloning"), source.index("tart clone"))
 
+    def test_guest_proxy_probe_is_busy(self) -> None:
+        # Named explicitly: the generic loop below passes if the phase is removed.
+        with tempfile.TemporaryDirectory() as td:
+            host = Host(Path(td))
+            host.beat("guest-proxy-probe")
+            self.assertEqual(host.probe().state, lane_busy.BUSY)
+
     def test_every_busy_phase_is_busy(self) -> None:
         for phase in sorted(lane_busy.BUSY_PHASES):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as td:

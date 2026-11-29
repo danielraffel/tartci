@@ -74,6 +74,7 @@ DISCARD_REASONS = (
     "aqua_preflight_failed", "chrome_preflight_failed", "runner_version_failed",
     "jit_repository_access_denied", "jit_repository_access_error",
     "jit_admission_denied", "boot_failed", "supervisor_signal", "teardown_restart",
+    "guest_proxy_unreachable",
 )
 LEASE_AXES = ("cores", "memory", "disk")
 LIFECYCLE_PHASES = ("pre_clone", "clone", "boot_ip", "ip_ssh", "prep", "register", "idle",

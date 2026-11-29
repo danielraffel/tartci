@@ -221,8 +221,12 @@ until it has owned relay state, so this does not impose a fleet-wide proxy.
 Both uppercase and lowercase proxy variables are owned, and `NO_PROXY` plus
 `no_proxy` are constrained to loopback; stale controller environment cannot
 bypass the measured relay path. The host address remains
-`http://127.0.0.1:49125`, while only guests receive
-`http://192.168.64.1:49125`.
+`http://127.0.0.1:49125`, while only guests receive a guest address. The
+configured `http://192.168.64.1:49125` carries the port: each guest is pointed at
+the `.1` gateway of the vmnet `/24` it booted on, anywhere in `192.168.64.0/22`.
+When `bridge100` is held, macOS puts new VMs on `192.168.65.0/24` behind
+`192.168.65.1`, and the relay admits each of the four `/24`s only on its own
+gateway.
 After first apply, removing or disabling the profile fails pool admission rather
 than silently leaving unprobed proxy state. Supported rollback is explicit and
 idle: `tartci pool off`, remove/disable the profile, then run
@@ -278,8 +282,12 @@ python3 scripts/render_launchd_template.py \
   > "$HOME/Library/LaunchAgents/com.danielraffel.pulp.tart-runner-macos-release.plist"
 ```
 
-`providers/tart-macos/runner.sh` writes `TARTCI_GUEST_HTTP_PROXY` into the
+`providers/tart-macos/runner.sh` writes the guest's derived proxy into the
 ephemeral Actions runner's `.env`; it never copies the host loopback address.
+Before installing the runner it sends one request through that proxy to
+`api.github.com` from inside the guest. When that fails it logs
+`guest_proxy_unreachable` with the gateway and proxy and discards the VM at once,
+instead of letting the runner idle out.
 Reload the controller with `bootout` plus `bootstrap`, then confirm its live
 `launchctl print` environment. `kickstart` retains the old environment.
 
@@ -311,7 +319,8 @@ then uses a fresh SSH transport per request. Do not add a persistent
 ControlMaster: a live but wedged multiplex socket can accept local connections
 while preventing every controller and guest from completing TLS. Before
 deployment, require repeated bounded `curl` and App-authenticated GitHub calls
-through `127.0.0.1:49125`; test `192.168.64.1:49125` from inside a disposable
+through `127.0.0.1:49125`; test the guest's gateway (`192.168.64.1:49125`, or
+`192.168.65.1:49125` when vmnet moved to `bridge101`) from inside a disposable
 guest. Keep this opt-in and measured per host rather than exporting proxy
 variables globally or applying it fleet-wide.
 

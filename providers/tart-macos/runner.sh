@@ -179,12 +179,15 @@ DEFAULT_RUNNER_VERSION=2.338.2
 DEFAULT_RUNNER_SHA256=25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388
 RUNNER_VERSION="${TARTCI_RUNNER_VERSION:-${PULP_RUNNER_VERSION:-$DEFAULT_RUNNER_VERSION}}"
 RUNNER_SHA256="${TARTCI_RUNNER_SHA256:-${PULP_RUNNER_SHA256:-}}"
-GUEST_HTTP_PROXY="${TARTCI_GUEST_HTTP_PROXY:-}"
-if [ -n "$GUEST_HTTP_PROXY" ]; then
-  [[ "$GUEST_HTTP_PROXY" =~ ^http://192\.168\.64\.1:([0-9]{1,5})$ ]] \
-    || { printf 'invalid TARTCI_GUEST_HTTP_PROXY: expected http://192.168.64.1:PORT\n' >&2; exit 1; }
-  [ "${BASH_REMATCH[1]}" -ge 1 ] && [ "${BASH_REMATCH[1]}" -le 65535 ] \
-    || { printf 'invalid TARTCI_GUEST_HTTP_PROXY port\n' >&2; exit 1; }
+# shellcheck source=providers/tart-macos/guest-proxy.lib.sh
+source "$TARTCI_ROOT/providers/tart-macos/guest-proxy.lib.sh"
+# The configured relay carries the port; each VM's proxy host is its own vmnet
+# gateway (tartci_guest_proxy_prepare in guest-proxy.lib.sh).
+GUEST_HTTP_PROXY_CONFIGURED="${TARTCI_GUEST_HTTP_PROXY:-}"
+GUEST_HTTP_PROXY=""
+if [ -n "$GUEST_HTTP_PROXY_CONFIGURED" ]; then
+  tartci_guest_proxy_configured_port "$GUEST_HTTP_PROXY_CONFIGURED" >/dev/null \
+    || { printf 'invalid TARTCI_GUEST_HTTP_PROXY: expected http://192.168.6[4-7].1:PORT\n' >&2; exit 1; }
 fi
 [ -n "$RUNNER_SHA256" ] || [ "$RUNNER_VERSION" != "$DEFAULT_RUNNER_VERSION" ] || \
   RUNNER_SHA256="$DEFAULT_RUNNER_SHA256"
@@ -3366,6 +3369,14 @@ run_one(){
   # Opt-in ([guest_network] dns_servers); fail-open. Before the runner exists,
   # so every download the job makes resolves through the configured resolvers.
   tartci_apply_guest_dns "$ip"
+  heartbeat guest-proxy-probe
+  if ! tartci_guest_proxy_prepare "$ip" "$GUEST_HTTP_PROXY_CONFIGURED"; then
+    note "[$i] guest cannot reach GitHub through the host relay — discarding unregistered VM"
+    runtime_emit_complete fail guest_proxy_unreachable 1 "" "$logdir"
+    discard_current_vm
+    tartci_release_vm_lease
+    return 1
+  fi
   heartbeat ensuring-runner
   event runner_version "required=$RUNNER_VERSION"
   if ! ensure_runner_version "$ip"; then

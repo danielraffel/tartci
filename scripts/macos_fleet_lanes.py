@@ -162,15 +162,12 @@ REPLACED_AGENT = re.compile(
     r"[a-z0-9.-]+[.]tart-runner-[a-z0-9.-]+)$"
 )
 PERSISTENT_AGENT = re.compile(r"^actions[.]runner[.][A-Za-z0-9_.-]+$")
-NETWORK_PROXY_ENV = {
-    "HTTP_PROXY": "http://127.0.0.1:49125",
-    "HTTPS_PROXY": "http://127.0.0.1:49125",
-    "http_proxy": "http://127.0.0.1:49125",
-    "https_proxy": "http://127.0.0.1:49125",
-    "NO_PROXY": "127.0.0.1,localhost,::1",
-    "no_proxy": "127.0.0.1,localhost,::1",
-    "TARTCI_GUEST_HTTP_PROXY": "http://192.168.64.1:49125",
-}
+# The network profile's controller environment, verbatim. Its guest value is the
+# relay port carrier (network_profile.VMNET_GATEWAY_OCTETS): runner.sh points each
+# guest at its own vmnet gateway in 192.168.64.0/22.
+NETWORK_PROXY_ENV = dict(network_profile.PROXY_ENV)
+if not network_profile.guest_proxy_is_valid(NETWORK_PROXY_ENV["TARTCI_GUEST_HTTP_PROXY"]):
+    raise ValueError("network profile guest proxy is outside vmnet's 192.168.64.0/22 gateways")
 
 
 PERSISTENT_START_GRACE_SECONDS = float(os.environ.get("TARTCI_PERSISTENT_START_GRACE_SECS", "45"))

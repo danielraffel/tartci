@@ -16,6 +16,7 @@ import contextlib
 import fcntl
 import glob
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -39,6 +40,17 @@ RELAY_LABEL = "com.danielraffel.network.http-connect-ssh-relay"
 RELAY_TEMPLATE = ROOT / "launchd/com.danielraffel.tartci.http-connect-ssh-relay.plist.template"
 HOST_PROXY = "http://127.0.0.1:49125"
 GUEST_PROXY = "http://192.168.64.1:49125"
+# vmnet's shared bridges take 192.168.64.0/22: bridge100 is 192.168.64.0/24, and
+# when it is held macOS moves new VMs to the next /24 (192.168.65.0/24 on m5,
+# 2026-11-28). The relay admits each of those /24s only on its own .1 gateway, and
+# the runner points each guest at the gateway of the /24 it booted on, so
+# GUEST_PROXY carries only the port. Nothing outside this range is admitted.
+VMNET_GATEWAY_OCTETS = (64, 65, 66, 67)
+VMNET_RELAY_ROUTES = tuple(
+    f"192.168.{octet}.0/24=192.168.{octet}.1" for octet in VMNET_GATEWAY_OCTETS
+)
+RELAY_ROUTES = ("127.0.0.0/8=127.0.0.1",) + VMNET_RELAY_ROUTES
+_GUEST_PROXY_SHAPE = re.compile(r"http://192\.168\.(6[4-7])\.1:([0-9]{1,5})")
 GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PROXY_ENV = {
     "HTTP_PROXY": HOST_PROXY,
@@ -220,6 +232,38 @@ def is_macos_controller(value: dict[str, Any]) -> bool:
     )
 
 
+def guest_proxy_is_valid(value: object) -> bool:
+    """True when value is http://192.168.6[4-7].1:PORT, the shape runner.sh accepts."""
+    if not isinstance(value, str):
+        return False
+    match = _GUEST_PROXY_SHAPE.fullmatch(value)
+    return bool(match) and 1 <= int(match.group(2)) <= 65535
+
+
+def relay_allow_routes(arguments: object) -> list[str]:
+    """The routes the relay itself parses from a plist's ProgramArguments.
+
+    Runs the relay's own parse_args over the arguments after `network-relay`,
+    so attached values (--allow-route=...), abbreviations and a dangling final
+    flag are read exactly as the relay reads them. Raises ValueError on
+    arguments the relay would refuse, before any plist is applied.
+    """
+    if not isinstance(arguments, list) or not all(isinstance(a, str) for a in arguments):
+        raise ValueError("relay ProgramArguments must be a list of strings")
+    if "network-relay" not in arguments:
+        raise ValueError("relay ProgramArguments must run `network-relay`")
+    relay_args = arguments[arguments.index("network-relay") + 1:]
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import http_connect_ssh_relay as relay  # pylint: disable=import-outside-toplevel
+
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            parsed = relay.parse_args(relay_args)
+    except SystemExit as error:
+        raise ValueError("relay arguments are malformed; the relay would refuse them") from error
+    return [f"{network}={destination}" for network, destination in parsed.allow_route]
+
+
 def desired_relay_plist(home: Path, profile: RelayProfile) -> dict[str, Any]:
     source = re.sub(rb"<!--.*?-->", b"", RELAY_TEMPLATE.read_bytes(), flags=re.DOTALL)
     value = plistlib.loads(source)
@@ -240,6 +284,10 @@ def desired_relay_plist(home: Path, profile: RelayProfile) -> dict[str, Any]:
     rendered = replace(value)
     if rendered.get("Label") != RELAY_LABEL:
         raise ValueError("relay template label invariant changed")
+    if relay_allow_routes(rendered.get("ProgramArguments")) != list(RELAY_ROUTES):
+        raise ValueError("relay template routes must be loopback plus vmnet's 192.168.64.0/22 gateways")
+    if not guest_proxy_is_valid(GUEST_PROXY):
+        raise ValueError("guest proxy must be http://192.168.6[4-7].1:PORT")
     return rendered
 
 
