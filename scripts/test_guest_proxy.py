@@ -108,6 +108,13 @@ class PrepareTests(unittest.TestCase):
         self.assertIn("reason=probe_failed", got["events"])
         self.assertLess(got["seconds"], 30)
 
+    def test_octal_looking_zero_and_http_overrides_are_normalized(self) -> None:
+        got = self.prepare("192.168.65.4", CONFIGURED, env=(
+            "export TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=08 TARTCI_GUEST_PROXY_MAX_TIME=00 "
+            "TARTCI_GUEST_PROXY_PROBE_URL=http://example.com/"))
+        self.assertEqual(got["out"], "rc=0 proxy=http://192.168.65.1:49125")
+        self.assertIn("--connect-timeout '8' --max-time '60' 'https://api.github.com/'", got["ssh"])
+
     def test_overrides_that_could_alter_the_guest_command_are_ignored(self) -> None:
         got = self.prepare("192.168.65.4", CONFIGURED, env=(
             "export TARTCI_GUEST_PROXY_PROBE_URL=\"https://x/'; touch /tmp/pwn; '\" "
@@ -115,7 +122,7 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(got["out"], "rc=0 proxy=http://192.168.65.1:49125")
         self.assertNotIn("touch", got["ssh"])
         self.assertNotIn("id;", got["ssh"])
-        self.assertIn("--connect-timeout '5' --max-time '40' 'https://api.github.com/'", got["ssh"])
+        self.assertIn("--connect-timeout '35' --max-time '60' 'https://api.github.com/'", got["ssh"])
 
     def test_unconfigured_proxy_is_a_no_op(self) -> None:
         got = self.prepare("192.168.65.4", "")
@@ -126,7 +133,7 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(got["out"], "rc=0 proxy=http://192.168.65.1:49125")
         self.assertIn("admin@192.168.65.4", got["ssh"])
         self.assertIn("--proxy 'http://192.168.65.1:49125'", got["ssh"])
-        self.assertIn("--connect-timeout '5'", got["ssh"])
+        self.assertIn("--connect-timeout '35'", got["ssh"])
         self.assertIn("https://api.github.com/", got["ssh"])
         self.assertNotIn("192.168.64.1", got["ssh"])
         self.assertEqual(got["events"].strip(),
