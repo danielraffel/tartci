@@ -3291,6 +3291,11 @@ def lane_plist(
         # Visible in the plist and the lane's environment; the age above is
         # what makes the lane overflow-only.
         env["TARTCI_HOST_OVERFLOW"] = "1"
+        # `tartci host mode home` goes back to the lane's own age.
+        env["TARTCI_RUNNER_LANE_MIN_QUEUED_AGE_SECONDS"] = str(lane.get("min_queued_age_seconds", 0))
+    if "overflow_min_queued_age_seconds" in host:
+        # The age `tartci host mode away` applies (runner default 1200).
+        env["TARTCI_HOST_OVERFLOW_MIN_QUEUED_AGE_SECONDS"] = str(host["overflow_min_queued_age_seconds"])
     if lane.get("runtime_measure"):
         env["TARTCI_RUNTIME_MEASURE"] = "1"
         env["TARTCI_RUNTIME_STORE"] = f"{host['home']}/.tartci/runtime"

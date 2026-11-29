@@ -53,6 +53,7 @@ would do; **write** changes host state.
 | `tartci pool drain` | writes participation 0 and pool state `draining`; disables restart of receipt-owned runner agents; the running job finishes | capacity floor (last host serving a required label); a persistent Actions runner without an authoritative idle receipt (exits nonzero, stays pending) |
 | `tartci pool undrain` | exact inverse of a drain: re-enables the agents and reopens admission; also resets the runner breaker (`scripts/runner_breaker.py`), and succeeds when only the breaker is holding the host | pool is not `draining` and the runner breaker holds nothing |
 | `tartci pool off [--now]` | closes admission and boots out owned agents immediately | capacity floor; a lane is mid-job (exit 12) unless `--now` |
+| `tartci host mode [auto\|home\|away]` | writes `~/.tartci/state/host-mode`; lanes apply it on their next poll (`away`: every lane takes only jobs queued at least the overflow age, default 1200 s) | an unknown mode (exit 2) |
 | `tartci pool on` | restores exactly the services the fleet profile receipt names | receipt rejected |
 | `tartci pool repair-lock` | removes an orphaned pool transition lock | admission open, owner alive, or a runner or VM is active (exit 5) |
 | `tartci launchd reload <label>` | full bootout and bootstrap; re-reads the plist | the lane is mid-job (exit 3) unless `--allow-mid-job` |

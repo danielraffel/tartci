@@ -567,6 +567,8 @@ source "$TARTCI_ROOT/providers/tart-macos/pr-class-yield.lib.sh"
 source "$TARTCI_ROOT/providers/tart-macos/vm-dhcp.lib.sh"
 # shellcheck source=providers/tart-macos/runner-breaker.lib.sh
 source "$TARTCI_ROOT/providers/tart-macos/runner-breaker.lib.sh"
+# shellcheck source=providers/tart-macos/host-mode.lib.sh
+source "$TARTCI_ROOT/providers/tart-macos/host-mode.lib.sh"
 # shellcheck source=providers/tart-macos/lease-fit.lib.sh
 source "$TARTCI_ROOT/providers/tart-macos/lease-fit.lib.sh"
 # shellcheck source=providers/tart-macos/heartbeat-keepalive.lib.sh
@@ -3830,6 +3832,9 @@ if [ "$LOOP" = 1 ]; then
     # next pass.
     tartci_warm_tick || true
     [ -z "$CURRENT_VM" ] || continue
+    # `tartci host mode home|away|auto`, re-read every poll: away makes every
+    # lane overflow-only (host-mode.lib.sh).
+    ! declare -F tartci_host_mode_apply >/dev/null || tartci_host_mode_apply
     if ! tartci_pool_admission_open; then
       tartci_slot_priority_withdraw
       note "pool $(tartci_pool_read_state) — no new macOS admission; waiting ${POLL}s"
@@ -4237,6 +4242,7 @@ else
   tartci_storage_health_check "$TART_HOME" \
     || die "storage health refused one-shot admission"
   tartci_pool_admission_open || die "pool $(tartci_pool_read_state): refusing one-shot admission"
+  ! declare -F tartci_host_mode_apply >/dev/null || tartci_host_mode_apply
   # Loop mode claims the host-wide Apple guest slot before calling run_one.
   # --once enters run_one directly, so make the same atomic reservation here;
   # the inventory value is bounded and must be numeric before it can be used.

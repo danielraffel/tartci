@@ -57,6 +57,7 @@
 #   tartci runtime <summary|export|recent|backfill|prune|complete>
 #   tartci windows run         # boot the Windows QEMU VM (provider script)
 #   tartci pool <on|drain|off|status> # durable host admission and participation
+#   tartci host mode [auto|home|away] # away: every lane takes only jobs that already waited
 #   tartci pool status --usage [--range 24h] [--json] # slot occupancy, idle-with-demand, discards
 #   tartci held <list|inspect NAME|stop NAME|delete NAME|expire>  # failed gate VMs kept for debugging ([debug_hold])
 #                              # --plan: print the transition, write nothing;
@@ -370,6 +371,33 @@ cmd_version() {
 
 cmd_status() {
   tartci_toml_exec_or_python3 "$HERE/scripts/status.py" "$@"
+}
+
+# `tartci host mode [auto|home|away]`: this host's participation mode, read by
+# every lane each poll (providers/tart-macos/host-mode.lib.sh). `home` is normal
+# participation, `away` makes every lane overflow-only (jobs queued at least the
+# overflow age, default 1200 s), `auto` (the default) is what the profile says.
+cmd_host() {
+  local usage="usage: tartci host mode [auto|home|away]"
+  [ "${1:-}" = mode ] || { echo "$usage" >&2; return 2; }
+  shift
+  local file="${TARTCI_HOST_MODE_FILE:-$HOME/.tartci/state/host-mode}" value
+  case "${1:-}" in
+    '')
+      value="$(tr -d '[:space:]' <"$file" 2>/dev/null || true)"
+      case "$value" in home|away|auto) ;; *) value=auto ;; esac
+      echo "host mode: $value"
+      ;;
+    auto|home|away)
+      mkdir -p "$(dirname "$file")"
+      printf '%s\n' "$1" >"$file.tmp.$$" && mv -f "$file.tmp.$$" "$file"
+      "$(tartci_verified_python 2>/dev/null || echo /usr/bin/python3)" \
+        "$HERE/scripts/manual_change_log.py" "host mode $1" "set" >/dev/null 2>&1 || true
+      echo "host mode: $1 (lanes apply it on their next poll)"
+      ;;
+    -h|--help) echo "$usage" ;;
+    *) echo "$usage" >&2; return 2 ;;
+  esac
 }
 
 cmd_host_profile() {
@@ -1490,13 +1518,16 @@ PY
       runner_breaker_json="$("$status_python" "$HERE/scripts/runner_breaker.py" status --json 2>/dev/null)" \
         || runner_breaker_json='{"state":"unreadable"}'
       [ -n "$runner_breaker_json" ] || runner_breaker_json='{"state":"unreadable"}'
+      local host_mode
+      host_mode="$(tr -d '[:space:]' <"${TARTCI_HOST_MODE_FILE:-$HOME/.tartci/state/host-mode}" 2>/dev/null || true)"
+      case "$host_mode" in home|away|auto) ;; *) host_mode=auto ;; esac
       if [ "$status_json" = 1 ]; then
         local lease_fit_json
         lease_fit_json="$("$status_python" "$HERE/scripts/lease_fit.py" report --agents-dir "$agents_dir" 2>/dev/null)" \
           || lease_fit_json='{"managed":null}'
         [ -n "$lease_fit_json" ] || lease_fit_json='{"managed":null}'
-        printf '{"host":"%s","state":"%s","participating":%s,"pool_transition_lock":%s,"fleet":%s,"lease_fit":%s,"warm_vm":%s,"reclaim":%s,"power":%s,"launchd_timers":%s,"launcher":%s,"store":%s,"runner_breaker":%s,"runners":[' \
-          "$host" "$state" "$([ "$part" = 1 ] && echo true || echo false)" "$lock_health_json" "$fleet_readiness" "$lease_fit_json" "$warm_vm_json" "$reclaim_json" "$power_json" "$launchd_timers_json" "$launcher_json" "$store_json" "$runner_breaker_json"
+        printf '{"host":"%s","state":"%s","participating":%s,"pool_transition_lock":%s,"fleet":%s,"lease_fit":%s,"warm_vm":%s,"reclaim":%s,"power":%s,"launchd_timers":%s,"launcher":%s,"store":%s,"runner_breaker":%s,"host_mode":"%s","runners":[' \
+          "$host" "$state" "$([ "$part" = 1 ] && echo true || echo false)" "$lock_health_json" "$fleet_readiness" "$lease_fit_json" "$warm_vm_json" "$reclaim_json" "$power_json" "$launchd_timers_json" "$launcher_json" "$store_json" "$runner_breaker_json" "$host_mode"
         local first=1 label loaded owned
         while IFS= read -r label; do
           [ -n "$label" ] || continue
@@ -1513,6 +1544,11 @@ EOF
         echo "state: $state"
         echo "participating: $([ "$part" = 1 ] && echo yes || echo 'NO (opted out)')"
         "$status_python" "$HERE/scripts/runner_breaker.py" status 2>/dev/null || echo "runner breaker: UNREADABLE"
+        case "$host_mode" in
+          away) echo "host mode: away (overflow: every lane takes only jobs that have already waited; \`tartci host mode home\` to undo)" ;;
+          home) echo "host mode: home (normal participation)" ;;
+          *) echo "host mode: auto (as the fleet profile renders)" ;;
+        esac
         "$status_python" "$HERE/scripts/warm_vm_status.py" 2>/dev/null || echo "warm vm: UNREADABLE"
         "$status_python" "$HERE/scripts/reclaim_status.py" 2>/dev/null || echo "reclaim: UNREADABLE"
         "$status_python" "$HERE/scripts/power_status.py" 2>/dev/null || echo "power: UNREADABLE"
@@ -1738,6 +1774,7 @@ case "${1:-help}" in
   version|--version|-V) shift; cmd_version "$@" ;;
   status)  shift; cmd_status "$@" ;;
   host-profile) shift; cmd_host_profile "$@" ;;
+  host)    shift; cmd_host "$@" ;;
   network-profile) shift; cmd_network_profile "$@" ;;
   leases)  shift; cmd_leases "$@" ;;
   governor) shift; cmd_governor "$@" ;;
