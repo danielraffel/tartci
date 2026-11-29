@@ -96,6 +96,9 @@ COLLAPSE_SECS = 60
 # Evidence kept: the newest never-connected VMs and the last few trips.
 EVIDENCE_KEEP = 10
 TRIPS_KEEP = 20
+# Streak rows kept: one hour of failures at the 60 s collapse floor, so the
+# span test sees the oldest live failure however fast the host fails.
+STREAK_KEEP = 64
 
 Event = Tuple[str, str]
 
@@ -309,9 +312,11 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
             collapse = _int_env("TARTCI_RUNNER_BREAKER_COLLAPSE_SECS", COLLAPSE_SECS, 0)
             if not streak or now - float(streak[-1]["at"]) >= collapse:
                 streak.append(row)
-            state["streak"] = streak[-max(EVIDENCE_KEEP, k_value()):]
-            last_k = streak[-k_value():]
-            if len(last_k) >= k_value() and last_k[-1]["at"] - last_k[0]["at"] >= span_secs():
+            streak = streak[-STREAK_KEEP:]
+            state["streak"] = streak
+            # The span runs from the oldest live failure, not the K-th newest:
+            # a host that fails every 2 minutes must still trip.
+            if len(streak) >= k_value() and streak[-1]["at"] - streak[0]["at"] >= span_secs():
                 events.extend(_open(state, now, "streak"))
                 tripped = True
         elif is_probe:
