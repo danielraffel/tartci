@@ -2350,6 +2350,39 @@ capture_current_job(){
   esac
 }
 
+# What a stalled guest (stale heartbeat) or a job past JOB_TIMEOUT does, from
+# TARTCI_STALE_ACTION (profile key stale_action):
+#   cancel-run   (default) POST the workflow run's cancel, then stop the runner.
+#                That cancels every job of the run on every host, fails a
+#                merge_group entry and can cancel a release tag run.
+#   stop-runner  stop only this host's runner: the caller kills the listener
+#                and its rc 124 tears the VM down. Nothing is posted and the
+#                assignment receipt is kept. GitHub fails the orphaned job once
+#                its runner is gone; re-running it is the steward's call, never
+#                tartci's (docs/runbook.md, "A runner stopped mid-job").
+# Any value other than stop-runner keeps cancel-run.
+tartci_stale_action(){
+  case "${TARTCI_STALE_ACTION:-cancel-run}" in
+    stop-runner) printf stop-runner ;;
+    *) printf cancel-run ;;
+  esac
+}
+
+handle_stalled_assignment(){
+  local reason="$1" action receipt_event
+  action="$(tartci_stale_action)"
+  if [ "$action" = cancel-run ]; then
+    cancel_current_run || true
+    return 0
+  fi
+  receipt_event="$(printf '%s' "${CURRENT_JOB_RECEIPT:-}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("event") or "unknown")' 2>/dev/null || printf unknown)"
+  CURRENT_ASSIGNMENT_QUARANTINE="runner_stopped_$reason"
+  event runner_stopped "reason=$reason repo=$REPO run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-} event_type=$receipt_event stale_action=$action run_cancel=none" \
+    "reason=$reason" "repo=$REPO" "run_id=${CURRENT_RUN_ID:-}" "job_id=${CURRENT_JOB_ID:-}" \
+    "event_type=$receipt_event" "stale_action=$action"
+  return 0
+}
+
 cancel_current_run(){
   local receipt rc=0 deadline kind terminal_timeout run_conclusion
   terminal_timeout="${TARTCI_CANCEL_TERMINAL_TIMEOUT_SECS-30}"
@@ -2628,7 +2661,7 @@ run_runner_until_done_unlayered(){
        && [ "$guest_silent" -ge "$GUEST_HEARTBEAT_STALE" ]; then
       event guest_heartbeat_stale "silent=${guest_silent}s stale_after=${GUEST_HEARTBEAT_STALE}s assigned=$assigned run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-}" \
         "silent_s=$guest_silent" "assigned=$assigned"
-      [ "$assigned" = 0 ] || cancel_current_run || true
+      [ "$assigned" = 0 ] || handle_stalled_assignment guest_heartbeat_stale
       kill "$ssh_pid" 2>/dev/null || true
       wait "$ssh_pid" 2>/dev/null || true
       sed '/^TARTCI_GUEST_HEARTBEAT /d; s/^/[actions-runner] /' "$runner_log" >&2 || true
@@ -2731,12 +2764,16 @@ run_runner_until_done_unlayered(){
         event job_warn "elapsed=${job_elapsed}s"
       fi
       if [ "$job_elapsed" -ge "$JOB_TIMEOUT" ]; then
-        event job_timeout "elapsed=${job_elapsed}s run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-} rerun_eligible=pending-revalidation observation=$CURRENT_JOB_CAPTURE_STATUS"
-        cancel_current_run || true
-        for _ in $(seq 1 30); do
-          kill -0 "$ssh_pid" 2>/dev/null || break
-          sleep 2
-        done
+        event job_timeout "elapsed=${job_elapsed}s run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-} rerun_eligible=pending-revalidation observation=$CURRENT_JOB_CAPTURE_STATUS stale_action=$(tartci_stale_action)"
+        handle_stalled_assignment job_timeout
+        # A cancelled run gives the listener something to exit on; a stopped
+        # runner has nothing to wait for.
+        if [ "$(tartci_stale_action)" = cancel-run ]; then
+          for _ in $(seq 1 30); do
+            kill -0 "$ssh_pid" 2>/dev/null || break
+            sleep 2
+          done
+        fi
         kill -0 "$ssh_pid" 2>/dev/null && kill "$ssh_pid" 2>/dev/null || true
         wait "$ssh_pid" 2>/dev/null || true
         sed '/^TARTCI_GUEST_HEARTBEAT /d; s/^/[actions-runner] /' "$runner_log" >&2 || true
