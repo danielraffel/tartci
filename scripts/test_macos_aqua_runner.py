@@ -406,6 +406,37 @@ class AquaRunnerTest(unittest.TestCase):
         calls = (self.home / "launchctl.log").read_text(encoding="utf-8")
         self.assertIn(f"bootout gui/{os.getuid()}/com.tartci.test", calls)
 
+    def test_a_dropped_ssh_session_does_not_boot_out_the_runner(self) -> None:
+        # The host reattaches over a new session; the launcher must neither die
+        # on the broken pipe nor boot the LaunchAgent out when its stdout goes.
+        marker = self.home / "runner-ran"
+        self.install_fake_runner(marker, block=True)
+        self.put_jit()
+        self.env["TARTCI_GUEST_HEARTBEAT_SECS"] = "1"
+        process = subprocess.Popen(
+            [str(GUEST), "run", "com.tartci.test"],
+            env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        for _ in range(50):
+            if marker.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(marker.exists(), "mock runner never reached its live state")
+        # The first beat is printed after the launcher has set up its traps.
+        for line in process.stdout:
+            if "TARTCI_GUEST_HEARTBEAT" in line:
+                break
+        process.stdout.close()
+        process.send_signal(signal.SIGHUP)
+        time.sleep(3.5)  # past several beats
+        alive = process.poll() is None
+        calls = (self.home / "launchctl.log").read_text(encoding="utf-8")
+        process.terminate()
+        _, err = process.communicate(timeout=10)
+        self.assertTrue(alive, f"launcher exited when its session dropped rc={process.returncode} {err}")
+        # The launcher boots out once before it starts the runner; none after.
+        self.assertNotIn("bootout", calls.split("kickstart", 1)[1])
+
     def test_disconnect_leaves_no_runner_process_behind(self) -> None:
         # The runner-child shell defers its TERM trap while ./run.sh runs in
         # the foreground, so only a process-group teardown stops a blocked run.
