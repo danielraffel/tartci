@@ -113,6 +113,16 @@ class HostModeCliTests(unittest.TestCase):
             self.assertEqual((home / ".tartci/state/host-mode").read_text(), "away\n")
 
     @testing_support.requires_tomllib
+    def test_show_without_a_mode_file_reads_auto_quietly(self) -> None:
+        # The redirect from a missing file failed before stderr was silenced,
+        # so `pool status` on a host that never set a mode printed an error.
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            proc = self.run_cli(home)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("host mode: auto", proc.stdout)
+            self.assertEqual(proc.stderr, "")
+
     def test_set_and_show(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
