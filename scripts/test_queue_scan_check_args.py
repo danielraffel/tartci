@@ -60,7 +60,11 @@ class CheckArgsTests(unittest.TestCase):
             result = self.check(env, argv)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "")
-        self.assertEqual(sorted(self.root.iterdir()), [])
+        # Apple's system Python may cache bytecode under ~/Library; nothing
+        # the scanner owns (state, discovery cache, locks) is created.
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()
+                                if path.name != "Library"), [])
+        self.assertFalse((self.root / "Library" / "Logs").exists())
 
     def test_a_malformed_numeric_setting_is_a_refusal(self) -> None:
         env = {**self.env, "TARTCI_QUEUE_RUN_PAGES": "abc"}
