@@ -9,7 +9,7 @@
       "profiles/m5-macos-fleet.toml",
       "profiles/m5studio-macos-fleet.toml"
     ],
-    "profiles_sha256": "1bab88c14979782a629be000c710035eaa38952d7f489137e4eb436222e7a9a0"
+    "profiles_sha256": "09b684f489912b2d8c1ee115323b84df022969da47dc94799545721f5294cb80"
   },
   "registrations": [
     {
@@ -330,6 +330,60 @@
         "ARM64",
         "vellum-host-m3",
         "vellum-build-macos"
+      ],
+      "workflows": [
+        "Locked macOS GPU proof"
+      ]
+    },
+    {
+      "profile": "m3-macos-fleet",
+      "host_id": "studio",
+      "lane": "vellum-gate-pr",
+      "repo": "Generous-Corp/vellum",
+      "assignment_mode": "legacy",
+      "class_label": "vellum-sterile-consumer",
+      "labels": [
+        "self-hosted",
+        "macOS",
+        "ARM64",
+        "vellum-host-m3",
+        "vellum-sterile-consumer"
+      ],
+      "workflows": [
+        "Locked macOS GPU proof"
+      ]
+    },
+    {
+      "profile": "m3-macos-fleet",
+      "host_id": "studio",
+      "lane": "vellum-gate-pr",
+      "repo": "Generous-Corp/vellum",
+      "assignment_mode": "legacy",
+      "class_label": "vellum-build-macos",
+      "labels": [
+        "self-hosted",
+        "macOS",
+        "ARM64",
+        "vellum-host-m3",
+        "vellum-build-macos"
+      ],
+      "workflows": [
+        "Locked macOS GPU proof"
+      ]
+    },
+    {
+      "profile": "m3-macos-fleet",
+      "host_id": "studio",
+      "lane": "vellum-gate-pr",
+      "repo": "Generous-Corp/vellum",
+      "assignment_mode": "legacy",
+      "class_label": "vellum-build-macos-merge-group",
+      "labels": [
+        "self-hosted",
+        "macOS",
+        "ARM64",
+        "vellum-host-m3",
+        "vellum-build-macos-merge-group"
       ],
       "workflows": [
         "Locked macOS GPU proof"

@@ -72,6 +72,11 @@ parentheses.
 - Fleet changes go to one host first. `tartci fleet-macos self-update --apply`
   updates one host at a time and defers while another host is draining,
   updating or unreadable (`scripts/fleet_self_update.py`).
+- Self-update puts back the pool it found. A host an operator turned off
+  stays off: it is updated with the pool off and never turned on, including
+  by its rollback and recovery. An operator drain or opt-out is not updated.
+  Only a host self-update itself took out comes back on. The attempt
+  receipt's `pool_restored` names the state it restored.
 - A host's running supervisors execute the installed support generation, not a
   git checkout. Readiness is judged against the installed generation.
 - Off-by-default features stay off until turned on per host
