@@ -11,18 +11,25 @@ as covering queued jobs and waited for them.
 
 One breaker per host, in BREAKER_DIR/breaker.json, shared by every lane:
 
-* closed: lanes boot as usual. Each VM whose runner was launched and exited
-  without connecting is recorded `never_connected`; any connect, on any lane,
-  clears the streak. K (3) in a row that span at least SPAN_SECS (600) open
-  the breaker. The span is what keeps one transient failure from tripping
-  it: three lanes that boot into the same two-minute network blip fail
-  together, and that is one event, not three.
+* closed: lanes boot as usual. Only the m5 signature is recorded
+  `never_connected`: the listener hit its startup cap, the runner shell was
+  up in the guest (`TARTCI_DIAG aqua-runner-shell`), and no connect line was
+  ever logged. Guest prep failures (the FetchContent rsync, rc=1), idle
+  retargets and stale heartbeats record nothing; counting them would have
+  drained m5studio on 2026-11-25 while a sibling lane was running a job. Any
+  connect, on any lane, clears the streak. Rows closer than COLLAPSE_SECS
+  (60) are one event, and rows older than STREAK_MAX_AGE_SECS (1 h) no longer
+  count. K (3) events in a row that span at least SPAN_SECS (600) open it.
 * open: no lane boots (`check` answers `backoff` before the job claim, so a
   backed-off lane publishes nothing). The lane whose record opened it runs
   `tartci pool drain` (bounded; a refusal, such as the capacity floor's, is
-  recorded and the breaker keeps holding on its own). After the cooldown
-  (COOLDOWN_SECS, 1800, doubled after each failed probe up to
-  MAX_COOLDOWN_SECS, 14400), a lane waiting at the drained admission gate
+  recorded and the breaker keeps holding on its own). It drains only a pool
+  that is `on`: a pool an operator or self-update already drained or turned
+  off is never adopted, so the breaker never undrains it. After the cooldown
+  (COOLDOWN_SECS, 1800; doubled after each failed probe up to
+  MAX_COOLDOWN_SECS, 14400, only on a host that is `away` or renders
+  TARTCI_HOST_OVERFLOW=1, so a fleet-wide GitHub incident costs a core host at
+  most one cooldown after it ends), a lane waiting at the drained admission gate
   undrains the pool (only a drain the breaker made itself, and only while
   the pool is still draining) and the breaker goes to probing.
 * probing: exactly one lane is answered `probe` and boots one VM; the rest
@@ -32,7 +39,7 @@ One breaker per host, in BREAKER_DIR/breaker.json, shared by every lane:
   A probe lane that returns before launching a runner (no demand, claim
   covered, admission refused) cancels its turn.
 
-Claims: while the breaker is not closed, or the streak is at least one,
+Claims: while the breaker is not closed, or the streak has a row from the last hour,
 `job_claim.py status --publish` publishes no claims (`claims_withheld`).
 A host has to prove its runners connect before its boots count against
 anyone else's. Old consumers simply see fewer claims, the fail-open
@@ -82,6 +89,10 @@ SPAN_SECS = 600
 COOLDOWN_SECS = 1800
 MAX_COOLDOWN_SECS = 4 * 3600
 PROBE_REPORT_SECS = 1500
+# A streak row older than this no longer counts, for the trip or for
+# withholding claims; rows closer together than COLLAPSE_SECS are one event.
+STREAK_MAX_AGE_SECS = 3600
+COLLAPSE_SECS = 60
 # Evidence kept: the newest never-connected VMs and the last few trips.
 EVIDENCE_KEEP = 10
 TRIPS_KEEP = 20
@@ -166,6 +177,32 @@ def locked() -> Iterator[Dict[str, Any]]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def mobile_host() -> bool:
+    """Away (`tartci host mode away`) or an overflow profile: a host whose
+    outage can last a day, so failed probes may back off further."""
+    if os.environ.get("TARTCI_HOST_OVERFLOW") == "1":
+        return True
+    path = pathlib.Path(os.environ.get(
+        "TARTCI_HOST_MODE_FILE", str(pathlib.Path.home() / ".tartci" / "state" / "host-mode")
+    )).expanduser()
+    try:
+        return path.read_text(encoding="utf-8").strip() == "away"
+    except OSError:
+        return False
+
+
+def live_streak(state: Dict[str, Any], now: float) -> List[Dict[str, Any]]:
+    rows = []
+    for row in state.get("streak") or []:
+        try:
+            at = float(row.get("at"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if now - at <= STREAK_MAX_AGE_SECS:
+            rows.append(row)
+    return rows
+
+
 def claims_withheld(state: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Why this host's boot claims must not count on other hosts, or None.
 
@@ -179,13 +216,15 @@ def claims_withheld(state: Optional[Dict[str, Any]] = None) -> Optional[str]:
         return None
     if value.get("state") != "closed":
         return "runner_unreachable_" + str(value.get("state"))
-    if value.get("streak"):
+    if live_streak(value, time.time()):
         return "runner_unconnected_streak"
     return None
 
 
 def _open(state: Dict[str, Any], now: float, cause: str) -> List[Event]:
-    failed = int(state.get("failed_probes") or 0)
+    # Doubling only on a mobile host: on a core host a fleet-wide GitHub
+    # incident would otherwise leave every host idle for hours after it ends.
+    failed = int(state.get("failed_probes") or 0) if mobile_host() else 0
     cooldown = min(cooldown_secs() * (2 ** failed), MAX_COOLDOWN_SECS)
     streak = list(state.get("streak") or [])
     first = streak[0]["at"] if streak else now
@@ -265,7 +304,11 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
         evidence.append(dict(row, at=iso(now)))
         state["evidence"] = evidence[-EVIDENCE_KEEP:]
         if current == "closed":
-            streak = list(state.get("streak") or []) + [row]
+            streak = live_streak(state, now)
+            # Lanes that failed in the same blip are one event.
+            collapse = _int_env("TARTCI_RUNNER_BREAKER_COLLAPSE_SECS", COLLAPSE_SECS, 0)
+            if not streak or now - float(streak[-1]["at"]) >= collapse:
+                streak.append(row)
             state["streak"] = streak[-max(EVIDENCE_KEEP, k_value()):]
             last_k = streak[-k_value():]
             if len(last_k) >= k_value() and last_k[-1]["at"] - last_k[0]["at"] >= span_secs():
@@ -365,7 +408,7 @@ def status() -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "enabled": True,
         "state": state.get("state"),
-        "streak": len(state.get("streak") or []),
+        "streak": len(live_streak(state, now)),
         "k": k_value(),
         "span_s": span_secs(),
         "claims_withheld": claims_withheld(state),

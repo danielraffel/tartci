@@ -3,6 +3,9 @@ name = "m5-macos-fleet"
 
 [host]
 id = "m5"
+# A travelling laptop: `tartci host mode away` is allowed here (overflow-only
+# while away). Renders nothing; remove to refuse `host mode away`.
+mobile = true
 # The SSH alias other fleet hosts reach this one by (self-update peers).
 ssh = "m5"
 home = "/Users/danielraffel"

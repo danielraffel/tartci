@@ -3,9 +3,12 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # RUNNER_BREAKER_* state is read by runner.sh
 #
-# A VM whose guest runner was launched and exited without ever printing
-# "Connected to GitHub", "Listening for Jobs" or "Running job:" is recorded
-# never_connected; any connect on any lane clears the streak. Three in a row
+# A VM whose runner shell started in the guest (`TARTCI_DIAG
+# aqua-runner-shell` in its log) and that hit the listener startup cap without
+# ever printing "Connected to GitHub", "Listening for Jobs" or "Running job:"
+# is recorded never_connected; any connect on any lane clears the streak. No
+# other exit is evidence: guest prep failing (the FetchContent rsync, rc=1), an
+# idle retarget, or a stale heartbeat before the connect record nothing. Three in a row
 # spanning at least 10 min open the breaker: no lane boots (checked before the
 # job claim, so a backed-off lane publishes nothing), the host drains itself
 # with `tartci pool drain`, and after a cooldown one probe VM decides. See
@@ -18,6 +21,8 @@ RUNNER_BREAKER_PROBE=0
 # Per listener: the runner was launched in the guest, and it connected.
 RUNNER_BREAKER_LAUNCHED=0
 RUNNER_BREAKER_CONNECTED=0
+# Set by the listener when it ended the VM at the startup cap.
+RUNNER_BREAKER_STARTUP_TIMEOUT=0
 # Set when this lane's record opened the breaker; it drains after teardown.
 RUNNER_BREAKER_TRIPPED=0
 
@@ -89,6 +94,12 @@ tartci_runner_breaker_cancel(){
 tartci_runner_breaker_launched(){
   RUNNER_BREAKER_LAUNCHED=1
   RUNNER_BREAKER_CONNECTED=0
+  RUNNER_BREAKER_STARTUP_TIMEOUT=0
+}
+
+# The listener ended this VM at the startup cap without a connect.
+tartci_runner_breaker_startup_timeout(){
+  RUNNER_BREAKER_STARTUP_TIMEOUT=1
 }
 
 # Called from the listener loop with the runner log; records the first connect.
@@ -113,8 +124,18 @@ tartci_runner_breaker_listener_done(){
   RUNNER_BREAKER_LAUNCHED=0
   if [ "$RUNNER_BREAKER_CONNECTED" = 1 ]; then
     RUNNER_BREAKER_CONNECTED=0
+    RUNNER_BREAKER_STARTUP_TIMEOUT=0
     return 0
   fi
+  # Only the signature counts: the startup cap, with the runner shell up. Any
+  # other unconnected exit records nothing, and a probe turn stays set so
+  # tartci_runner_breaker_after_run cancels it rather than counting it.
+  if [ "$RUNNER_BREAKER_STARTUP_TIMEOUT" != 1 ] \
+     || ! grep -q 'TARTCI_DIAG aqua-runner-shell' "$log" 2>/dev/null; then
+    RUNNER_BREAKER_STARTUP_TIMEOUT=0
+    return 0
+  fi
+  RUNNER_BREAKER_STARTUP_TIMEOUT=0
   RUNNER_BREAKER_PROBE=0
   tartci_runner_breaker_enabled || return 0
   case "$elapsed" in ''|*[!0-9]*) elapsed="" ;; esac
@@ -136,7 +157,17 @@ tartci_runner_breaker_after_run(){
 
 # `tartci pool <sub>` on behalf of the breaker, bounded, outcome recorded.
 tartci_runner_breaker_pool(){
-  local sub="$1" out rc=0
+  local sub="$1" out rc=0 pool_state
+  if [ "$sub" = drain ]; then
+    # Never adopt someone else's drain: an operator or self-update that
+    # already drained (or turned off) the pool keeps it. The breaker still
+    # holds the lanes itself.
+    pool_state="$(tartci_pool_read_state 2>/dev/null || echo unknown)"
+    if [ "$pool_state" != on ]; then
+      _tartci_runner_breaker_call "" drained --rc 5 --output "pool already $pool_state" >/dev/null
+      return 0
+    fi
+  fi
   out="$(TARTCI_RUNNER_BREAKER_SELF=1 python3 "$TARTCI_ROOT/scripts/bounded_command.py" \
     --timeout "${TARTCI_RUNNER_BREAKER_POOL_TIMEOUT_SECS:-300}" --operation runner-breaker-pool -- \
     "${TARTCI_RUNNER_BREAKER_POOL_CMD:-$TARTCI_ROOT/tartci}" pool "$sub" </dev/null 2>&1)" || rc=$?

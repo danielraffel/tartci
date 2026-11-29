@@ -4520,3 +4520,16 @@ class OverflowHostTests(unittest.TestCase):
     def test_the_runner_breaker_can_be_turned_off_per_host(self) -> None:
         envs = self.envs(self.profile("runner_breaker = false\n"))
         self.assertEqual({env.get("TARTCI_RUNNER_BREAKER") for env in envs.values()}, {"0"})
+
+    def test_mobile_is_a_boolean_that_renders_nothing(self) -> None:
+        shipped = fleet.load(HOST_CONFIGS["m5"])
+        self.assertIs(shipped["host"]["mobile"], True, "m5 may be set `tartci host mode away`")
+        for env in self.envs(shipped).values():
+            self.assertNotIn("TARTCI_HOST_OVERFLOW", env)
+        with self.assertRaisesRegex(ValueError, "host.mobile must be a boolean"):
+            tmp = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, tmp, True)
+            path = tmp / "m5-macos-fleet.toml"
+            path.write_text(HOST_CONFIGS["m5"].read_text(encoding="utf-8")
+                            .replace("mobile = true\n", 'mobile = "yes"\n', 1), encoding="utf-8")
+            fleet.load(path)

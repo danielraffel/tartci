@@ -98,7 +98,7 @@ HOST_KEYS = {
     "job_claim_max_age_seconds",
     "home_volume_floor_mode",
     "vm_dhcp_breaker", "runner_breaker",
-    "overflow", "overflow_min_queued_age_seconds",
+    "overflow", "overflow_min_queued_age_seconds", "mobile",
     "external_root", "external_only_mode",
 }
 # An overflow host (`host.overflow = true`) takes only jobs that have already
@@ -676,6 +676,11 @@ def load(path: Path) -> dict:
     overflow = host.get("overflow")
     if overflow is not None and type(overflow) is not bool:
         fail("host.overflow must be a boolean")
+    # A mobile host (a laptop) may be set `tartci host mode away`; it renders
+    # nothing and changes no default.
+    mobile = host.get("mobile")
+    if mobile is not None and type(mobile) is not bool:
+        fail("host.mobile must be a boolean")
     overflow_age = host.get("overflow_min_queued_age_seconds")
     if overflow_age is not None and (overflow is not True or type(overflow_age) is not int
                                      or not 60 <= overflow_age <= 7200):

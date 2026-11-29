@@ -441,8 +441,11 @@ class PublishWithheldTests(unittest.TestCase):
         self.assertEqual([c["vm"] for c in local["claims"]], ["vm-a"])
 
     def test_one_unconnected_vm_is_enough_to_withhold(self) -> None:
-        self.write_breaker({"state": "closed", "streak": [{"vm": "x", "at": 1}]})
+        self.write_breaker({"state": "closed", "streak": [{"vm": "x", "at": time.time() - 60}]})
         self.assertEqual(self.publish()["claims"], [])
+        # An hour-old row no longer withholds anything.
+        self.write_breaker({"state": "closed", "streak": [{"vm": "x", "at": time.time() - 4000}]})
+        self.assertEqual(len(self.publish()["claims"]), 1)
 
     def test_a_closed_breaker_with_no_streak_publishes(self) -> None:
         self.write_breaker({"state": "closed", "streak": []})

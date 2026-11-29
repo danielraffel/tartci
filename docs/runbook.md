@@ -4758,12 +4758,16 @@ fleet without slowing the hosts that are healthy. Three pieces make that safe.
   `tartci fleet-macos self-update --peer-away m5 --reason "travelling"`, and
   `--peer-back m5` on return (see the self-update section above).
 
-**Switch it by hand, at run time.** `tartci host mode away` makes every lane
+**Switch it by hand, at run time.** On a host whose profile declares
+`[host] mobile = true` (m5) or `overflow = true`, `tartci host mode away` makes every lane
 take only jobs that have already waited the overflow age (below), on the
 lanes' next poll, with no profile edit or reinstall. `tartci host mode home`
 is normal participation, even on an `overflow = true` host. `tartci host mode
 auto`, the default, does what the profile says. `tartci host mode` prints the
 current mode and `tartci pool status` shows it (`host_mode` in `--json`).
+`away` is refused (exit 3) on any other host: a core host set away by mistake
+serves nothing younger than 20 minutes while the capacity floor still counts
+it as serving.
 Each lane logs `host_mode mode=...` when it sees a change. The runner breaker
 below applies in every mode.
 
@@ -4797,19 +4801,23 @@ job.
 Each host keeps one breaker (`scripts/runner_breaker.py`,
 `~/.tartci/state/runner-breaker/breaker.json`), on by default:
 
-- **What counts.** A VM whose runner was launched in the guest and exited
-  without `Connected to GitHub`, `Listening for Jobs` or `Running job:` in its
-  log. A JIT mint failure, a VM with no address (the DHCP breaker owns that)
-  and a lane that is stopped do not count. Any connect on any lane clears the
-  streak.
-- **Opens** after 3 such VMs in a row that span at least 10 minutes. The span
-  keeps one transient failure from tripping it: three lanes that boot into the
-  same two-minute network blip fail together, and that is one event.
+- **What counts.** Only the m5 signature: the listener ended the VM at its
+  180 s startup cap, the runner shell was up in the guest (`TARTCI_DIAG
+  aqua-runner-shell` in its log), and no `Connected to GitHub`, `Listening for
+  Jobs` or `Running job:` line ever appeared. Guest prep failures (the
+  FetchContent rsync, rc=1), idle retargets, stale heartbeats, JIT mint
+  failures and VMs with no address do not count. Any connect on any lane
+  clears the streak.
+- **Opens** after 3 such events in a row that span at least 10 minutes.
+  Failures less than 60 s apart are one event (three lanes that boot into the
+  same network blip), and an event older than an hour no longer counts.
   `TARTCI_RUNNER_BREAKER_K` (never below 2) and
   `TARTCI_RUNNER_BREAKER_SPAN_SECS` override the defaults.
 - **While open**, no lane boots. The check runs before the job claim, so a
   lane that backs off publishes nothing. The lane whose VM opened it runs
-  `tartci pool drain` after its VM is gone and records the result. If the
+  `tartci pool drain` after its VM is gone and records the result, but only
+  when the pool is `on`. A pool an operator or self-update already drained or
+  turned off is left as it is and is never the breaker's to undrain. If the
   drain is refused (for example by the capacity floor), the breaker keeps the
   lanes idle on its own and the pool stays `on`. Lanes report heartbeat
   `runner-unreachable`.
@@ -4817,12 +4825,15 @@ Each host keeps one breaker (`scripts/runner_breaker.py`,
   whose runner never connected, `tartci job-claim status --publish` publishes
   no claims (`claims_withheld`). A host has to prove its runners connect before
   its boots hold back anyone else.
-- **Recovers by itself.** After a cooldown (30 minutes, doubled after each
-  failed probe, at most 4 hours; `TARTCI_RUNNER_BREAKER_COOLDOWN_SECS`), a lane
+- **Recovers by itself.** After a cooldown (30 minutes;
+  `TARTCI_RUNNER_BREAKER_COOLDOWN_SECS`), a lane
   waiting at the drained gate undrains the pool. It only undrains a drain it
   made itself and only while the pool is still draining. Then exactly one lane
   boots one probe VM. If its runner connects, the breaker closes
-  (`runner_reachable`). If not, it opens again and drains. Automatic recovery
+  (`runner_reachable`). If not, it opens again and drains. Only on a host that
+  is `away` or has `overflow = true` does each failed probe double the
+  cooldown, up to 4 hours. A core host keeps 30 minutes, so after a fleet-wide
+  GitHub incident it is serving again within one cooldown. Automatic recovery
   needs a supervisor that is still running; one that exited stays disabled
   until `pool undrain`.
 - **Reset by hand** with `tartci pool undrain`. It closes the breaker and, if

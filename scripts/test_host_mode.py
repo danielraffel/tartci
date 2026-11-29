@@ -16,6 +16,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import testing_support  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "providers" / "tart-macos" / "host-mode.lib.sh"
 RUNNER = ROOT / "providers" / "tart-macos" / "runner.sh"
@@ -78,9 +82,30 @@ class HostModeCliTests(unittest.TestCase):
         return subprocess.run([str(ROOT / "tartci"), "host", "mode", *args], env=env,
                               capture_output=True, text=True, check=False, cwd=ROOT)
 
+    @staticmethod
+    def profile(home: Path, host_lines: str) -> None:
+        path = home / ".config/tartci/macos-fleet-profile.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('schema = 1\n[host]\nid = "m5"\n' + host_lines)
+
+    def test_away_is_refused_on_a_core_host(self) -> None:
+        # A core host set away by mistake serves nothing younger than 20 min
+        # while the capacity floor still counts it as serving.
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(self.run_cli(home, "away").returncode, 3, "no profile at all")
+            self.profile(home, "")
+            proc = self.run_cli(home, "away")
+            self.assertEqual(proc.returncode, 3)
+            self.assertIn("mobile = true", proc.stderr)
+            self.assertFalse((home / ".tartci/state/host-mode").exists())
+            self.assertEqual(self.run_cli(home, "home").returncode, 0, "home is always allowed")
+
+    @testing_support.requires_tomllib
     def test_set_and_show(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
+            self.profile(home, "mobile = true\n")
             self.assertIn("host mode: auto", self.run_cli(home).stdout)
             proc = self.run_cli(home, "away")
             self.assertEqual(proc.returncode, 0, proc.stderr)

@@ -2665,6 +2665,7 @@ run_runner_until_done_unlayered(){
     if [ "$assigned" = 0 ] && [ "$listening_at" = 0 ] \
        && [ "$idle_elapsed" -ge "${LISTENER_STARTUP_CAP:-180}" ]; then
       event listener_startup_timeout "elapsed=${idle_elapsed}s cap=${LISTENER_STARTUP_CAP:-180}s never_listening=1 rerun_eligible=false"
+      ! declare -F tartci_runner_breaker_startup_timeout >/dev/null || tartci_runner_breaker_startup_timeout
       kill "$ssh_pid" 2>/dev/null || true
       wait "$ssh_pid" 2>/dev/null || true
       sed '/^TARTCI_GUEST_HEARTBEAT /d; s/^/[actions-runner] /' "$runner_log" >&2 || true
