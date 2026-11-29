@@ -2613,7 +2613,7 @@ run_runner_until_done_unlayered(){
     return 1
   fi
   # From here a runner that exits without connecting is breaker evidence.
-  tartci_runner_breaker_launched
+  ! declare -F tartci_runner_breaker_launched >/dev/null || tartci_runner_breaker_launched
   start="$(date +%s)"
   [ "$ASSIGNMENT_V2_IDLE_RETARGET_SECS" -le 0 ] \
     || retarget_next=$((start + ASSIGNMENT_V2_IDLE_RETARGET_SECS))
@@ -2635,7 +2635,7 @@ run_runner_until_done_unlayered(){
       sed '/^TARTCI_GUEST_HEARTBEAT /d; s/^/[actions-runner] /' "$runner_log" >&2 || true
       return 124
     fi
-    tartci_runner_breaker_watch "$vm" "$runner_log"
+    ! declare -F tartci_runner_breaker_watch >/dev/null || tartci_runner_breaker_watch "$vm" "$runner_log"
     if [ "$listening_at" = 0 ] && grep -q 'Listening for Jobs' "$runner_log" 2>/dev/null; then
       listening_at="$now"
       tartci_lifecycle_mark listening "$now"
@@ -3103,6 +3103,13 @@ run_one(){
   fi
   if ! declare -F tartci_vm_dhcp_refusal_reason >/dev/null; then
     tartci_vm_dhcp_refusal_reason(){ :; }
+  fi
+  # The same for the runner breaker library (runner-breaker.lib.sh).
+  if ! declare -F tartci_runner_breaker_check >/dev/null; then
+    tartci_runner_breaker_check(){ return 0; }
+  fi
+  if ! declare -F tartci_runner_breaker_listener_done >/dev/null; then
+    tartci_runner_breaker_listener_done(){ :; }
   fi
   # Before the first early return, not beside the other CURRENT_* resets: the
   # pre-clone admission bail below returns above those.
@@ -3829,7 +3836,7 @@ if [ "$LOOP" = 1 ]; then
       heartbeat draining
       # A drain the runner breaker made lifts itself for one probe VM once its
       # cooldown is over; any other drain is left alone.
-      tartci_runner_breaker_tick
+      ! declare -F tartci_runner_breaker_tick >/dev/null || tartci_runner_breaker_tick
       sleep "$POLL"
       continue
     fi
@@ -4039,7 +4046,7 @@ if [ "$LOOP" = 1 ]; then
       # shellcheck disable=SC2034 # read by tartci_vm_dhcp_cancel (vm-dhcp.lib.sh)
       VM_DHCP_PROBE_BLOCKED_BY=""
       run_one "$i" "$selected_labels" "$selected_tier" || run_rc=$?
-      tartci_runner_breaker_after_run
+      ! declare -F tartci_runner_breaker_after_run >/dev/null || tartci_runner_breaker_after_run
       # A boot that a short-job-first event stood for and that ran no job.
       ! declare -F tartci_slot_priority_short_outcome >/dev/null \
         || tartci_slot_priority_short_outcome "" "" no_job
@@ -4256,7 +4263,7 @@ else
   note "ephemeral macOS runner ONCE; golden=$GOLDEN labels=$selected_labels workflow_tier=$selected_tier"
   run_rc=0
   run_one 1 "$selected_labels" "$selected_tier" || run_rc=$?
-  tartci_runner_breaker_after_run
+  ! declare -F tartci_runner_breaker_after_run >/dev/null || tartci_runner_breaker_after_run
   # --once has no loop-tail accounting pass. Release a granted probe when the
   # one-shot turn returned before cloning, exactly as loop mode does.
   if [ "${VM_DHCP_PROBE:-0}" = 1 ] && [ "${VM_DHCP_PROBE_REPORTED:-0}" != 1 ]; then

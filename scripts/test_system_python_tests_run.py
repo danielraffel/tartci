@@ -46,7 +46,7 @@ SELF_DECLARED = "3.9-safe"
 # to which tests must run on 3.9.
 EXPECTED_SELF_DECLARED = frozenset({
     "denial_reclaim", "disk_available", "disk_watchdog", "external_only_policy", "gate_reserve_fit", "home_volume_floor", "launchd_interval_guard",
-    "pool_log", "state_age", "vm_dhcp_breaker",
+    "pool_log", "runner_breaker", "state_age", "vm_dhcp_breaker",
 })
 
 LANES = ("3.11-only: asserts a macos_fleet_lanes surface (pool status, validate, render), "

@@ -340,7 +340,7 @@ class RunnerWiringTests(unittest.TestCase):
         calls = [line for line in source.splitlines()
                  if line.strip().startswith("run_one ") and "|| run_rc=$?" in line]
         self.assertEqual(len(calls), 2)
-        self.assertEqual(source.count("  tartci_runner_breaker_after_run\n"), 2)
+        self.assertEqual(source.count("|| tartci_runner_breaker_after_run\n"), 2)
 
     def test_the_drained_admission_gate_ticks_the_breaker(self) -> None:
         source = RUNNER.read_text()
