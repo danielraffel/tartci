@@ -18,11 +18,18 @@
 # Callers provide: event, note, ssh (with SSH_OPTS, SSH_KEY_PRIV, VM_USER).
 
 TARTCI_GUEST_PROXY_PROBE_URL="${TARTCI_GUEST_PROXY_PROBE_URL:-https://api.github.com/}"
+# The overrides are spliced into the guest's shell source, so each is checked
+# here: a URL with a quote, space or other shell metacharacter, or a timeout
+# that is not a positive integer, falls back to its default.
+[[ "$TARTCI_GUEST_PROXY_PROBE_URL" =~ ^https?://[A-Za-z0-9._~:/?#@%+=,-]+$ ]] \
+  || TARTCI_GUEST_PROXY_PROBE_URL="https://api.github.com/"
 # The connect timeout is what catches an unreachable gateway (a reset or no
 # route fails at TCP connect). The total stays above the relay's own 30 s
 # --connect-deadline so a slow but working relay is not mistaken for a dead one.
 TARTCI_GUEST_PROXY_CONNECT_TIMEOUT="${TARTCI_GUEST_PROXY_CONNECT_TIMEOUT:-5}"
 TARTCI_GUEST_PROXY_MAX_TIME="${TARTCI_GUEST_PROXY_MAX_TIME:-40}"
+case "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" in ''|*[!0-9]*|0) TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=5 ;; esac
+case "$TARTCI_GUEST_PROXY_MAX_TIME" in ''|*[!0-9]*|0) TARTCI_GUEST_PROXY_MAX_TIME=40 ;; esac
 
 # Succeeds when $1 is a configured guest proxy: http://192.168.6[4-7].1:PORT
 # with PORT in 1-65535. Prints the port.
@@ -67,7 +74,13 @@ tartci_guest_proxy_prepare(){
       "reason=gateway_out_of_range"
     return 1
   fi
-  ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
+  # curl's own deadlines start only once curl runs in the guest, so the whole
+  # ssh call also gets a host-side wall-clock bound: a stalled SSH session or
+  # guest shell cannot hold the VM past it (rc=124).
+  python3 "${TARTCI_ROOT:?}/scripts/bounded_command.py" \
+    --timeout "$((TARTCI_GUEST_PROXY_MAX_TIME + TARTCI_GUEST_PROXY_CONNECT_TIMEOUT + 15))" \
+    --operation guest_proxy_probe -- \
+  ssh -n ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
     "curl -sS -o /dev/null --noproxy '' --proxy '$proxy' --connect-timeout '$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT' --max-time '$TARTCI_GUEST_PROXY_MAX_TIME' '$TARTCI_GUEST_PROXY_PROBE_URL'" \
     </dev/null >/dev/null 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then

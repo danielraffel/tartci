@@ -16,6 +16,7 @@ import contextlib
 import fcntl
 import glob
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -49,7 +50,7 @@ VMNET_RELAY_ROUTES = tuple(
     f"192.168.{octet}.0/24=192.168.{octet}.1" for octet in VMNET_GATEWAY_OCTETS
 )
 RELAY_ROUTES = ("127.0.0.0/8=127.0.0.1",) + VMNET_RELAY_ROUTES
-_GUEST_PROXY_SHAPE = re.compile(r"^http://192\.168\.(6[4-7])\.1:([0-9]{1,5})$")
+_GUEST_PROXY_SHAPE = re.compile(r"http://192\.168\.(6[4-7])\.1:([0-9]{1,5})")
 GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PROXY_ENV = {
     "HTTP_PROXY": HOST_PROXY,
@@ -235,19 +236,32 @@ def guest_proxy_is_valid(value: object) -> bool:
     """True when value is http://192.168.6[4-7].1:PORT, the shape runner.sh accepts."""
     if not isinstance(value, str):
         return False
-    match = _GUEST_PROXY_SHAPE.match(value)
+    match = _GUEST_PROXY_SHAPE.fullmatch(value)
     return bool(match) and 1 <= int(match.group(2)) <= 65535
 
 
 def relay_allow_routes(arguments: object) -> list[str]:
-    """The --allow-route values of a relay plist's ProgramArguments, in order."""
-    if not isinstance(arguments, list):
-        return []
-    return [
-        str(arguments[index + 1])
-        for index, arg in enumerate(arguments[:-1])
-        if arg == "--allow-route"
-    ]
+    """The routes the relay itself parses from a plist's ProgramArguments.
+
+    Runs the relay's own parse_args over the arguments after `network-relay`,
+    so attached values (--allow-route=...), abbreviations and a dangling final
+    flag are read exactly as the relay reads them. Raises ValueError on
+    arguments the relay would refuse, before any plist is applied.
+    """
+    if not isinstance(arguments, list) or not all(isinstance(a, str) for a in arguments):
+        raise ValueError("relay ProgramArguments must be a list of strings")
+    if "network-relay" not in arguments:
+        raise ValueError("relay ProgramArguments must run `network-relay`")
+    relay_args = arguments[arguments.index("network-relay") + 1:]
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import http_connect_ssh_relay as relay  # pylint: disable=import-outside-toplevel
+
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            parsed = relay.parse_args(relay_args)
+    except SystemExit as error:
+        raise ValueError("relay arguments are malformed; the relay would refuse them") from error
+    return [f"{network}={destination}" for network, destination in parsed.allow_route]
 
 
 def desired_relay_plist(home: Path, profile: RelayProfile) -> dict[str, Any]:
