@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from bounded_subprocess import run_bounded
-from slot_demand import DemandDetail, parse_short_jobs
+from slot_demand import DemandDetail, job_labels, parse_short_jobs
+import queue_head_inversion
 from observation_lock import FairObservationLock, ObservationBackoff, ObservationTimeout, timed_out
 from gh_identity import (
     NO_VALID_CREDENTIALS,
@@ -763,6 +764,8 @@ class QueueScanner:
                 raise ValueError(f"jobs is not a list for run {run_id}")
             run_matches = 0
             for job in jobs:
+                if isinstance(job, dict):
+                    self._note_started(detail, run, job)
                 if (
                     not isinstance(job, dict)
                     or str(job.get("status", "")).lower() not in self.job_statuses
@@ -819,11 +822,71 @@ class QueueScanner:
         # from the runs and jobs read above (no further call).
         if getattr(self.args, "detail_file", None):
             detail.write(self.args.detail_file)
+        # Diagnostics and the (default-off) inversion detector read the same
+        # detail; both only append to the lane's event log.
+        queue_head_inversion.record_from_args(detail.as_dict(), self.args)
         return matches
+
+    def _note_started(self, detail: DemandDetail, run: dict, job: dict) -> None:
+        """Jobs with this scan's labels that already hold a runner (inversion evidence)."""
+        if str(job.get("status", "")).lower() not in {"in_progress", "completed"}:
+            return
+        if not job.get("runner_name") or not job.get("started_at"):
+            return
+        labels = set(job_labels(job))
+        if self.args.match_labels and (not labels or not labels.issubset(self.labels)):
+            return
+        detail.note_started(run, job)
 
     def scan(self) -> int:
         with self._state_lock():
             return self._scan_locked()
+
+
+# The settings the fleet API budget check reads. Rendered lanes set none of
+# them, so these are what a lane runs with; the profile validator reads them.
+BUDGET_DEFAULTS = {
+    "TARTCI_QUEUE_RUN_PAGES": 2,
+    "TARTCI_QUEUE_JOB_FETCHES": 5,
+    "TARTCI_QUEUE_DISCOVERY_TTL_SECS": 160,
+    "TARTCI_QUEUE_EXPECTED_FLEET_HOSTS": 3,
+    "TARTCI_QUEUE_EXPECTED_DISCOVERY_NAMESPACES": 4,
+    "TARTCI_QUEUE_FLEET_API_BUDGET_PER_HOUR": 4000,
+}
+
+
+def scan_maximum_calls(max_run_pages: int, max_job_fetches: int) -> int:
+    """Most API calls one discovery makes.
+
+    One workflow lookup, three status page windows, and job fetches. Two more
+    calls are reserved for the bounded stale-workflow-ID recovery: the failed
+    status request plus the replacement workflow lookup.
+    """
+    return 3 + (3 * max_run_pages) + max_job_fetches
+
+
+def fleet_discovery_calls_per_hour(
+    *,
+    discovery_ttl: int,
+    maximum_calls: int,
+    expected_fleet_hosts: int,
+    expected_discovery_namespaces: int,
+    forced_discoveries_per_hour: int,
+) -> int:
+    """Fleet-wide discovery calls an hour, checked against the fleet API budget.
+
+    The profile validator (macos_fleet_lanes.py) calls this too, so a rendered
+    lane that would fail the argument check is refused before it ships.
+    """
+    return (
+        ceil(3600 / discovery_ttl)
+        * maximum_calls
+        * expected_fleet_hosts
+        * expected_discovery_namespaces
+        # Uncached discoveries outside the TTL cadence (a lane's post-serve
+        # refresh), fleet-wide, each a full discovery.
+        + forced_discoveries_per_hour * maximum_calls
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -872,8 +935,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--generation", default=os.environ.get("TARTCI_GENERATION") or "unknown")
     parser.add_argument("--gh-cli", default=os.environ.get("TARTCI_GH_CLI") or "gh")
     parser.add_argument("--gh-timeout", type=int, default=int(os.environ.get("TARTCI_GH_TIMEOUT_SECS", "15")))
-    parser.add_argument("--max-run-pages", type=int, default=int(os.environ.get("TARTCI_QUEUE_RUN_PAGES", "2")))
-    parser.add_argument("--max-job-fetches", type=int, default=int(os.environ.get("TARTCI_QUEUE_JOB_FETCHES", "5")))
+    parser.add_argument("--max-run-pages", type=int, default=int(os.environ.get("TARTCI_QUEUE_RUN_PAGES", str(BUDGET_DEFAULTS["TARTCI_QUEUE_RUN_PAGES"]))))
+    parser.add_argument("--max-job-fetches", type=int, default=int(os.environ.get("TARTCI_QUEUE_JOB_FETCHES", str(BUDGET_DEFAULTS["TARTCI_QUEUE_JOB_FETCHES"]))))
     parser.add_argument(
         "--merge-group-quota",
         type=int,
@@ -898,19 +961,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--newest-quota", type=int, default=int(os.environ.get("TARTCI_QUEUE_NEWEST_QUOTA", "2")))
     parser.add_argument("--max-api-calls", type=int, default=int(os.environ.get("TARTCI_QUEUE_MAX_API_CALLS", "14")))
     parser.add_argument("--workflow-cache-ttl", type=int, default=int(os.environ.get("TARTCI_QUEUE_WORKFLOW_CACHE_TTL_SECS", "86400")))
-    parser.add_argument("--discovery-ttl", type=int, default=int(os.environ.get("TARTCI_QUEUE_DISCOVERY_TTL_SECS", "160")))
+    parser.add_argument("--discovery-ttl", type=int, default=int(os.environ.get("TARTCI_QUEUE_DISCOVERY_TTL_SECS", str(BUDGET_DEFAULTS["TARTCI_QUEUE_DISCOVERY_TTL_SECS"]))))
     parser.add_argument(
         "--force-refresh",
         action="store_true",
         help="ignore a shared discovery cache hit for this safety-critical scan",
     )
-    parser.add_argument("--expected-fleet-hosts", type=int, default=int(os.environ.get("TARTCI_QUEUE_EXPECTED_FLEET_HOSTS", "3")))
-    parser.add_argument("--expected-discovery-namespaces", type=int, default=int(os.environ.get("TARTCI_QUEUE_EXPECTED_DISCOVERY_NAMESPACES", "4")))
+    parser.add_argument("--expected-fleet-hosts", type=int, default=int(os.environ.get("TARTCI_QUEUE_EXPECTED_FLEET_HOSTS", str(BUDGET_DEFAULTS["TARTCI_QUEUE_EXPECTED_FLEET_HOSTS"]))))
+    parser.add_argument("--expected-discovery-namespaces", type=int, default=int(os.environ.get("TARTCI_QUEUE_EXPECTED_DISCOVERY_NAMESPACES", str(BUDGET_DEFAULTS["TARTCI_QUEUE_EXPECTED_DISCOVERY_NAMESPACES"]))))
     parser.add_argument("--page-offset-cap", type=int, default=int(os.environ.get("TARTCI_QUEUE_PAGE_OFFSET_CAP", "64")))
     # ghapp's installation core limit is 12,500/hour. Keep discovery below
     # 4,000 so at least 8,500 calls remain for Actions, registration, and
     # operator traffic instead of consuming the installation's full allowance.
-    parser.add_argument("--fleet-api-budget-per-hour", type=int, default=int(os.environ.get("TARTCI_QUEUE_FLEET_API_BUDGET_PER_HOUR", "4000")))
+    parser.add_argument("--fleet-api-budget-per-hour", type=int, default=int(os.environ.get("TARTCI_QUEUE_FLEET_API_BUDGET_PER_HOUR", str(BUDGET_DEFAULTS["TARTCI_QUEUE_FLEET_API_BUDGET_PER_HOUR"]))))
     parser.add_argument("--stagger-max-seconds", type=int, default=int(os.environ.get("TARTCI_QUEUE_STAGGER_MAX_SECS", "4")))
     parser.add_argument(
         "--forced-discoveries-per-hour",
@@ -926,6 +989,7 @@ def parse_args() -> argparse.Namespace:
         help="also write the matched jobs' event classes and oldest created_at here "
         "(scripts/slot_demand.py); makes no extra API call",
     )
+    queue_head_inversion.add_cli_args(parser)
     parser.add_argument(
         "--short-jobs",
         default=os.environ.get("TARTCI_SHORT_JOBS", ""),
@@ -981,20 +1045,18 @@ def parse_args() -> argparse.Namespace:
     # One workflow lookup, three status page windows, and job fetches. Reserve
     # two more calls for the bounded stale-workflow-ID recovery: the failed
     # status request plus the replacement workflow lookup.
-    maximum_calls = 3 + (3 * args.max_run_pages) + args.max_job_fetches
+    maximum_calls = scan_maximum_calls(args.max_run_pages, args.max_job_fetches)
     if maximum_calls > args.max_api_calls:
         parser.error(
             "--max-api-calls must cover workflow lookup, run pages, and job fetches "
             f"({maximum_calls} required)"
         )
-    fleet_calls_per_hour = (
-        ceil(3600 / args.discovery_ttl)
-        * maximum_calls
-        * args.expected_fleet_hosts
-        * args.expected_discovery_namespaces
-        # Uncached discoveries outside the TTL cadence (a lane's post-serve
-        # refresh), fleet-wide, each a full discovery.
-        + args.forced_discoveries_per_hour * maximum_calls
+    fleet_calls_per_hour = fleet_discovery_calls_per_hour(
+        discovery_ttl=args.discovery_ttl,
+        maximum_calls=maximum_calls,
+        expected_fleet_hosts=args.expected_fleet_hosts,
+        expected_discovery_namespaces=args.expected_discovery_namespaces,
+        forced_discoveries_per_hour=args.forced_discoveries_per_hour,
     )
     if fleet_calls_per_hour > args.fleet_api_budget_per_hour:
         parser.error(

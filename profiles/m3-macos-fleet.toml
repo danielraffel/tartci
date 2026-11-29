@@ -137,6 +137,12 @@ tmp_checkouts = true
 # and Chrome's code-sign clones (12 h idle, nothing open, no live process
 # naming it; 4 h while the boot volume is below its floor). scripts/scratch_dirs.py
 scratch_dirs = true
+# Regenerable build output (target, build, .build, node_modules) in agent lane
+# worktrees under these roots: removed oldest first once the volume is over 85%
+# used (all eligible at 92%), only when nothing in it changed for 3 days
+# (7 under w-* lanes and .fleet-pass-* dirs), bounded per pass. m3's Workshop reached 97% on 2026-11-28 (about 350 GiB of lane build/ and target/ output in 3 days), so TartCI marked it not fleet-ready.
+# scripts/worktree_outputs.py. Rollback: delete this key.
+worktree_roots = ["/Volumes/Workshop/Code/agent-worktrees"]
 # The same checkout rules on the worktree root above (agent territory on this
 # host): 232 idle, clean, pushed worktrees there held ~143 GiB on 2026-09-29.
 # Dirty, unpushed, recent, in-use and lineage-active checkouts stay.
@@ -343,6 +349,17 @@ refresh_after_every_serve = true
 # 2026-11-15..17 (under 6 an hour). The check's headroom is 136 calls, about 9
 # discoveries, shared by every repository that sets this.
 forced_discoveries_per_hour = 8
+# Merge-group yield (Daniel, 2026-11-28): before starting a PR-class VM, one
+# fresh read for queued Vellum merge_group runs; if any, hold the slot for
+# merge_group_grace_secs so the merge-group job takes it. The forced share
+# above stays at 8: queue_scan.py's fleet API budget check has headroom for
+# about 9 discoveries, and 13 failed it (4046 > 4000 calls/hour), which left
+# this lane scan-blind. Stop rule: turn off if
+# pr_class_yield_read reads pass about 300 an hour fleet-wide, or
+# pr_class_yield_expired outnumbers pr_class_yield_served.
+# Rollback: delete these two lines, restore 8 above, and re-render.
+pr_class_yield_to_merge_group = true
+merge_group_grace_secs = 120
 # sterile-consumer runs about 1.5 min after the GPU proof, on the same runner
 # class, and waited a median 5.3 min (mean 16.7) for a VM slot behind 30-minute
 # GPU jobs. Named here, slot priority lets it take the next free slot ahead of
