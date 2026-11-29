@@ -2691,6 +2691,27 @@ class PeerAwayTests(Base):
         self.assertUpdated(self.apply())
         self.assertNotIn("declared away", self.peers_step())
 
+    def go_dark_after_announcing(self) -> None:
+        def hook(seconds: float) -> None:
+            if seconds == su.ANNOUNCE_SETTLE_SECONDS:
+                self.sys.peers.pop("m5", None)
+        self.sys.on_sleep = hook
+
+    def test_a_declared_peer_that_goes_dark_after_announcing_does_not_refuse(self) -> None:
+        # m1 on lossy Wi-Fi on 2026-11-29 answered m5's survey, then timed
+        # out on the post-announce read, refusing every turn.
+        su.declare_away(self.cfg, "m5", "lossy link", NOW)
+        self.go_dark_after_announcing()
+        rc = self.apply()
+        self.assertIsNone(su.waiting_ticket(self.cfg), "refused on a declared-away peer")
+        self.assertUpdated(rc)
+
+    def test_an_undeclared_peer_that_goes_dark_after_announcing_still_refuses(self) -> None:
+        # Control, same instrument: only the declaration differs.
+        self.go_dark_after_announcing()
+        self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        self.assertIn("peer changed after announcing", su.waiting_ticket(self.cfg)["reason"])
+
     def test_a_malformed_or_reasonless_declaration_declares_nothing(self) -> None:
         del self.sys.peers["m5"]
         for value in ("{not json", ["m5"], {"m5": True}, {"m5": {"reason": " "}}):

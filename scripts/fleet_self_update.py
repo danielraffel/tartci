@@ -6294,6 +6294,7 @@ def _announce(cfg: Config, sys_: System, me: str, target: str,
     # enough: a lower-id host announcing minutes after a peer had re-checked
     # and moved on also proceeded, and both drained.
     sys_.sleep(ANNOUNCE_SETTLE_SECONDS)
+    declared = peers_away(cfg)
     for peer, ssh_target in published_peers(cfg, sys_).items():
         if peer == me:
             continue
@@ -6303,6 +6304,11 @@ def _announce(cfg: Config, sys_: System, me: str, target: str,
         # Only a peer this run's survey excluded, and only while it is still
         # unreadable: one that answers now goes through the protocol below.
         if peer in (excluded or ()) and not info["readable"]:
+            continue
+        # A declared-away peer that cannot be read is left to the capacity
+        # floor, as at the survey. A flaky away peer (m1 on lossy Wi-Fi)
+        # answered the survey and then timed out here, refusing every turn.
+        if peer in declared and not info["readable"]:
             continue
         theirs = info["active_age"]
         if theirs is None:
