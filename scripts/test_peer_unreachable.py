@@ -289,7 +289,9 @@ class LifecycleTests(Fleet):
         self.assertEqual(su.survey_peers(self.cfg, self.sys, "m1", record=True).excluded, [])
         self.assertNotIn("m5", su.peer_streaks(self.cfg))
         [row] = self.events("peer_unreachable_rejoined")
-        self.assertEqual(row["fields"], {"peer": "m5", "dark_for_s": 4 * 3600})
+        # The excluding survey retried m5 once, which moved the clock on.
+        self.assertEqual(row["fields"],
+                         {"peer": "m5", "dark_for_s": 4 * 3600 + su.PEER_READ_RETRY_SECONDS})
         # Dark again: a fresh streak, not the old one.
         self.dark("m5")
         self.assertEqual(su.survey_peers(self.cfg, self.sys, "m1", record=True).excluded, [])

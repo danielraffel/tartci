@@ -1490,6 +1490,9 @@ def _ssh_failure_kind(result: Result) -> str:
     return "command"
 
 
+PEER_READ_RETRY_SECONDS = 15
+
+
 def read_peer(cfg: Config, sys_: System, host_id: str, target: str) -> dict[str, Any]:
     """One peer's pool state, update marker and waiting ticket.
 
@@ -1518,19 +1521,29 @@ def read_peer(cfg: Config, sys_: System, host_id: str, target: str) -> dict[str,
     if ssh is None:
         out["evidence"] = refused_destination(host_id, target)
         return out
-    status = sys_.run([*ssh, "cd ~ && ~/.local/bin/tartci pool status --json"], timeout=60)
-    try:
-        value = json.loads(status.out)
-    except json.JSONDecodeError:
-        kind = _ssh_failure_kind(status)
-        label = {
-            "authentication": "SSH authentication failed",
-            "transport": "SSH transport failed",
-            "command": "pool status unreadable",
-        }[kind]
-        out["evidence"] = (f"peer {host_id} ({target}) {label} (exit {status.rc}): "
-                           f"{status.text[:160]}")
-        return out
+    value = None
+    for attempt in (1, 2):
+        status = sys_.run([*ssh, "cd ~ && ~/.local/bin/tartci pool status --json"], timeout=60)
+        try:
+            value = json.loads(status.out)
+            break
+        except json.JSONDecodeError:
+            kind = _ssh_failure_kind(status)
+            # A single SSH banner or connect timeout to a healthy peer is
+            # common (6% of attempts fleet-wide); one retry absorbs it. An
+            # authentication or command failure will not change on a retry.
+            if attempt == 1 and kind == "transport":
+                sys_.sleep(PEER_READ_RETRY_SECONDS)
+                continue
+            label = {
+                "authentication": "SSH authentication failed",
+                "transport": "SSH transport failed",
+                "command": "pool status unreadable",
+            }[kind]
+            out["evidence"] = (f"peer {host_id} ({target}) {label} (exit {status.rc}): "
+                               f"{status.text[:160]}"
+                               + (" (after one retry)" if attempt == 2 else ""))
+            return out
     out["readable"] = True
     marker = sys_.run([*ssh, _PEER_MARKER], timeout=60)
     first, _, rest = marker.out.partition("\n")
