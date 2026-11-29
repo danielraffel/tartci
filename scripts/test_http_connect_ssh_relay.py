@@ -112,7 +112,9 @@ class HttpConnectSshRelayTests(unittest.TestCase):
 
     def test_guest_proxy_is_bridge_only_and_replaces_stale_values(self) -> None:
         runner = (ROOT / "providers/tart-macos/runner.sh").read_text()
-        self.assertIn("^http://192\\.168\\.64\\.1:", runner)
+        lib = (ROOT / "providers/tart-macos/guest-proxy.lib.sh").read_text()
+        self.assertIn("^http://192\\.168\\.6[4-7]\\.1:", lib)
+        self.assertIn('tartci_guest_proxy_configured_port "$GUEST_HTTP_PROXY_CONFIGURED"', runner)
         self.assertIn("HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy", runner)
         self.assertIn("HTTP_PROXY=$GUEST_HTTP_PROXY", runner)
         self.assertIn("NO_PROXY=127.0.0.1,localhost,::1", runner)
@@ -149,7 +151,8 @@ class HttpConnectSshRelayTests(unittest.TestCase):
     def test_launchd_routes_bind_source_network_to_local_interface(self) -> None:
         template = (ROOT / "launchd/com.danielraffel.tartci.http-connect-ssh-relay.plist.template").read_text()
         self.assertIn("127.0.0.0/8=127.0.0.1", template)
-        self.assertIn("192.168.64.0/24=192.168.64.1", template)
+        for octet in (64, 65, 66, 67):
+            self.assertIn(f"192.168.{octet}.0/24=192.168.{octet}.1", template)
 
 
 def make_config(ssh: str = "/usr/bin/false", **overrides: object) -> "relay.RelayConfig":
@@ -501,6 +504,63 @@ class PortInUseTests(unittest.TestCase):
         self.assertEqual(args[:3], ["/bin/bash", "/Users/x/.local/bin/tartci", "network-relay"])
         parsed = relay.parse_args(args[3:])
         self.assertEqual(parsed.log_path, value["StandardErrorPath"].replace("$HOME", "/Users/x"))
+
+class VmnetGatewayAdmissionTests(unittest.TestCase):
+    """The template's routes admit each vmnet /24 only on its own gateway.
+
+    m5 on 2026-11-28: a stale vmenet0 held bridge100 (192.168.64.1), so macOS
+    put new VMs on bridge101 at 192.168.65.0/24 and the relay, admitting only
+    192.168.64.0/24, reset every guest connection to 192.168.65.1:49125.
+    """
+
+    @classmethod
+    def template_routes(cls) -> tuple:
+        import plistlib
+        import re
+        template = ROOT / "launchd/com.danielraffel.tartci.http-connect-ssh-relay.plist.template"
+        value = plistlib.loads(re.sub(rb"<!--.*?-->", b"", template.read_bytes(), flags=re.DOTALL))
+        args = [a.replace("$HOME", "/Users/x").replace("$TARTCI_HTTP_RELAY_PRIMARY", "a")
+                .replace("$TARTCI_HTTP_RELAY_SECONDARY", "b") for a in value["ProgramArguments"]]
+        return tuple(relay.parse_args(args[3:]).allow_route)
+
+    def admitted(self, client: str, local: str) -> bool:
+        class Conn:
+            reads = 0
+
+            def getsockname(self):
+                return (local, 49125)
+
+            def settimeout(self, _value):
+                pass
+
+            def recv(self, _size):
+                Conn.reads += 1
+                return b""  # the client hung up: handle returns after one read
+
+        handler = relay.ConnectHandler.__new__(relay.ConnectHandler)
+        handler.config = make_config(allowed_routes=self.template_routes())
+        handler.client_address = (client, 50000)
+        handler.request = Conn()
+        handler.handle()
+        return Conn.reads > 0
+
+    def test_each_vmnet_gateway_admits_its_own_guests(self) -> None:
+        for octet in (64, 65, 66, 67):
+            with self.subTest(octet=octet):
+                self.assertTrue(self.admitted(f"192.168.{octet}.7", f"192.168.{octet}.1"))
+        self.assertTrue(self.admitted("127.0.0.1", "127.0.0.1"))
+
+    def test_a_guest_is_refused_on_another_gateway(self) -> None:
+        self.assertFalse(self.admitted("192.168.65.7", "192.168.64.1"))
+        self.assertFalse(self.admitted("192.168.64.7", "192.168.65.1"))
+
+    def test_clients_outside_vmnet_are_refused(self) -> None:
+        for client, local in (("192.168.68.7", "192.168.68.1"), ("192.168.63.7", "192.168.63.1"),
+                              ("192.168.1.5", "192.168.1.2"), ("10.0.0.5", "192.168.65.1"),
+                              ("192.168.1.5", "192.168.65.1")):
+            with self.subTest(client=client, local=local):
+                self.assertFalse(self.admitted(client, local))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

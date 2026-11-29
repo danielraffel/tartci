@@ -59,7 +59,8 @@ class Listener:
 
     def run(self, stale: int | None, timeout: float = 60,
             env_stale: str | None = None, idle: int = 600, cap: int | None = None,
-            prelude: str = "") -> tuple[subprocess.CompletedProcess, float]:
+            prelude: str = "", job_timeout: int = 7200,
+            stale_action: str | None = None) -> tuple[subprocess.CompletedProcess, float]:
         """`stale` sets the listener's threshold directly; None takes it from
         runner.sh's own top-level assignment and TARTCI_GUEST_HEARTBEAT_STALE_SECS."""
         source = RUNNER.read_text()
@@ -74,27 +75,36 @@ class Listener:
             f"STATE_DIR={str(self.tmp)!r}\n"
             "SSH_OPTS=(-o BatchMode=yes); SSH_KEY_PRIV=/dev/null; VM_USER=admin\n"
             "TARTCI_GUEST_PROBE_TRIES=2; TARTCI_GUEST_PROBE_RETRY_SECS=0\n"
-            f"ASSIGNMENT_V2_IDLE_RETARGET_SECS=0; IDLE_TIMEOUT={idle}; JOB_WARN=600; JOB_TIMEOUT=7200\n"
+            f"ASSIGNMENT_V2_IDLE_RETARGET_SECS=0; IDLE_TIMEOUT={idle}; JOB_WARN=600; JOB_TIMEOUT={job_timeout}\n"
             + (f"LISTENER_STARTUP_CAP={cap}\n" if cap is not None else "")
             + threshold +
             "CCACHE_MAX_SIZE=1G; CCACHE_LAYER_GUEST_PREP=''; CCACHE_LAYER_GUEST_ENV=''\n"
             "GUEST_HTTP_PROXY=''; CURRENT_GUEST_CORES=''; CURRENT_GUEST_MEM_MB=''\n"
             "CURRENT_PIP_WHEELHOUSE=0; CURRENT_ARTIFACT_CACHE=0; GUEST_PIP_WHEELHOUSE=''; GUEST_ARTIFACT_CACHE=''\n"
             "CURRENT_RUN_ID=''; CURRENT_JOB_ID=''; CURRENT_JOB_CAPTURE_STATUS=''\n"
+            "REPO=Generous-Corp/pulp; CURRENT_ASSIGNMENT_QUARANTINE=none\n"
+            "CURRENT_JOB_RECEIPT='{\"kind\":\"active\",\"event\":\"merge_group\"}'\n"
             f"event(){{ echo \"$*\" >>{str(self.events)!r}; }}\n"
             "note(){ :; }; heartbeat(){ :; }; stop_current_aqua_runner(){ :; }\n"
             "tartci_pool_lock_handoff_to_listener(){ return 0; }\n"
             "capture_current_job(){ return 1; }; tartci_job_claim_release(){ :; }\n"
-            f"cancel_current_run(){{ echo cancel >>{str(self.events)!r}; }}\n"
+            # Stands in for the run-wide POST; the real one is driven against a
+            # fake GitHub in tests/test_current_job_lifecycle.sh.
+            f"cancel_current_run(){{ echo RUN_CANCEL_POSTED cancel >>{str(self.events)!r}; }}\n"
             "finalize_listener_receipt(){ :; }; tartci_lifecycle_mark(){ :; }; runner_version_note_deprecated(){ :; }\n"
             + prelude
+            + function(source, "tartci_stale_action") + "\n"
+            + function(source, "handle_stalled_assignment") + "\n"
             + function(source, "tartci_guest_silent_secs") + "\n"
             + function(source, "tartci_guest_fresh_probe") + "\n"
             + function(source, "tartci_guest_reattach_stream") + "\n"
             + function(source, "run_runner_until_done_unlayered") + "\n"
             "run_runner_until_done_unlayered vm1 192.0.2.1 jit 0; echo \"rc=$?\"\n"
         )
-        env = {k: v for k, v in os.environ.items() if k != "TARTCI_GUEST_HEARTBEAT_STALE_SECS"}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("TARTCI_GUEST_HEARTBEAT_STALE_SECS", "TARTCI_STALE_ACTION")}
+        if stale_action is not None:
+            env["TARTCI_STALE_ACTION"] = stale_action
         env["PATH"] = f"{self.bin}:{os.environ['PATH']}"
         if env_stale is not None:
             env["TARTCI_GUEST_HEARTBEAT_STALE_SECS"] = env_stale
@@ -110,6 +120,10 @@ class Listener:
 FROZEN = ("echo 'TARTCI_GUEST_HEARTBEAT 1'\n"
           "echo 'Running job: build'\n"
           "exec sleep 300\n")
+# A healthy guest whose job outlives the job timeout.
+ALIVE_LONG = ("echo 'Running job: build'\n"
+              "for i in $(seq 1 120); do echo \"TARTCI_GUEST_HEARTBEAT $i\"; sleep 1; done\n"
+              "exit 0\n")
 ALIVE = ("echo 'Running job: build'\n"
          "for i in $(seq 1 12); do echo \"TARTCI_GUEST_HEARTBEAT $i\"; sleep 1; done\n"
          "exit 0\n")
@@ -125,8 +139,39 @@ class GuestHeartbeatTests(unittest.TestCase):
         events = listener.event_text()
         self.assertIn("guest_heartbeat_stale", events)
         self.assertIn("assigned=1", events)
-        self.assertIn("cancel", events, "an assigned job's run is cancelled")
+        self.assertIn("RUN_CANCEL_POSTED", events,
+                      "by default (cancel-run) an assigned job's run is cancelled")
         self.assertNotIn("TARTCI_GUEST_HEARTBEAT", result.stderr, "heartbeats are not echoed")
+
+    def test_stop_runner_tears_down_a_stalled_guest_and_posts_nothing(self) -> None:
+        listener = Listener(self, FROZEN)
+        result, elapsed = listener.run(stale=3, stale_action="stop-runner")
+        self.assertIn("rc=124", result.stdout, result.stderr)
+        self.assertLess(elapsed, 20)
+        events = listener.event_text()
+        self.assertIn("guest_heartbeat_stale", events)
+        self.assertNotIn("RUN_CANCEL_POSTED", events, "stop-runner never cancels the run")
+        self.assertIn("runner_stopped reason=guest_heartbeat_stale repo=Generous-Corp/pulp", events)
+        self.assertIn("event_type=merge_group stale_action=stop-runner", events)
+
+    def test_stop_runner_tears_down_a_timed_out_job_and_posts_nothing(self) -> None:
+        listener = Listener(self, ALIVE_LONG)
+        result, elapsed = listener.run(stale=600, job_timeout=2, stale_action="stop-runner")
+        self.assertIn("rc=124", result.stdout, result.stderr)
+        # No 60 s wait for a cancel to land: the runner is killed at once.
+        self.assertLess(elapsed, 20)
+        events = listener.event_text()
+        self.assertIn("job_timeout", events)
+        self.assertNotIn("RUN_CANCEL_POSTED", events, "stop-runner never cancels the run")
+        self.assertIn("runner_stopped reason=job_timeout", events)
+
+    def test_a_timed_out_job_cancels_its_run_by_default(self) -> None:
+        listener = Listener(self, ALIVE_LONG)
+        result, _ = listener.run(stale=600, job_timeout=2, timeout=120)
+        self.assertIn("rc=124", result.stdout, result.stderr)
+        events = listener.event_text()
+        self.assertIn("RUN_CANCEL_POSTED", events)
+        self.assertNotIn("runner_stopped", events)
 
     def test_the_rendered_threshold_reaches_the_listener(self) -> None:
         # The profile renders TARTCI_GUEST_HEARTBEAT_STALE_SECS; a listener
@@ -278,6 +323,38 @@ class GuestLauncherTests(unittest.TestCase):
                 if ".pulp-gate" in name:
                     with self.subTest(plist=name):
                         self.assertIn(b"TARTCI_GUEST_HEARTBEAT_STALE_SECS", body)
+
+
+class StaleActionProfileTests(unittest.TestCase):
+    """The stale action is a lane key, so one host can canary stop-runner."""
+
+    @testing_support.requires_tomllib
+    def test_stale_action_renders_into_the_lane_env_and_rejects_other_values(self) -> None:
+        import sys
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import macos_fleet_lanes as fleet
+        body = (ROOT / "profiles" / "m1-macos-fleet.toml").read_text()
+        marker = "guest_heartbeat_stale_seconds = 600\n"
+        self.assertIn(marker, body)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "m1.toml"
+            path.write_text(body.replace(marker, marker + 'stale_action = "stop-runner"\n', 1))
+            rendered = fleet.rendered_plists(fleet.load(path))
+            # The first lane is pulp-gate; its slot2 supervisor must carry the
+            # knob too (two of the audited cancels, the release tag among them,
+            # came from slot2).
+            for suffix in (".m1.pulp-gate.plist", ".m1.pulp-gate.slot2.plist"):
+                plist = next(body for name, body in rendered.items() if name.endswith(suffix))
+                self.assertIn(b"TARTCI_STALE_ACTION", plist, suffix)
+                self.assertIn(b"stop-runner", plist, suffix)
+            path.write_text(body.replace(marker, marker + 'stale_action = "cancel-job"\n', 1))
+            with self.assertRaisesRegex(ValueError, "stale_action"):
+                fleet.load(path)
+        # No shipped profile sets it yet: the default stays cancel-run.
+        for profile in sorted((ROOT / "profiles").glob("*-macos-fleet.toml")):
+            with self.subTest(profile=profile.name):
+                self.assertNotIn(b"TARTCI_STALE_ACTION",
+                                 b"".join(fleet.rendered_plists(fleet.load(profile)).values()))
 
 
 if __name__ == "__main__":

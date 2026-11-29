@@ -133,6 +133,7 @@ LANE_KEYS = {
     "fallback_preferred_hosts",
     "fallback_peer_max_age_seconds",
     "warm_vm", "warm_vm_max_park_seconds", "guest_heartbeat_stale_seconds",
+    "stale_action",
     "admission_precheck_overlap", "admission_precheck_overlap_backoff_seconds",
     "v2_gate_classes", "queue_merge_group_quota", "refresh_after_every_serve",
     "forced_discoveries_per_hour",
@@ -162,15 +163,12 @@ REPLACED_AGENT = re.compile(
     r"[a-z0-9.-]+[.]tart-runner-[a-z0-9.-]+)$"
 )
 PERSISTENT_AGENT = re.compile(r"^actions[.]runner[.][A-Za-z0-9_.-]+$")
-NETWORK_PROXY_ENV = {
-    "HTTP_PROXY": "http://127.0.0.1:49125",
-    "HTTPS_PROXY": "http://127.0.0.1:49125",
-    "http_proxy": "http://127.0.0.1:49125",
-    "https_proxy": "http://127.0.0.1:49125",
-    "NO_PROXY": "127.0.0.1,localhost,::1",
-    "no_proxy": "127.0.0.1,localhost,::1",
-    "TARTCI_GUEST_HTTP_PROXY": "http://192.168.64.1:49125",
-}
+# The network profile's controller environment, verbatim. Its guest value is the
+# relay port carrier (network_profile.VMNET_GATEWAY_OCTETS): runner.sh points each
+# guest at its own vmnet gateway in 192.168.64.0/22.
+NETWORK_PROXY_ENV = dict(network_profile.PROXY_ENV)
+if not network_profile.guest_proxy_is_valid(NETWORK_PROXY_ENV["TARTCI_GUEST_HTTP_PROXY"]):
+    raise ValueError("network profile guest proxy is outside vmnet's 192.168.64.0/22 gateways")
 
 
 PERSISTENT_START_GRACE_SECONDS = float(os.environ.get("TARTCI_PERSISTENT_START_GRACE_SECS", "45"))
@@ -1173,6 +1171,11 @@ def load(path: Path) -> dict:
             fail(
                 f"lane {lane_id}: guest_heartbeat_stale_seconds must be an "
                 "integer from 120 through 3600"
+            )
+        stale_action = lane.get("stale_action")
+        if stale_action is not None and stale_action not in ("cancel-run", "stop-runner"):
+            fail(
+                f"lane {lane_id}: stale_action must be \"cancel-run\" or \"stop-runner\""
             )
         idle_timeout = lane.get("runner_idle_timeout_seconds")
         if idle_timeout is not None and (
@@ -3450,6 +3453,8 @@ def lane_plist(
         env["TARTCI_ASSIGNMENT_V2_TIER_ORDER"] = ",".join(slot_order)
     if "guest_heartbeat_stale_seconds" in lane:
         env["TARTCI_GUEST_HEARTBEAT_STALE_SECS"] = str(lane["guest_heartbeat_stale_seconds"])
+    if "stale_action" in lane:
+        env["TARTCI_STALE_ACTION"] = lane["stale_action"]
     if "runner_idle_timeout_seconds" in lane:
         env["TARTCI_RUNNER_IDLE_TIMEOUT_SECS"] = str(
             lane["runner_idle_timeout_seconds"]

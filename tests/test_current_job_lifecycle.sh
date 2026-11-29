@@ -264,6 +264,34 @@ grep -q '^run_cancel_terminal|.*rerun_eligible=true.*"run_conclusion":"cancelled
 [ "$CURRENT_JOB_CAPTURE_STATUS" = terminal ]
 [ "$CURRENT_ASSIGNMENT_QUARANTINE" = none ]
 
+# TARTCI_STALE_ACTION=stop-runner: a stalled guest or a timed-out job stops
+# only this host's runner. Nothing is posted (no read, no run-wide cancel), the
+# assignment receipt is kept, and runner_stopped names the job to re-run.
+for reason in guest_heartbeat_stale job_timeout; do
+  reset_state
+  printf active >"$LIFECYCLE_STATE"
+  CURRENT_JOB_RECEIPT='{"kind":"active","run_id":333,"job_id":444,"event":"merge_group"}'
+  posts_before="$(post_count)"
+  TARTCI_STALE_ACTION=stop-runner handle_stalled_assignment "$reason"
+  [ "$(post_count)" = "$posts_before" ]
+  [ "$CURRENT_ASSIGNMENT_QUARANTINE" = "runner_stopped_$reason" ]
+  [ "$CURRENT_JOB_RECEIPT" = '{"kind":"active","run_id":333,"job_id":444,"event":"merge_group"}' ]
+  grep -q "^runner_stopped|reason=$reason repo=Generous-Corp/pulp run_id=333 job_id=444 event_type=merge_group stale_action=stop-runner run_cancel=none" "$EVENTS"
+  if grep -q '^run_cancel_' "$EVENTS"; then exit 1; fi
+done
+
+# The default, and any value but stop-runner, keeps the run-wide cancel.
+for action in "" cancel-run stop_runner; do
+  reset_state
+  printf active >"$LIFECYCLE_STATE"
+  posts_before="$(post_count)"
+  TARTCI_STALE_ACTION="$action" TARTCI_CANCEL_REVALIDATION_BUDGET_SECS=20 \
+  TARTCI_CANCEL_TERMINAL_TIMEOUT_SECS=10 handle_stalled_assignment job_timeout
+  [ "$(post_count)" = "$((posts_before + 1))" ]
+  grep -q '^run_cancel_terminal|.*rerun_eligible=true' "$EVENTS"
+  if grep -q '^runner_stopped|' "$EVENTS"; then exit 1; fi
+done
+
 # Listener teardown telemetry cannot call an active/error observation terminal.
 CURRENT_JOB_CAPTURE_STATUS=active
 CURRENT_JOB_RECEIPT='{"kind":"active"}'
