@@ -227,8 +227,13 @@ class StaleActionProfileTests(unittest.TestCase):
             path = Path(td) / "m1.toml"
             path.write_text(body.replace(marker, marker + 'stale_action = "stop-runner"\n', 1))
             rendered = fleet.rendered_plists(fleet.load(path))
-            self.assertTrue(any(b"TARTCI_STALE_ACTION" in plist and b"stop-runner" in plist
-                                for plist in rendered.values()))
+            # The first lane is pulp-gate; its slot2 supervisor must carry the
+            # knob too (two of the audited cancels, the release tag among them,
+            # came from slot2).
+            for suffix in (".m1.pulp-gate.plist", ".m1.pulp-gate.slot2.plist"):
+                plist = next(body for name, body in rendered.items() if name.endswith(suffix))
+                self.assertIn(b"TARTCI_STALE_ACTION", plist, suffix)
+                self.assertIn(b"stop-runner", plist, suffix)
             path.write_text(body.replace(marker, marker + 'stale_action = "cancel-job"\n', 1))
             with self.assertRaisesRegex(ValueError, "stale_action"):
                 fleet.load(path)
