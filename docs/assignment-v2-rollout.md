@@ -427,8 +427,11 @@ the merge-capable m3, m5 and m5studio slots protect merge-group demand.
 
 m3 runs Vellum on two one-supervisor lanes instead of one two-supervisor lane:
 `vellum-gate` (sterile-consumer, merge-group, PR head) and `vellum-gate-pr`
-(sterile-consumer, PR head, merge-group). Every other key except the retired
-slot-2 agent (below) is identical, so the
+(sterile-consumer, PR head, merge-group). Every other key is identical except the
+tier order, the retired slot-2 agent (below), and the discovery-budget settings
+(`refresh_after_every_serve`, `forced_discoveries_per_hour` and the
+merge-group yield), which only `vellum-gate` sets so the Vellum forced-discovery
+allowance is not doubled (`test_m3_vellum_lanes_share_one_forced_discovery_allowance`). So the
 host still runs two 4-core Vellum VMs (8 of the 12 non-gate cores) and still
 serves merge groups on both slots whenever no PR proof waits. With both slots
 merge-group first, PR-head proofs (Vellum's required `gpu-macos-arm64` check)
@@ -439,8 +442,13 @@ It is a second lane, not `assignment_slot_tier_order`, because a legacy
 (`queue_scan`) lane has one strict tier order for all of its supervisors and
 per-slot order exists only on `event-class-v2`. Vellum cannot move to
 event-class-v2: v2 requires a repository-scoped runner group 1 (Vellum
-registers in organization group 8), and `short_jobs` and
-`refresh_after_every_serve` are refused on a v2 lane.
+registers in organization group 8; see "event-class-v2 requires
+repository-scoped registration for every event class" in
+`scripts/macos_fleet_lanes.py`), and `short_jobs` and
+`refresh_after_every_serve` are refused on a v2 lane. The per-slot-order,
+`short_jobs` and refresh restrictions are pinned by
+`test_vellum_pr_lane_restrictions_the_rollout_doc_states_are_enforced` in
+`scripts/test_macos_fleet_lanes.py`.
 
 `vellum-gate-pr` lists the old
 `com.danielraffel.tartci.tart-runner-macos-fleet.studio.vellum-gate.slot2`

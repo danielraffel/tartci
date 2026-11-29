@@ -414,9 +414,14 @@ runner_group_id = 8
 # PR heads on its one slot, and the queue rebuilds groups constantly, so with
 # both slots in that order PR-head proofs (the required gpu-macos-arm64 check)
 # queued 1-4 h with no runner on 2026-11-28. This lane is identical to
-# vellum-gate except its tier order: sterile-consumer first (short journeys,
-# unchanged), then PR, then merge group, so it still serves merge groups
-# whenever no PR proof waits.
+# vellum-gate except its tier order (sterile-consumer first, then PR, then merge
+# group, so it still serves merge groups whenever no PR proof waits) and that it
+# sets neither refresh_after_every_serve nor forced_discoveries_per_hour nor the
+# merge-group yield: forced_discoveries_per_hour is one fleet-wide Vellum share
+# (queue_scan.py's budget has headroom for about 9), so a second lane repeating
+# 8 would double it. vellum-gate keeps the one share; its refresh updates the
+# shared discovery snapshot this lane reads. The yield is redundant here, since
+# this lane already serves PR heads before merge groups.
 # It replaces vellum-gate's old slot-2 LaunchAgent, which this generation no
 # longer renders: self-update fails closed on a stopped label that pool on does
 # not enable unless the install receipt retires it.
@@ -435,8 +440,6 @@ vm_cores = 4
 supervisors = 1
 min_queued_age_seconds = 0
 queue_merge_group_quota = 2
-refresh_after_every_serve = true
-forced_discoveries_per_hour = 8
 short_jobs = [{ workflow = "Locked macOS GPU proof", job = "sterile-consumer" }]
 labels = ["self-hosted", "macOS", "ARM64", "vellum-host-m3"]
 assignment_fleet_claim_peers = true

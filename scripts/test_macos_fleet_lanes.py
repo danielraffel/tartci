@@ -283,11 +283,88 @@ class MacosFleetLaneTests(unittest.TestCase):
         self.assertEqual(
             [tier["label"] for tier in pr_first["tier"]],
             ["vellum-sterile-consumer", "vellum-build-macos", "vellum-build-macos-merge-group"])
-        # Apart from the id, the tier order and the retired slot-2 agent the
-        # two lanes are identical.
-        skip = ("id", "tier", "replaces_launchd_labels")
+        # Apart from the id, the tier order, the retired slot-2 agent and the
+        # discovery-budget settings (only vellum-gate carries them, see
+        # test_m3_vellum_lanes_share_one_forced_discovery_allowance) the two
+        # lanes are identical.
+        skip = ("id", "tier", "replaces_launchd_labels", "refresh_after_every_serve",
+                "forced_discoveries_per_hour", "pr_class_yield_to_merge_group",
+                "merge_group_grace_secs")
         strip = lambda lane: {k: v for k, v in lane.items() if k not in skip}
         self.assertEqual(strip(merge_first), strip(pr_first))
+
+    def test_m3_vellum_lanes_share_one_forced_discovery_allowance(self) -> None:
+        # forced_discoveries_per_hour is a fleet-wide Vellum share that
+        # queue_scan.py's API budget check has headroom for (about 9). Summed over
+        # every lane of one repo on this host it must stay within that budget,
+        # and must not exceed what vellum-gate alone requests.
+        import queue_scan
+        lanes = fleet.load(HOST_CONFIGS["studio"])["lane"]
+        vellum = [lane for lane in lanes if lane["repo"] == "Generous-Corp/vellum"]
+        self.assertEqual({lane["id"] for lane in vellum}, {"vellum-gate", "vellum-gate-pr"})
+        total = sum(lane.get("forced_discoveries_per_hour", 0) for lane in vellum)
+        self.assertEqual(total, 8)
+        defaults = queue_scan.BUDGET_DEFAULTS
+        calls = queue_scan.fleet_discovery_calls_per_hour(
+            discovery_ttl=defaults["TARTCI_QUEUE_DISCOVERY_TTL_SECS"],
+            maximum_calls=queue_scan.scan_maximum_calls(
+                defaults["TARTCI_QUEUE_RUN_PAGES"], defaults["TARTCI_QUEUE_JOB_FETCHES"]),
+            expected_fleet_hosts=defaults["TARTCI_QUEUE_EXPECTED_FLEET_HOSTS"],
+            expected_discovery_namespaces=defaults["TARTCI_QUEUE_EXPECTED_DISCOVERY_NAMESPACES"],
+            forced_discoveries_per_hour=total,
+        )
+        self.assertLessEqual(calls, defaults["TARTCI_QUEUE_FLEET_API_BUDGET_PER_HOUR"])
+        # Control: repeating vellum-gate's 8 on the second lane doubles it past the budget.
+        calls_doubled = queue_scan.fleet_discovery_calls_per_hour(
+            discovery_ttl=defaults["TARTCI_QUEUE_DISCOVERY_TTL_SECS"],
+            maximum_calls=queue_scan.scan_maximum_calls(
+                defaults["TARTCI_QUEUE_RUN_PAGES"], defaults["TARTCI_QUEUE_JOB_FETCHES"]),
+            expected_fleet_hosts=defaults["TARTCI_QUEUE_EXPECTED_FLEET_HOSTS"],
+            expected_discovery_namespaces=defaults["TARTCI_QUEUE_EXPECTED_DISCOVERY_NAMESPACES"],
+            forced_discoveries_per_hour=2 * total,
+        )
+        self.assertGreater(calls_doubled, defaults["TARTCI_QUEUE_FLEET_API_BUDGET_PER_HOUR"])
+
+    def test_vellum_pr_lane_restrictions_the_rollout_doc_states_are_enforced(self) -> None:
+        # docs/assignment-v2-rollout.md says Vellum's PR-first slot is a second
+        # legacy lane because: per-slot order exists only on event-class-v2, and
+        # an event-class-v2 lane refuses short_jobs and refresh_after_every_serve.
+        # (The group-8 claim is enforced by the "event-class-v2 requires
+        # repository-scoped registration" check in validate_lane, which the
+        # doc links; it sits behind the tier-shape check, so it is not mutated here.)
+        base = HOST_CONFIGS["studio"].read_text()
+        anchor = 'id = "vellum-gate-pr"\n'
+        self.assertEqual(base.count(anchor), 1)
+        section = base[base.index(anchor):]
+        lane_end = section.index("# The support LaunchAgents")
+        lane_text = section[:lane_end]
+
+        def with_lane(new_lane_text: str) -> str:
+            return base.replace(lane_text, new_lane_text, 1)
+
+        slot_order = ('assignment_slot_tier_order = { 1 = ["vellum-sterile-consumer", '
+                      '"vellum-build-macos", "vellum-build-macos-merge-group"] }\n')
+        v2 = 'assignment_mode = "event-class-v2"\n'
+        cases = {
+            "per-slot order on a legacy lane": (anchor + slot_order, "assignment_slot_tier_order"),
+            "short_jobs on a v2 lane": (anchor + v2, "short_jobs needs a queue_scan lane"),
+            "refresh on a v2 lane": (
+                anchor + v2 + "refresh_after_every_serve = true\nforced_discoveries_per_hour = 8\n",
+                "refresh_after_every_serve must be a boolean",
+            ),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            for name, (injected, message) in cases.items():
+                with self.subTest(name=name):
+                    mutated = lane_text.replace(anchor, injected, 1)
+                    if name == "refresh on a v2 lane":
+                        mutated = mutated.replace("short_jobs = ", "# short_jobs = ", 1)
+                    self.assertNotEqual(mutated, lane_text)
+                    path = Path(td) / "mutated.toml"
+                    path.write_text(with_lane(mutated))
+                    with self.assertRaises(ValueError) as caught:
+                        fleet.load(path)
+                    self.assertIn(message, str(caught.exception))
 
     def test_m3_vellum_gate_pr_retires_the_old_slot2_agent(self) -> None:
         # vellum-gate no longer renders .slot2. Self-update stops that agent and
