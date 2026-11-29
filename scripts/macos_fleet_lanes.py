@@ -37,6 +37,7 @@ import debug_hold
 import reuse_canary
 import power_status
 import fleet_source
+import queue_scan
 import launch_set
 
 
@@ -450,6 +451,28 @@ def validate_short_jobs(lane_id: str, lane: dict, data: dict) -> None:
     leases_table = data.get("leases") if isinstance(data.get("leases"), dict) else {}
     if leases_table.get("slot_priority", "off") == "off":
         fail(f"lane {lane_id}: short_jobs needs [leases] slot_priority shadow or on")
+
+
+def validate_fleet_api_budget(lane_id: str, lane: dict) -> None:
+    """Refuse a lane whose queue-scan settings fail queue_scan.py's own fleet
+    API budget check, which would leave the lane scan-blind at runtime."""
+    forced = lane.get("forced_discoveries_per_hour")
+    if forced is None:
+        forced = 0
+    defaults = queue_scan.BUDGET_DEFAULTS
+    calls = queue_scan.fleet_discovery_calls_per_hour(
+        discovery_ttl=defaults["TARTCI_QUEUE_DISCOVERY_TTL_SECS"],
+        maximum_calls=queue_scan.scan_maximum_calls(
+            defaults["TARTCI_QUEUE_RUN_PAGES"], defaults["TARTCI_QUEUE_JOB_FETCHES"]),
+        expected_fleet_hosts=defaults["TARTCI_QUEUE_EXPECTED_FLEET_HOSTS"],
+        expected_discovery_namespaces=defaults["TARTCI_QUEUE_EXPECTED_DISCOVERY_NAMESPACES"],
+        forced_discoveries_per_hour=forced,
+    )
+    budget = defaults["TARTCI_QUEUE_FLEET_API_BUDGET_PER_HOUR"]
+    if calls > budget:
+        fail(f"lane {lane_id}: shared discovery settings exceed fleet API budget "
+             f"({calls} > {budget} calls/hour) at forced_discoveries_per_hour = {forced}; "
+             "queue_scan.py would refuse every scan on this lane")
 
 
 def validate_pr_class_yield(lane_id: str, lane: dict) -> None:
@@ -984,6 +1007,7 @@ def load(path: Path) -> dict:
             fail(f"lane {lane_id}: refresh_after_every_serve needs min_queued_age_seconds = 0")
         validate_short_jobs(lane_id, lane, data)
         validate_pr_class_yield(lane_id, lane)
+        validate_fleet_api_budget(lane_id, lane)
         vm_cores = lane.get("vm_cores")
         if vm_cores is not None and (type(vm_cores) is not int or vm_cores < 1):
             fail(f"lane {lane_id}: vm_cores must be a positive integer")
