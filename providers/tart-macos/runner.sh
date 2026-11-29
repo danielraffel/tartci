@@ -4046,7 +4046,6 @@ if [ "$LOOP" = 1 ]; then
       # shellcheck disable=SC2034 # read by tartci_vm_dhcp_cancel (vm-dhcp.lib.sh)
       VM_DHCP_PROBE_BLOCKED_BY=""
       run_one "$i" "$selected_labels" "$selected_tier" || run_rc=$?
-      ! declare -F tartci_runner_breaker_after_run >/dev/null || tartci_runner_breaker_after_run
       # A boot that a short-job-first event stood for and that ran no job.
       ! declare -F tartci_slot_priority_short_outcome >/dev/null \
         || tartci_slot_priority_short_outcome "" "" no_job
@@ -4055,6 +4054,8 @@ if [ "$LOOP" = 1 ]; then
       # within the loop's bounded post-run window.
       tartci_boundary_proof_abandon
       tartci_job_claim_release
+      # Runner breaker: release an unreported probe turn; drain on a trip.
+      ! declare -F tartci_runner_breaker_after_run >/dev/null || tartci_runner_breaker_after_run
       # Every cause of clone-without-serve returns through here, so the streak
       # is counted here rather than at each cause. Counted per work ENTRY, not
       # per error: a lane that alternates a failure with a served job never
