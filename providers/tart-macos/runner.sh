@@ -2576,9 +2576,11 @@ tartci_guest_reattach_stream(){
   local ip="$1" aqua_label="$2" runner_log="$3"
   # shellcheck disable=SC2016 # expands in the guest
   ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
-    "root=\"\$HOME/.tartci/aqua-runner/$aqua_label\"; tail -n +1 -F \"\$root/runner.log\" & t=\$!; \
-     while [ ! -s \"\$root/exit\" ] && kill -0 \$t 2>/dev/null; do printf 'TARTCI_GUEST_HEARTBEAT %s\n' \"\$(date +%s)\"; sleep 10; done; \
-     kill \$t 2>/dev/null; rc=\$(head -n1 \"\$root/exit\" 2>/dev/null); exit \"\${rc:-0}\"" \
+    "root=\"\$HOME/.tartci/aqua-runner/$aqua_label\"; tail -n +1 -F \"\$root/runner.log\" & t=\$!; n=0; rc=0; \
+     while [ ! -s \"\$root/exit\" ] && kill -0 \$t 2>/dev/null; do \
+       if ! launchctl print \"gui/\$(id -u)/$aqua_label\" >/dev/null 2>&1; then sleep 1; [ -s \"\$root/exit\" ] || rc=78; break; fi; \
+       n=\$((n + 1)); if [ \$n -ge 10 ]; then n=0; printf 'TARTCI_GUEST_HEARTBEAT %s\\n' \"\$(date +%s)\" || true; fi; sleep 1; done; \
+     kill \$t 2>/dev/null; [ \$rc -ne 0 ] || rc=\$(head -n1 \"\$root/exit\" 2>/dev/null); exit \"\${rc:-0}\"" \
     >>"$runner_log" 2>&1 &
   REATTACH_SSH_PID=$!
 }
@@ -2802,17 +2804,26 @@ run_runner_until_done_unlayered(){
   wait "$ssh_pid" || rc=$?
   # ssh exits 255 when the session itself dies (keepalive timeout, broken
   # pipe), not when the runner does. Reattach if the guest still runs the job.
-  if [ "$rc" = 255 ] && [ "$reattaches" -lt "$MAX_REATTACHES" ] \
-     && grep -q '^TARTCI_GUEST_HEARTBEAT ' "$runner_log" 2>/dev/null \
-     && { grep -q 'Running job:' "$runner_log" 2>/dev/null && probe_assigned=1 || probe_assigned="$assigned"; \
-          [ "$(tartci_guest_fresh_probe "$ip" "$probe_assigned")" = alive ]; }; then
-    reattaches=$((reattaches + 1))
-    tartci_guest_reattach_stream "$ip" "$aqua_label" "$runner_log"
-        ssh_pid="$REATTACH_SSH_PID"
-    touch "$runner_log"
-    event heartbeat_ssh_reconnected "stream_died=1 probe=alive reattach=$reattaches assigned=$assigned run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-}" \
+  if [ "$rc" = 255 ] && grep -q '^TARTCI_GUEST_HEARTBEAT ' "$runner_log" 2>/dev/null; then
+    if [ "$reattaches" -ge "$MAX_REATTACHES" ]; then
+      probe=capped
+    else
+      grep -q 'Running job:' "$runner_log" 2>/dev/null && probe_assigned=1 || probe_assigned="$assigned"
+      probe="$(tartci_guest_fresh_probe "$ip" "$probe_assigned")"
+    fi
+    if [ "$probe" = alive ]; then
+      reattaches=$((reattaches + 1))
+      tartci_guest_reattach_stream "$ip" "$aqua_label" "$runner_log"
+      ssh_pid="$REATTACH_SSH_PID"
+      touch "$runner_log"
+      event heartbeat_ssh_reconnected "stream_died=1 probe=alive reattach=$reattaches assigned=$assigned run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-}" \
+        "assigned=$assigned"
+      continue
+    fi
+    # The stream died and the guest could not be shown alive: say so before the
+    # teardown that follows, so the cause is in the lane's events.
+    event listener_ssh_lost "probe=$probe reattaches=$reattaches assigned=$assigned run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-}" \
       "assigned=$assigned"
-    continue
   fi
   break
   done

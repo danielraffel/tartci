@@ -210,7 +210,54 @@ class SshSessionDropTests(unittest.TestCase):
         listener = Listener(self, dropped, probe="dead")
         result, _ = listener.run(stale=60)
         self.assertNotIn("heartbeat_ssh_reconnected", listener.event_text())
+        self.assertIn("listener_ssh_lost probe=dead", listener.event_text())
         self.assertIn("rc=255", result.stdout, result.stderr)
+
+    def test_a_dropped_session_with_an_unreachable_guest_is_named_and_torn_down(self) -> None:
+        dropped = "echo 'TARTCI_GUEST_HEARTBEAT 1'; echo 'Running job: build'; exit 255\n"
+        listener = Listener(self, dropped, probe="unreachable")
+        result, _ = listener.run(stale=60)
+        events = listener.event_text()
+        self.assertIn("listener_ssh_lost probe=unreachable", events)
+        self.assertNotIn("heartbeat_ssh_reconnected", events)
+        self.assertIn("rc=255", result.stdout, result.stderr)
+
+    def test_reattaches_are_capped_and_a_reattach_that_dies_is_probed_again(self) -> None:
+        # The guest looks alive every time, but each reattach ssh itself exits 255.
+        dropped = "echo 'TARTCI_GUEST_HEARTBEAT 1'; echo 'Running job: build'; exit 255\n"
+        listener = Listener(self, dropped, probe="alive", reattach_body="exit 255\n")
+        result, _ = listener.run(stale=60, prelude="TARTCI_GUEST_MAX_REATTACHES=2\n")
+        events = listener.event_text()
+        self.assertEqual(events.count("heartbeat_ssh_reconnected"), 2, events)
+        self.assertEqual(events.count("reattach\n"), 2, events)
+        self.assertIn("listener_ssh_lost probe=capped reattaches=2", events)
+        self.assertIn("rc=255", result.stdout, result.stderr)
+
+    def test_the_reattach_stream_ends_when_the_launchagent_is_gone(self) -> None:
+        # Run the real reattach command in a fake guest: no runner and no exit
+        # record. It must end with 78, not beat until the job timeout.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "ssh").write_text('#!/bin/bash\nexec bash -c "${@: -1}"\n')
+        (bin_dir / "launchctl").write_text("#!/bin/bash\nexit 113\n")
+        for name in ("ssh", "launchctl"):
+            (bin_dir / name).chmod(0o755)
+        (tmp / ".tartci/aqua-runner/lbl").mkdir(parents=True)
+        (tmp / ".tartci/aqua-runner/lbl/runner.log").write_text("")
+        script = (
+            "SSH_OPTS=(); SSH_KEY_PRIV=/dev/null; VM_USER=admin\n"
+            + function(RUNNER.read_text(), "tartci_guest_reattach_stream") + "\n"
+            f"tartci_guest_reattach_stream 192.0.2.1 lbl {str(tmp / 'out.log')!r}\n"
+            'wait "$REATTACH_SSH_PID"; echo "rc=$?"\n'
+        )
+        env = dict(os.environ, HOME=str(tmp), PATH=f"{bin_dir}:{os.environ['PATH']}")
+        started = time.monotonic()
+        result = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True,
+                                env=env, timeout=30, check=False)
+        self.assertIn("rc=78", result.stdout, result.stderr)
+        self.assertLess(time.monotonic() - started, 10)
 
 
 class GuestLauncherTests(unittest.TestCase):

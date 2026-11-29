@@ -321,6 +321,11 @@ run_runner(){
   fi
   note "live-ok uid=$EXPECTED_UID asid=$expected_asid label=$label"
   touch "$runner_log"
+  # The runner is a LaunchAgent, not a child of this ssh session. A dropped
+  # session must not boot it out: ignore HUP and a broken pipe, and let the
+  # stdout writes below fail quietly. The host reattaches over a new session,
+  # and the loop ends when the runner records its exit.
+  trap '' HUP PIPE
   tail -n +1 -F "$runner_log" & tail_pid=$!
   RUNNER_CLEANUP_TAIL_PID="$tail_pid"
   # A heartbeat line on stdout, which the host reads through this ssh session:
@@ -329,7 +334,7 @@ run_runner(){
   # is older than its TARTCI_GUEST_HEARTBEAT_STALE_SECS.
   local beat_every="${TARTCI_GUEST_HEARTBEAT_SECS:-30}" since_beat=0
   case "$beat_every" in ''|*[!0-9]*|0) beat_every=30 ;; esac
-  printf 'TARTCI_GUEST_HEARTBEAT %s\n' "$(date +%s)"
+  printf 'TARTCI_GUEST_HEARTBEAT %s\n' "$(date +%s)" || true
   while [ ! -s "$root/exit" ]; do
     if ! "$LAUNCHCTL" print "gui/$EXPECTED_UID/$label" >/dev/null 2>&1; then
       "$SLEEP" 1
@@ -340,7 +345,7 @@ run_runner(){
     since_beat=$((since_beat + 1))
     if [ "$since_beat" -ge "$beat_every" ]; then
       since_beat=0
-      printf 'TARTCI_GUEST_HEARTBEAT %s\n' "$(date +%s)"
+      printf 'TARTCI_GUEST_HEARTBEAT %s\n' "$(date +%s)" || true
     fi
   done
   rc="$(head -n1 "$root/exit")"
