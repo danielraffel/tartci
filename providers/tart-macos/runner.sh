@@ -3149,7 +3149,7 @@ run_one(){
   fi
   # The same for the runner breaker library (runner-breaker.lib.sh).
   if ! declare -F tartci_runner_breaker_check >/dev/null; then
-    tartci_runner_breaker_check(){ return 0; }
+    tartci_runner_breaker_check(){ :; }
   fi
   if ! declare -F tartci_runner_breaker_listener_done >/dev/null; then
     tartci_runner_breaker_listener_done(){ :; }
@@ -3225,7 +3225,7 @@ run_one(){
   if ! tartci_runner_breaker_check; then
     tartci_vm_dhcp_cancel "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}" runner_breaker
     heartbeat runner-unreachable
-    note "[$i] guest runners on this host are not reaching GitHub (runner breaker open) — not booting; \`tartci pool status\` shows the evidence, \`tartci pool undrain\` resets it"
+    note "[$i] guest runners on this host are not reaching GitHub (runner breaker open) — not booting; the pool's status subcommand shows the evidence, \`tartci pool undrain\` resets it"
     return 75
   fi
   # One booting VM per queued job: a lane whose class's queued jobs are all
