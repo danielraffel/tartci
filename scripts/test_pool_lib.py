@@ -1159,6 +1159,59 @@ class TransitionOwnershipTests(unittest.TestCase):
             for verb in ("bootstrap", "bootout", "kickstart"):
                 self.assertNotIn(verb, calls)
 
+    def _breaker(self, root: Path, value: dict | None = None) -> Path:
+        path = root / "home" / ".tartci" / "state" / "runner-breaker" / "breaker.json"
+        if value is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(value))
+        return path
+
+    def test_undrain_resets_the_runner_breaker(self) -> None:
+        # The runner breaker drains a host whose guest runners never reach
+        # GitHub (m5 on a travel network); `pool undrain` is its reset.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, _, env = self._host(root, receipt=self._receipt(self.FLEET_LABEL),
+                                   labels=(self.FLEET_LABEL,))
+            breaker = self._breaker(root, {"state": "open", "streak": [{"vm": "v", "at": 1}],
+                                           "drain": {"by_breaker": True}, "trips": [{"at": "t"}]})
+            (root / "state").write_text("draining\n")
+            (root / "participation").write_text("0\n")
+            proc = self._pool(env, "undrain")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual((root / "state").read_text(), "on\n")
+            value = json.loads(breaker.read_text())
+            self.assertEqual((value["state"], value["streak"]), ("closed", []))
+            self.assertEqual(value["trips"], [{"at": "t"}], "trip history is kept")
+
+    def test_undrain_resets_a_breaker_whose_own_drain_was_refused(self) -> None:
+        # The capacity floor can refuse the breaker's drain; the breaker then
+        # holds the lanes by itself with the pool still on. Undrain must still
+        # reset it, or there is no manual reset at all.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, log, env = self._host(root, receipt=self._receipt(self.FLEET_LABEL),
+                                     labels=(self.FLEET_LABEL,))
+            breaker = self._breaker(root, {"state": "open", "streak": [],
+                                           "drain": {"by_breaker": False, "rc": 11}})
+            proc = self._pool(env, "undrain")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("runner breaker reset", proc.stdout)
+            self.assertEqual(json.loads(breaker.read_text())["state"], "closed")
+            self.assertFalse(log.exists() and "enable" in log.read_text(),
+                             "nothing to undrain: no agent was touched")
+
+    def test_an_operator_drain_is_never_the_breakers_to_lift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, _, env = self._host(root, receipt=self._receipt(self.FLEET_LABEL),
+                                   labels=(self.FLEET_LABEL,))
+            breaker = self._breaker(root, {"state": "open", "streak": [],
+                                           "drain": {"by_breaker": True}})
+            proc = self._pool(env, "drain")
+            self.assertEqual((root / "state").read_text(), "draining\n", proc.stderr)
+            self.assertFalse(json.loads(breaker.read_text())["drain"]["by_breaker"])
+
     def test_pool_off_names_every_runner_it_left_alone(self) -> None:
         # Leaving a lane running is only safe if it is said out loud: the 2026
         # outages were invisible because the plist stayed on disk and nothing

@@ -373,7 +373,8 @@ class PublishTests(unittest.TestCase):
                        check=True, capture_output=True)
         profile = tmp / "profile.toml"
         profile.write_text('schema = 1\n[host]\nid = "m1"\njob_claim_max_age_seconds = 1800\n')
-        env = {**os.environ, "TARTCI_FLEET_PROFILE": str(profile)}
+        env = {**os.environ, "TARTCI_FLEET_PROFILE": str(profile),
+               "TARTCI_RUNNER_BREAKER_DIR": str(tmp / "breaker")}
         env.pop("TARTCI_RECEIPT_HOST_ID", None)
         out = json.loads(subprocess.run(
             [sys.executable, "-B", str(CLAIM), "status", "--publish", "--dir", str(tmp / "c")],
@@ -388,6 +389,87 @@ class PublishTests(unittest.TestCase):
             [sys.executable, "-B", str(CLAIM), "status", "--publish", "--dir", str(tmp / "c")],
             capture_output=True, text=True, check=True, env=env).stdout)
         self.assertIsNone(out["max_age_s"], "a host that declares nothing publishes no age")
+
+
+class PublishWithheldTests(unittest.TestCase):
+    """A host whose guest runners have not proven they reach GitHub publishes no claims.
+
+    On m5 (travel network, 2026-11-28) every VM's runner died at the listener
+    startup cap without connecting, and each boot's claim told healthy peers
+    the job was covered. Withholding is the fail-open direction for consumers.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.owner = Sleeper()
+        self.addCleanup(self.owner.stop)
+        subprocess.run([sys.executable, "-B", str(CLAIM), "acquire", "--dir", str(self.tmp / "c"),
+                        "--repo", REPO, "--labels", LABELS, "--claim-id", "a", "--lane", "a",
+                        "--vm", "vm-a", "--pid", str(self.owner.pid), "--queued", "1"],
+                       check=True, capture_output=True)
+        self.breaker = self.tmp / "breaker"
+        self.env = {**os.environ, "TARTCI_RUNNER_BREAKER_DIR": str(self.breaker),
+                    "TARTCI_RECEIPT_HOST_ID": "m5"}
+        self.env.pop("TARTCI_RUNNER_BREAKER", None)
+
+    def publish(self) -> dict:
+        return json.loads(subprocess.run(
+            [sys.executable, "-B", str(CLAIM), "status", "--publish", "--dir", str(self.tmp / "c")],
+            capture_output=True, text=True, check=True, env=self.env).stdout)
+
+    def write_breaker(self, value: object) -> None:
+        self.breaker.mkdir(exist_ok=True)
+        (self.breaker / "breaker.json").write_text(
+            value if isinstance(value, str) else json.dumps(value))
+
+    def test_no_breaker_state_publishes_as_before(self) -> None:
+        out = self.publish()
+        self.assertEqual([c["vm"] for c in out["claims"]], ["vm-a"])
+        self.assertNotIn("claims_withheld", out)
+
+    def test_an_open_breaker_publishes_no_claims(self) -> None:
+        self.write_breaker({"state": "open", "streak": [{"vm": "x", "at": 1}]})
+        out = self.publish()
+        self.assertEqual(out["claims"], [])
+        self.assertEqual(out["claims_withheld"], "runner_unreachable_open")
+        self.assertEqual(out["claims_withheld_count"], 1)
+        # A local read (not --publish) still lists the claim.
+        local = json.loads(subprocess.run(
+            [sys.executable, "-B", str(CLAIM), "status", "--dir", str(self.tmp / "c")],
+            capture_output=True, text=True, check=True, env=self.env).stdout)
+        self.assertEqual([c["vm"] for c in local["claims"]], ["vm-a"])
+
+    def test_one_unconnected_vm_is_enough_to_withhold(self) -> None:
+        self.write_breaker({"state": "closed", "streak": [{"vm": "x", "at": time.time() - 60}]})
+        self.assertEqual(self.publish()["claims"], [])
+        # An hour-old row no longer withholds anything.
+        self.write_breaker({"state": "closed", "streak": [{"vm": "x", "at": time.time() - 4000}]})
+        self.assertEqual(len(self.publish()["claims"]), 1)
+
+    def test_a_closed_breaker_with_no_streak_publishes(self) -> None:
+        self.write_breaker({"state": "closed", "streak": []})
+        self.assertEqual(len(self.publish()["claims"]), 1)
+
+    def test_a_corrupt_breaker_publishes_as_before(self) -> None:
+        self.write_breaker("{not json")
+        self.assertEqual(len(self.publish()["claims"]), 1)
+
+    def test_a_disabled_breaker_publishes_as_before(self) -> None:
+        self.write_breaker({"state": "open", "streak": []})
+        self.env["TARTCI_RUNNER_BREAKER"] = "0"
+        self.assertEqual(len(self.publish()["claims"]), 1)
+
+    def test_a_consumer_counts_nothing_from_a_withholding_peer(self) -> None:
+        self.write_breaker({"state": "open", "streak": []})
+        status = self.publish()
+        peers = self.tmp / "peers.jsonl"
+        peers.write_text(json.dumps({"host": "m5", "ok": True, "status": status}) + "\n")
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import job_claim
+        counted = job_claim.peer_claims(str(peers), key(), 1800)
+        self.assertEqual(counted["booting"], [])
+        self.assertEqual(counted["read"], ["m5"])
 
 
 class LibraryTests(unittest.TestCase):

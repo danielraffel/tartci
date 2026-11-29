@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""Stop a host whose guest runners never reach GitHub from booting VMs.
+
+On a travel network m5's VMs got addresses and SSH, but the JIT runner in the
+guest never printed "Connected to GitHub" or "Listening for Jobs"; every VM
+ended at the 180 s listener startup cap (`listener_startup_timeout
+never_listening=1`, rc=124). Every lane kept cloning: 58 VMs in 24 h and no
+job served. Each boot also held a job claim that peers read over SSH
+(`assignment_fleet_claim_peers`), so healthy hosts counted m5's doomed VMs
+as covering queued jobs and waited for them.
+
+One breaker per host, in BREAKER_DIR/breaker.json, shared by every lane:
+
+* closed: lanes boot as usual. Only the m5 signature is recorded
+  `never_connected`: the listener hit its startup cap, the runner shell was
+  up in the guest (`TARTCI_DIAG aqua-runner-shell`), and no connect line was
+  ever logged. Guest prep failures (the FetchContent rsync, rc=1), idle
+  retargets and stale heartbeats record nothing; counting them would have
+  drained m5studio on 2026-11-25 while a sibling lane was running a job. Any
+  connect, on any lane, clears the streak. Rows closer than COLLAPSE_SECS
+  (60) are one event, and rows older than STREAK_MAX_AGE_SECS (1 h) no longer
+  count. K (3) events in a row that span at least SPAN_SECS (600) open it.
+* open: no lane boots (`check` answers `backoff` before the job claim, so a
+  backed-off lane publishes nothing). The lane whose record opened it runs
+  `tartci pool drain` (bounded; a refusal, such as the capacity floor's, is
+  recorded and the breaker keeps holding on its own). It drains only a pool
+  that is `on`: a pool an operator or self-update already drained or turned
+  off is never adopted, so the breaker never undrains it. After the cooldown
+  (COOLDOWN_SECS, 1800; doubled after each failed probe up to
+  MAX_COOLDOWN_SECS, 14400, only on a host that is `away` or renders
+  TARTCI_HOST_OVERFLOW=1, so a fleet-wide GitHub incident costs a core host at
+  most one cooldown after it ends), a lane waiting at the drained admission gate
+  undrains the pool (only a drain the breaker made itself, and only while
+  the pool is still draining) and the breaker goes to probing.
+* probing: exactly one lane is answered `probe` and boots one VM; the rest
+  back off. Its connect closes the breaker (`runner_reachable`); its
+  never_connected opens it again with a doubled cooldown. A probe that
+  reports nothing within PROBE_REPORT_SECS frees the turn for another lane.
+  A probe lane that returns before launching a runner (no demand, claim
+  covered, admission refused) cancels its turn.
+
+Claims: while the breaker is not closed, or the streak has a row from the last hour,
+`job_claim.py status --publish` publishes no claims (`claims_withheld`).
+A host has to prove its runners connect before its boots count against
+anyone else's. Old consumers simply see fewer claims, the fail-open
+direction; a healthy host publishes exactly as before.
+
+Operators: `tartci pool undrain` resets the breaker to closed (and succeeds
+even when the breaker's own drain was refused). `tartci pool on` (not
+`--restore-receipt`, which self-update uses) moves an open breaker to
+probing, so a travelling host turned back on at home proves one VM and then
+serves. `tartci pool drain` / `off` take the pool out of the breaker's hands:
+it never undrains a drain it did not make.
+
+Fail open: an unreadable or corrupt breaker reads as closed. Writes are
+atomic (tmp + rename) under an exclusive lock.
+
+Python 3.9-safe: lanes call it with a bare `python3`.
+
+TARTCI_RUNNER_BREAKER=0 (profile host `runner_breaker = false`) turns it off:
+no reads, no writes, no events. TARTCI_RUNNER_BREAKER_K,
+TARTCI_RUNNER_BREAKER_SPAN_SECS and TARTCI_RUNNER_BREAKER_COOLDOWN_SECS
+override the defaults.
+
+Usage: runner_breaker.py check --lane L | record --outcome connected|never_connected
+--lane L [--vm V] [--elapsed S] | cancel --lane L [--reason R] | tick [--pool-state S]
+| drained --rc N [--output TEXT] | operator --action on|off|drain|undrain [--self]
+| status [--json]. Every command but status prints {"action"?, "events": [...]};
+the caller emits the events.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import pathlib
+import sys
+import time
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - tartci hosts are POSIX.
+    fcntl = None  # type: ignore[assignment]
+
+K = 3
+SPAN_SECS = 600
+COOLDOWN_SECS = 1800
+MAX_COOLDOWN_SECS = 4 * 3600
+PROBE_REPORT_SECS = 1500
+# A streak row older than this no longer counts, for the trip or for
+# withholding claims; rows closer together than COLLAPSE_SECS are one event.
+STREAK_MAX_AGE_SECS = 3600
+COLLAPSE_SECS = 60
+# Evidence kept: the newest never-connected VMs and the last few trips.
+EVIDENCE_KEEP = 10
+TRIPS_KEEP = 20
+# Streak rows kept: one hour of failures at the 60 s collapse floor, so the
+# span test sees the oldest live failure however fast the host fails.
+STREAK_KEEP = 64
+
+Event = Tuple[str, str]
+
+
+def enabled() -> bool:
+    return os.environ.get("TARTCI_RUNNER_BREAKER", "1") != "0"
+
+
+def _int_env(name: str, default: int, minimum: int) -> int:
+    raw = os.environ.get(name, "")
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def k_value() -> int:
+    # Never below 2: one failure must never trip the breaker.
+    return min(STREAK_KEEP, max(2, _int_env("TARTCI_RUNNER_BREAKER_K", K, 1)))
+
+
+def span_secs() -> int:
+    return _int_env("TARTCI_RUNNER_BREAKER_SPAN_SECS", SPAN_SECS, 0)
+
+
+def cooldown_secs() -> int:
+    return _int_env("TARTCI_RUNNER_BREAKER_COOLDOWN_SECS", COOLDOWN_SECS, 1)
+
+
+def breaker_dir() -> pathlib.Path:
+    return pathlib.Path(os.environ.get(
+        "TARTCI_RUNNER_BREAKER_DIR",
+        str(pathlib.Path.home() / ".tartci" / "state" / "runner-breaker"),
+    )).expanduser()
+
+
+def breaker_path() -> pathlib.Path:
+    return breaker_dir() / "breaker.json"
+
+
+def iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def closed_state() -> Dict[str, Any]:
+    return {"state": "closed", "streak": [], "failed_probes": 0}
+
+
+def read_state(path: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+    """The breaker, or closed when it is missing, unreadable or malformed."""
+    try:
+        value = json.loads((path or breaker_path()).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return closed_state()
+    if not isinstance(value, dict) or value.get("state") not in ("closed", "open", "probing"):
+        return closed_state()
+    if not isinstance(value.get("streak"), list):
+        value["streak"] = []
+    return value
+
+
+@contextlib.contextmanager
+def locked() -> Iterator[Dict[str, Any]]:
+    """Read-modify-write the breaker under an exclusive lock."""
+    if fcntl is None:
+        raise OSError("runner breaker requires fcntl")
+    directory = breaker_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "breaker.lock").open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            state = read_state()
+            yield state
+            tmp = directory / f"breaker.json.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp, directory / "breaker.json")
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def mobile_host() -> bool:
+    """Away (`tartci host mode away`) or an overflow profile: a host whose
+    outage can last a day, so failed probes may back off further."""
+    if os.environ.get("TARTCI_HOST_OVERFLOW") == "1":
+        return True
+    path = pathlib.Path(os.environ.get(
+        "TARTCI_HOST_MODE_FILE", str(pathlib.Path.home() / ".tartci" / "state" / "host-mode")
+    )).expanduser()
+    try:
+        return path.read_text(encoding="utf-8").strip() == "away"
+    except OSError:
+        return False
+
+
+def live_streak(state: Dict[str, Any], now: float) -> List[Dict[str, Any]]:
+    rows = []
+    for row in state.get("streak") or []:
+        try:
+            at = float(row.get("at"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if now - at <= STREAK_MAX_AGE_SECS:
+            rows.append(row)
+    return rows
+
+
+def claims_withheld(state: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Why this host's boot claims must not count on other hosts, or None.
+
+    None whenever the breaker is off or cannot be read: publish as before.
+    """
+    if not enabled():
+        return None
+    try:
+        value = state if state is not None else read_state()
+    except Exception:  # noqa: BLE001 - fail open: publish as before
+        return None
+    if value.get("state") != "closed":
+        return "runner_unreachable_" + str(value.get("state"))
+    if live_streak(value, time.time()):
+        return "runner_unconnected_streak"
+    return None
+
+
+def _open(state: Dict[str, Any], now: float, cause: str) -> List[Event]:
+    # Doubling only on a mobile host: on a core host a fleet-wide GitHub
+    # incident would otherwise leave every host idle for hours after it ends.
+    failed = int(state.get("failed_probes") or 0) if mobile_host() else 0
+    cooldown = min(cooldown_secs() * (2 ** failed), MAX_COOLDOWN_SECS)
+    streak = list(state.get("streak") or [])
+    first = streak[0]["at"] if streak else now
+    vms = ",".join(str(row.get("vm") or "") for row in streak[-k_value():])
+    state.update({
+        "state": "open",
+        "opened_at": state.get("opened_at") if state.get("state") == "probing" and state.get("opened_at") else now,
+        "next_probe_at": now + cooldown,
+        "cooldown_s": cooldown,
+        "probe": None,
+        "drain": {"requested_at": now, "by_breaker": True, "rc": None},
+    })
+    trips = list(state.get("trips") or [])
+    trips.append({"at": iso(now), "cause": cause, "streak": len(streak), "vms": vms})
+    state["trips"] = trips[-TRIPS_KEEP:]
+    detail = (f"cause={cause} streak={len(streak)} span_s={int(now - first)} k={k_value()} "
+              f"cooldown_s={cooldown} vms={vms} signature=never_connected")
+    return [("runner_unreachable", detail)]
+
+
+def check(lane: str, now: Optional[float] = None) -> Dict[str, Any]:
+    now = time.time() if now is None else now
+    events: List[Event] = []
+    with locked() as state:
+        current = state.get("state")
+        if current == "closed":
+            return {"action": "boot", "state": "closed", "events": events}
+        probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
+        if probe and now - float(probe.get("granted_at") or 0) > PROBE_REPORT_SECS:
+            events.append(("runner_unreachable_probe",
+                           f"result=unreported lane={probe.get('lane')} after_s={int(now - float(probe.get('granted_at') or 0))}"))
+            probe = None
+            state["probe"] = None
+        if current == "open" and now >= float(state.get("next_probe_at") or 0):
+            # Cooldown over without the drain being lifted (it was refused, or
+            # an operator turned the pool back on): probe from here.
+            state["state"] = current = "probing"
+        if current == "probing":
+            if probe and probe.get("lane") != lane:
+                return {"action": "backoff", "state": current, "probe_lane": probe.get("lane"),
+                        "events": events}
+            state["probe"] = {"lane": lane, "granted_at": now}
+            events.append(("runner_unreachable_probe", f"result=granted lane={lane}"))
+            return {"action": "probe", "state": current, "events": events}
+        return {"action": "backoff", "state": current,
+                "next_probe_in_s": max(0, int(float(state.get("next_probe_at") or 0) - now)),
+                "events": events}
+
+
+def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
+           now: Optional[float] = None) -> Dict[str, Any]:
+    now = time.time() if now is None else now
+    events: List[Event] = []
+    tripped = False
+    with locked() as state:
+        current = state.get("state")
+        probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
+        is_probe = bool(probe and probe.get("lane") == lane)
+        if outcome == "connected":
+            state["last_connected_at"] = iso(now)
+            if current != "closed":
+                opened = float(state.get("opened_at") or now)
+                events.append(("runner_reachable",
+                               f"open_s={int(now - opened)} lane={lane} vm={vm} probe={1 if is_probe else 0}"))
+                kept = {key: state[key] for key in ("trips", "last_connected_at") if key in state}
+                state.clear()
+                state.update(closed_state())
+                state.update(kept)
+            else:
+                state["streak"] = []
+                state["failed_probes"] = 0
+            return {"tripped": False, "state": "closed", "events": events}
+        row = {"vm": vm, "lane": lane, "at": now}
+        if elapsed is not None:
+            row["listener_s"] = elapsed
+        evidence = list(state.get("evidence") or [])
+        evidence.append(dict(row, at=iso(now)))
+        state["evidence"] = evidence[-EVIDENCE_KEEP:]
+        if current == "closed":
+            streak = live_streak(state, now)
+            # Lanes that failed in the same blip are one event.
+            collapse = _int_env("TARTCI_RUNNER_BREAKER_COLLAPSE_SECS", COLLAPSE_SECS, 0)
+            if not streak or now - float(streak[-1]["at"]) >= collapse:
+                streak.append(row)
+            if len(streak) > STREAK_KEEP:
+                # Pin the oldest live row so the span survives any cadence.
+                streak = streak[:1] + streak[-(STREAK_KEEP - 1):]
+            state["streak"] = streak
+            # The span runs from the oldest live failure, not the K-th newest:
+            # a host that fails every 2 minutes must still trip.
+            if len(streak) >= k_value() and streak[-1]["at"] - streak[0]["at"] >= span_secs():
+                events.extend(_open(state, now, "streak"))
+                tripped = True
+        elif is_probe:
+            events.append(("runner_unreachable_probe", f"result=never_connected lane={lane} vm={vm}"))
+            state["failed_probes"] = int(state.get("failed_probes") or 0) + 1
+            state["streak"] = list(state.get("streak") or [])[-EVIDENCE_KEEP:] + [row]
+            events.extend(_open(state, now, "probe_failed"))
+            tripped = True
+        # A VM that was already running when the breaker opened adds evidence
+        # and changes nothing else.
+        return {"tripped": tripped, "state": state.get("state"), "events": events}
+
+
+def cancel(lane: str, reason: str) -> Dict[str, Any]:
+    events: List[Event] = []
+    with locked() as state:
+        probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
+        if probe and probe.get("lane") == lane:
+            state["probe"] = None
+            events.append(("runner_unreachable_probe", f"result=cancelled lane={lane} reason={reason}"))
+    return {"events": events}
+
+
+def tick(pool_state: str, now: Optional[float] = None) -> Dict[str, Any]:
+    """Called by a lane held at a closed admission gate. Says when to undrain."""
+    now = time.time() if now is None else now
+    events: List[Event] = []
+    with locked() as state:
+        drain = state.get("drain") if isinstance(state.get("drain"), dict) else {}
+        # Probing with the drain still the breaker's means an earlier undrain
+        # did not complete: ask again. `pool undrain` clears by_breaker.
+        due = (state.get("state") in ("open", "probing") and drain.get("by_breaker")
+               and pool_state == "draining" and now >= float(state.get("next_probe_at") or 0))
+        if not due:
+            return {"action": "wait", "events": events}
+        if state.get("state") == "open":
+            state["state"] = "probing"
+            state["probe"] = None
+        events.append(("runner_unreachable_undrain",
+                       f"cooldown_s={state.get('cooldown_s')} probing=1"))
+        return {"action": "undrain", "events": events}
+
+
+def drained(rc: int, output: str) -> Dict[str, Any]:
+    with locked() as state:
+        drain = state.get("drain") if isinstance(state.get("drain"), dict) else {}
+        drain["rc"] = rc
+        drain["output"] = " ".join(output.split())[:300]
+        if rc != 0:
+            # Refused (capacity floor, a busy transition lock): the pool is
+            # not the breaker's to undrain. The breaker holds lanes itself.
+            drain["by_breaker"] = False
+        state["drain"] = drain
+    detail = f"rc={rc} output={' '.join(output.split())[:160]}"
+    return {"events": [("runner_unreachable_drain", detail)]}
+
+
+def operator(action: str, self_call: bool) -> Dict[str, Any]:
+    events: List[Event] = []
+    with locked() as state:
+        before = state.get("state")
+        if action == "undrain" and self_call:
+            # The breaker's own undrain at the end of a cooldown: it stays
+            # probing, and the pool is no longer its drain.
+            drain = state.get("drain") if isinstance(state.get("drain"), dict) else {}
+            drain["by_breaker"] = False
+            drain["undrained_at"] = time.time()
+            state["drain"] = drain
+        elif action == "undrain":
+            if before != "closed" or state.get("streak"):
+                events.append(("runner_breaker_reset", f"by=pool_undrain was={before}"))
+            kept = {key: state[key] for key in ("trips", "last_connected_at") if key in state}
+            state.clear()
+            state.update(closed_state())
+            state.update(kept)
+        elif action == "on" and before == "open":
+            state["state"] = "probing"
+            state["probe"] = None
+            state["next_probe_at"] = time.time()
+            events.append(("runner_breaker_reset", "by=pool_on was=open now=probing"))
+        elif action in ("drain", "off") and not self_call:
+            drain = state.get("drain") if isinstance(state.get("drain"), dict) else {}
+            if drain.get("by_breaker"):
+                drain["by_breaker"] = False
+                state["drain"] = drain
+        return {"was": before, "state": state.get("state"), "events": events}
+
+
+def status() -> Dict[str, Any]:
+    if not enabled():
+        return {"enabled": False, "state": "closed"}
+    state = read_state()
+    now = time.time()
+    out: Dict[str, Any] = {
+        "enabled": True,
+        "state": state.get("state"),
+        "streak": len(live_streak(state, now)),
+        "k": k_value(),
+        "span_s": span_secs(),
+        "claims_withheld": claims_withheld(state),
+        "last_connected_at": state.get("last_connected_at"),
+        "evidence": list(state.get("evidence") or [])[-k_value():],
+    }
+    if state.get("state") != "closed":
+        out["reason"] = "runner_unreachable"
+        out["opened_at"] = iso(float(state.get("opened_at") or now))
+        out["cooldown_s"] = state.get("cooldown_s")
+        out["next_probe_in_s"] = max(0, int(float(state.get("next_probe_at") or 0) - now))
+        out["failed_probes"] = int(state.get("failed_probes") or 0)
+        probe = state.get("probe")
+        out["probe_lane"] = probe.get("lane") if isinstance(probe, dict) else None
+        drain = state.get("drain") if isinstance(state.get("drain"), dict) else {}
+        out["drain"] = {"rc": drain.get("rc"), "by_breaker": bool(drain.get("by_breaker")),
+                        "output": drain.get("output")}
+    if state.get("trips"):
+        out["last_trip"] = state["trips"][-1]
+    return out
+
+
+def human(value: Dict[str, Any]) -> str:
+    if not value.get("enabled"):
+        return "runner breaker: off"
+    if value.get("state") == "closed":
+        tail = f" (unconnected streak {value['streak']}/{value['k']}; claims withheld)" \
+            if value.get("streak") else ""
+        return f"runner breaker: closed{tail}"
+    vms = ", ".join(str(row.get("vm")) for row in value.get("evidence") or [])
+    return (f"runner breaker: {value['state'].upper()} (runner_unreachable since "
+            f"{value.get('opened_at')}; next probe in {value.get('next_probe_in_s')}s; "
+            f"failed probes {value.get('failed_probes')}; drain rc={value.get('drain', {}).get('rc')}; "
+            f"never connected: {vms}). Reset: tartci pool undrain")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="runner_breaker")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("check")
+    p.add_argument("--lane", required=True)
+    p = sub.add_parser("record")
+    p.add_argument("--outcome", required=True, choices=("connected", "never_connected"))
+    p.add_argument("--lane", required=True)
+    p.add_argument("--vm", default="")
+    p.add_argument("--elapsed", type=int, default=None)
+    p = sub.add_parser("cancel")
+    p.add_argument("--lane", required=True)
+    p.add_argument("--reason", default="pre_launch")
+    p = sub.add_parser("tick")
+    p.add_argument("--pool-state", required=True)
+    p = sub.add_parser("drained")
+    p.add_argument("--rc", type=int, required=True)
+    p.add_argument("--output", default="")
+    p = sub.add_parser("operator")
+    p.add_argument("--action", required=True, choices=("on", "off", "drain", "undrain"))
+    p.add_argument("--self", dest="self_call", action="store_true")
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    if args.command == "status":
+        value = status()
+        print(json.dumps(value, sort_keys=True) if args.json else human(value))
+        return 0
+    if not enabled():
+        print(json.dumps({"action": "boot", "events": []}))
+        return 0
+    if args.command == "check":
+        result = check(args.lane)
+    elif args.command == "record":
+        result = record(args.outcome, args.lane, args.vm, args.elapsed)
+    elif args.command == "cancel":
+        result = cancel(args.lane, args.reason)
+    elif args.command == "tick":
+        result = tick(args.pool_state)
+    elif args.command == "drained":
+        result = drained(args.rc, args.output)
+    else:
+        result = operator(args.action, args.self_call)
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

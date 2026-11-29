@@ -109,6 +109,37 @@ tartci_pool_write_state() {
   mv -f "$tmp" "$f"
 }
 
+# Tell the runner-unreachable breaker (scripts/runner_breaker.py) about a pool
+# transition: undrain resets it, on probes an open one now, drain/off take the
+# pool out of its hands. The breaker's own drain/undrain pass
+# TARTCI_RUNNER_BREAKER_SELF=1. Best effort: a breaker that cannot be told
+# changes nothing about the transition.
+tartci_pool_runner_breaker() {
+  local action="$1" python script self_flag=()
+  script="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../scripts" 2>/dev/null && pwd)/runner_breaker.py"
+  [ -f "$script" ] || return 0
+  python="$(tartci_pool_python 2>/dev/null)" || return 0
+  [ "${TARTCI_RUNNER_BREAKER_SELF:-0}" != 1 ] || self_flag=(--self)
+  "$python" "$script" operator --action "$action" ${self_flag[@]+"${self_flag[@]}"} \
+    2>/dev/null || true
+}
+
+# 0 when the runner breaker is holding this host (open, probing, or an
+# unconnected streak), so `pool undrain` has something to reset.
+tartci_pool_runner_breaker_held() {
+  local python script
+  script="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../scripts" 2>/dev/null && pwd)/runner_breaker.py"
+  [ -f "$script" ] || return 1
+  python="$(tartci_pool_python 2>/dev/null)" || return 1
+  "$python" "$script" status --json 2>/dev/null | "$python" -c '
+import json, sys
+try:
+    value = json.load(sys.stdin)
+except ValueError:
+    raise SystemExit(1)
+raise SystemExit(0 if value.get("state") in ("open", "probing") or value.get("streak") else 1)'
+}
+
 tartci_pool_admission_open() {
   # Both records must be open. Drain writes participation=0 first, so native
   # leases and provider JIT admission close at the same transition boundary.

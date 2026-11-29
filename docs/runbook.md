@@ -4792,6 +4792,117 @@ and local ownership, verify no active lease/guest remains, and only then run
 `offline_busy_orphaned_no_local_owner` result is a reconciliation hold, not
 permission for tartci to guess or delete live/ambiguous state.
 
+### A travelling or remote host (`overflow`, the runner breaker)
+
+A laptop on a hotel network, or a Mac at the end of a slow link, can join the
+fleet without slowing the hosts that are healthy. Three pieces make that safe.
+
+**Turn it on and off with one command each.**
+
+- `tartci pool off` when you leave (it refuses while a lane is mid-job; use
+  `tartci pool drain` to let the job finish first), and `tartci pool on` when
+  you want it serving again.
+- On every host that surveys it for self-update, also declare it away:
+  `tartci fleet-macos self-update --peer-away m5 --reason "travelling"`, and
+  `--peer-back m5` on return (see the self-update section above).
+
+**Switch it by hand, at run time.** On a laptop (a Mac with an internal
+battery, such as m5), or a host whose profile declares `[host] mobile = true`
+or `overflow = true`, `tartci host mode away` makes every lane
+take only jobs that have already waited the overflow age (below), on the
+lanes' next poll, with no profile edit or reinstall. `tartci host mode home`
+is normal participation, even on an `overflow = true` host. `tartci host mode
+auto`, the default, does what the profile says. `tartci host mode` prints the
+current mode and `tartci pool status` shows it (`host_mode` in `--json`).
+`away` is refused (exit 3) on any other host: a core host set away by mistake
+serves nothing younger than 20 minutes while the capacity floor still counts
+it as serving.
+Each lane logs `host_mode mode=...` when it sees a change. The runner breaker
+below applies in every mode.
+
+**Overflow mode: take only work that has already waited.** Add one line under
+`[host]` in the host's fleet profile and re-install the profile:
+
+```toml
+[host]
+overflow = true
+# optional, default 1200 (20 minutes), 60 through 7200
+overflow_min_queued_age_seconds = 1200
+```
+
+Every lane on the host then renders `TARTCI_RUNNER_MIN_QUEUED_AGE_SECONDS` as
+the larger of its own `min_queued_age_seconds` and the overflow age, the same
+rule m1's Vellum lane uses on its own. The host never competes with healthy
+hosts for fresh work; it picks up only jobs that nobody else took for 20
+minutes. Overflow also drops `refresh_after_every_serve` and
+`pr_class_yield_to_merge_group` from the rendered lanes, since a job that has
+just been queued cannot count under a minimum age. Delete the line and
+re-install to go back. The rendered plists carry `TARTCI_HOST_OVERFLOW=1`.
+
+**The runner breaker stops a host whose guest runners cannot reach GitHub.**
+On 2026-11-28 m5, on a travel network, gave its VMs addresses and SSH, but the
+JIT runner in each guest never printed `Connected to GitHub`. Every VM ended
+at the 180 s listener startup cap (`listener_startup_timeout
+never_listening=1`, `rc=124`): 58 VMs in 24 hours, no job served. Each boot
+also published a job claim that healthy peers counted as covering a queued
+job.
+
+Each host keeps one breaker (`scripts/runner_breaker.py`,
+`~/.tartci/state/runner-breaker/breaker.json`), on by default:
+
+- **What counts.** Only the m5 signature: the listener ended the VM at its
+  180 s startup cap, the runner shell was up in the guest (`TARTCI_DIAG
+  aqua-runner-shell` in its log), and no `Connected to GitHub`, `Listening for
+  Jobs` or `Running job:` line ever appeared. Guest prep failures (the
+  FetchContent rsync, rc=1), idle retargets, stale heartbeats, JIT mint
+  failures and VMs with no address do not count. Any connect on any lane
+  clears the streak.
+- **Opens** after 3 such events in a row that span at least 10 minutes.
+  Failures less than 60 s apart are one event (three lanes that boot into the
+  same network blip), and an event older than an hour no longer counts.
+  `TARTCI_RUNNER_BREAKER_K` (never below 2) and
+  `TARTCI_RUNNER_BREAKER_SPAN_SECS` override the defaults.
+- **While open**, no lane boots. The check runs before the job claim, so a
+  lane that backs off publishes nothing. The lane whose VM opened it runs
+  `tartci pool drain` after its VM is gone and records the result, but only
+  when the pool is `on`. A pool an operator or self-update already drained or
+  turned off is left as it is and is never the breaker's to undrain. If the
+  drain is refused (for example by the capacity floor), the breaker keeps the
+  lanes idle on its own and the pool stays `on`. Lanes report heartbeat
+  `runner-unreachable`.
+- **Claims.** While the breaker is open or probing, or after any single VM
+  whose runner never connected, `tartci job-claim status --publish` publishes
+  no claims (`claims_withheld`). A host has to prove its runners connect before
+  its boots hold back anyone else.
+- **Recovers by itself.** After a cooldown (30 minutes;
+  `TARTCI_RUNNER_BREAKER_COOLDOWN_SECS`), a lane
+  waiting at the drained gate undrains the pool. It only undrains a drain it
+  made itself and only while the pool is still draining. Then exactly one lane
+  boots one probe VM. If its runner connects, the breaker closes
+  (`runner_reachable`). If not, it opens again and drains. Only on a host that
+  is `away` or has `overflow = true` does each failed probe double the
+  cooldown, up to 4 hours. A core host keeps 30 minutes, so after a fleet-wide
+  GitHub incident it is serving again within one cooldown. Automatic recovery
+  needs a supervisor that is still running; one that exited stays disabled
+  until `pool undrain`.
+- **Reset by hand** with `tartci pool undrain`. It closes the breaker and, if
+  the breaker drained the pool, undrains it. It also works when the breaker's
+  own drain was refused and the pool is still `on`. `tartci pool on` from
+  `off` makes an open breaker probe one VM at once instead of waiting out the
+  cooldown. Self-update's `pool on --restore-receipt` does not touch it. An
+  operator's `pool drain` or `pool off` is never the breaker's to undo.
+- **Reading it.** `tartci pool status` prints a `runner breaker:` line, and
+  `tartci pool status --json` has a `runner_breaker` object: `state` (`closed`,
+  `open`, `probing`), `streak`, `evidence` (the VMs that never connected, with
+  lane and time), `next_probe_in_s`, `failed_probes`, `drain` (`rc`, output,
+  whether the drain is the breaker's) and `claims_withheld`. Events in each
+  lane's `events.jsonl`: `runner_unreachable` (opened, with `vms=` and
+  `span_s=`), `runner_unreachable_drain`, `runner_unreachable_undrain`,
+  `runner_unreachable_probe result=granted|connected|never_connected|cancelled|unreported`,
+  `runner_reachable` and `runner_breaker_reset`.
+- **Turning it off:** `runner_breaker = false` under `[host]`. It fails open:
+  an unreadable breaker reads as closed and publishes claims as before.
+
 ### Idle-only maintenance for very large reused checkouts
 
 Shipyard should decide *when* a host is eligible; tartci only supplies the

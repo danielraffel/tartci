@@ -51,8 +51,9 @@ would do; **write** changes host state.
 |---|---|---|
 | `tartci setup` | installs Tart (requires macOS 15 or later for a fresh install), QEMU, sshpass, jq, gh; creates stores under `TARTCI_HOME`; derives the host role; installs the disk reclaimer and support agents | Homebrew missing |
 | `tartci pool drain` | writes participation 0 and pool state `draining`; disables restart of receipt-owned runner agents; the running job finishes | capacity floor (last host serving a required label); a persistent Actions runner without an authoritative idle receipt (exits nonzero, stays pending) |
-| `tartci pool undrain` | exact inverse of a drain: re-enables the agents and reopens admission | pool is not `draining` |
+| `tartci pool undrain` | exact inverse of a drain: re-enables the agents and reopens admission; also resets the runner breaker (`scripts/runner_breaker.py`), and succeeds when only the breaker is holding the host | pool is not `draining` and the runner breaker holds nothing |
 | `tartci pool off [--now]` | closes admission and boots out owned agents immediately | capacity floor; a lane is mid-job (exit 12) unless `--now` |
+| `tartci host mode [auto\|home\|away]` | writes `~/.tartci/state/host-mode`; lanes apply it on their next poll (`away`: every lane takes only jobs queued at least the overflow age, default 1200 s) | an unknown mode (exit 2); `away` on a Mac with no internal battery whose profile has neither `[host] mobile = true` nor `overflow = true` (exit 3) |
 | `tartci pool on` | restores exactly the services the fleet profile receipt names | receipt rejected |
 | `tartci pool repair-lock` | removes an orphaned pool transition lock | admission open, owner alive, or a runner or VM is active (exit 5) |
 | `tartci launchd reload <label>` | full bootout and bootstrap; re-reads the plist | the lane is mid-job (exit 3) unless `--allow-mid-job` |

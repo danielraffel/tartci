@@ -30,6 +30,11 @@ standing against it. Two kinds of claim stand:
   listing is counted once (the runner name IS the VM name: the JIT config is
   minted with `name=$vm`).
 
+A host whose guest runners have not proven they reach GitHub (its runner
+breaker is open or probing, or its last VM's runner never connected:
+runner_breaker.py) publishes no claims, so a broken host cannot hold healthy
+ones back.
+
 Peers are read only when the lane opts in, and every peer fault (unreachable,
 slow past the read budget, a non-zero exit, unparsable output) counts no
 claims from that peer: the lane boots exactly as it would without peers. Only
@@ -331,7 +336,23 @@ def status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     if getattr(args, "publish", False):
         result["host"] = os.environ.get("TARTCI_RECEIPT_HOST_ID") or host_id_from_profile()
         result["max_age_s"] = declared_max_age()
+        withheld = publish_withheld()
+        if withheld:
+            # This host's guest runners have not proven they reach GitHub
+            # (runner_breaker.py): its boots must not hold another host back.
+            result["claims"] = []
+            result["claims_withheld"] = withheld
+            result["claims_withheld_count"] = len(claims)
     return result, 0
+
+
+def publish_withheld() -> str | None:
+    """Why peers must not count this host's claims, or None (publish as before)."""
+    try:
+        import runner_breaker
+        return runner_breaker.claims_withheld()
+    except Exception:  # noqa: BLE001 - an unreadable breaker publishes as before
+        return None
 
 
 def parse_iso(value: Any) -> float | None:
