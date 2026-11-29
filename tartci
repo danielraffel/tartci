@@ -378,7 +378,7 @@ cmd_status() {
 # participation, `away` makes every lane overflow-only (jobs queued at least the
 # overflow age, default 1200 s), `auto` (the default) is what the profile says.
 cmd_host() {
-  local usage="usage: tartci host mode [auto|home|away]   (away needs [host] mobile = true or overflow = true)"
+  local usage="usage: tartci host mode [auto|home|away]   (away: laptops, or [host] mobile = true or overflow = true)"
   [ "${1:-}" = mode ] || { echo "$usage" >&2; return 2; }
   shift
   local file="${TARTCI_HOST_MODE_FILE:-$HOME/.tartci/state/host-mode}" value
@@ -393,12 +393,15 @@ cmd_host() {
         # A core host set away by mistake serves nothing younger than the
         # overflow age while the capacity floor still counts it as serving.
         local profile="${TARTCI_FLEET_PROFILE:-$HOME/.config/tartci/macos-fleet-profile.toml}"
-        if ! tartci_toml_python -c '
+        # A laptop (an internal battery) is mobile by construction; any other
+        # host must say so in its profile.
+        if ! "${TARTCI_PMSET:-pmset}" -g batt 2>/dev/null | grep -q 'InternalBattery' \
+           && ! tartci_toml_python -c '
 import sys, tomllib
 host = tomllib.load(open(sys.argv[1], "rb")).get("host") or {}
 raise SystemExit(0 if host.get("mobile") is True or host.get("overflow") is True else 1)
 ' "$profile" 2>/dev/null; then
-          echo "host mode away refused: $profile does not declare [host] mobile = true or overflow = true" >&2
+          echo "host mode away refused: this Mac has no internal battery and $profile does not declare [host] mobile = true or overflow = true" >&2
           return 3
         fi
       fi

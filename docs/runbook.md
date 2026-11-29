@@ -4758,8 +4758,9 @@ fleet without slowing the hosts that are healthy. Three pieces make that safe.
   `tartci fleet-macos self-update --peer-away m5 --reason "travelling"`, and
   `--peer-back m5` on return (see the self-update section above).
 
-**Switch it by hand, at run time.** On a host whose profile declares
-`[host] mobile = true` (m5) or `overflow = true`, `tartci host mode away` makes every lane
+**Switch it by hand, at run time.** On a laptop (a Mac with an internal
+battery, such as m5), or a host whose profile declares `[host] mobile = true`
+or `overflow = true`, `tartci host mode away` makes every lane
 take only jobs that have already waited the overflow age (below), on the
 lanes' next poll, with no profile edit or reinstall. `tartci host mode home`
 is normal participation, even on an `overflow = true` host. `tartci host mode

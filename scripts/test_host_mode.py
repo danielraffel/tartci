@@ -76,8 +76,12 @@ class HostModeLibTests(unittest.TestCase):
 
 
 class HostModeCliTests(unittest.TestCase):
-    def run_cli(self, home: Path, *args: str) -> subprocess.CompletedProcess:
-        env = {**os.environ, "HOME": str(home)}
+    def run_cli(self, home: Path, *args: str, battery: bool = False) -> subprocess.CompletedProcess:
+        pmset = home / "pmset"
+        pmset.write_text("#!/bin/sh\necho \"Now drawing from 'AC Power'\"\n"
+                         + (" echo ' -InternalBattery-0 (id=1)\t100%; charged'\n" if battery else ""))
+        pmset.chmod(0o755)
+        env = {**os.environ, "HOME": str(home), "TARTCI_PMSET": str(pmset)}
         env.pop("TARTCI_HOST_MODE_FILE", None)
         return subprocess.run([str(ROOT / "tartci"), "host", "mode", *args], env=env,
                               capture_output=True, text=True, check=False, cwd=ROOT)
@@ -100,6 +104,13 @@ class HostModeCliTests(unittest.TestCase):
             self.assertIn("mobile = true", proc.stderr)
             self.assertFalse((home / ".tartci/state/host-mode").exists())
             self.assertEqual(self.run_cli(home, "home").returncode, 0, "home is always allowed")
+
+    def test_away_is_allowed_on_a_laptop(self) -> None:
+        # m5 is a MacBook: no profile key needed.
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(self.run_cli(home, "away", battery=True).returncode, 0)
+            self.assertEqual((home / ".tartci/state/host-mode").read_text(), "away\n")
 
     @testing_support.requires_tomllib
     def test_set_and_show(self) -> None:
