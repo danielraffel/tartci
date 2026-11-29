@@ -91,6 +91,8 @@ class FakeSystem(su.System):
                       "m5": {"state": "on", "participating": True},
                       "m3": {"state": "on", "participating": True}}
         self.peer_status_errors: dict[str, str] = {}
+        self.peer_status_transient: dict[str, int] = {}  # transport failures before a good read
+        self.peer_status_reads: dict[str, int] = {}
         # handoff kicks: (ssh target, remote command, state of this host's active.json then)
         self.kicks: list[tuple[str, str, bool]] = []
         self.kick_rc: dict[str, int] = {}
@@ -379,6 +381,10 @@ class FakeSystem(su.System):
                 i += 2 if a[i] in ("-o", "-i", "-p") else 1
             peer = a[i]
             if "pool status" in a[-1]:
+                self.peer_status_reads[peer] = self.peer_status_reads.get(peer, 0) + 1
+                if self.peer_status_transient.get(peer, 0) > 0:
+                    self.peer_status_transient[peer] -= 1
+                    return su.Result(255, "", "Connection timed out during banner exchange")
                 if peer in self.peer_status_errors:
                     return su.Result(255, "", self.peer_status_errors[peer])
                 value = self.peers.get(peer)
@@ -1385,6 +1391,27 @@ class OneAtATimeTests(Base):
         self.assertEqual(self.apply(), su.EXIT_DEFERRED)
         self.assertIn("SSH transport failed", su.waiting_ticket(self.cfg)["reason"])
         self.assertEqual(self.sys.mutations(), [])
+
+    def test_one_transient_peer_transport_failure_is_retried(self) -> None:
+        self.sys.peer_status_transient["m5"] = 1
+        peer = su.read_peer(self.cfg, self.sys, "m5", "m5")
+        self.assertTrue(peer["readable"])
+        self.assertFalse(peer["busy"])
+        self.assertEqual(self.sys.peer_status_reads["m5"], 2)
+
+    def test_persistent_peer_transport_failure_still_refuses(self) -> None:
+        self.sys.peer_status_transient["m5"] = 2
+        peer = su.read_peer(self.cfg, self.sys, "m5", "m5")
+        self.assertTrue(peer["busy"])
+        self.assertIn("SSH transport failed", peer["evidence"])
+        self.assertIn("after one retry", peer["evidence"])
+        self.assertEqual(self.sys.peer_status_reads["m5"], 2)
+
+    def test_peer_authentication_failure_is_not_retried(self) -> None:
+        self.sys.peer_status_errors["m5"] = "Permission denied (publickey)."
+        peer = su.read_peer(self.cfg, self.sys, "m5", "m5")
+        self.assertIn("SSH authentication failed", peer["evidence"])
+        self.assertEqual(self.sys.peer_status_reads["m5"], 1)
 
     def test_stale_peer_marker_is_ignored(self) -> None:
         self.sys.peer_markers["m5"] = {"host_id": "m5", "target": T_OLD, "ts": NOW - 4 * 3600}
