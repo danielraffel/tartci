@@ -7477,7 +7477,7 @@ class ScanArgsVerifyTests(Base):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_every_m3_lane_parses_and_verify_passes(self) -> None:
+    def test_every_m1_lane_parses_and_verify_passes(self) -> None:
         receipt = su.Receipt(self.cfg, self.sys, INSTALLED, "verify")
         su.verify(self.cfg, self.sys, INSTALLED, receipt)
         step = next(s for s in receipt.value["steps"] if s["step"] == "scan-args")
