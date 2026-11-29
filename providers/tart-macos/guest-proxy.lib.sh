@@ -12,14 +12,23 @@
 # (launchd/com.danielraffel.tartci.http-connect-ssh-relay.plist.template).
 #
 # Before the runner is installed, one request through the derived proxy to
-# api.github.com proves the path. A guest that cannot reach it is discarded in
-# seconds instead of idling out its runner.
+# api.github.com proves the path, with one retry. A guest that cannot reach it is
+# discarded in seconds instead of idling out its runner, and a lane whose probes
+# keep failing backs off further each time (tartci_guest_proxy_backoff_secs).
 #
-# Callers provide: event, note, ssh (with SSH_OPTS, SSH_KEY_PRIV, VM_USER).
+# Callers provide: event, note, ssh (with SSH_OPTS, SSH_KEY_PRIV, VM_USER), and
+# optionally heartbeat, refreshed before each probe attempt.
 
 # /rate_limit does not count against the egress IP's unauthenticated limit, and
 # without --fail any HTTP answer (a 403 included) proves the tunnel works.
 TARTCI_GUEST_PROXY_PROBE_URL="${TARTCI_GUEST_PROXY_PROBE_URL:-https://api.github.com/rate_limit}"
+# The overrides are spliced into the guest's shell source, so each is checked
+# here: a URL that is not https (an http URL would send a plain request to the
+# CONNECT-only relay, and a relay rejection can exit curl 0), or carries userinfo, a query, a port other than 443, a quote, space or other
+# shell metacharacter (the URL is logged on failure and the relay admits only 443), or a timeout
+# that is not a positive integer, falls back to its default.
+[[ "$TARTCI_GUEST_PROXY_PROBE_URL" =~ ^https://[A-Za-z0-9.-]+(:443)?(/[A-Za-z0-9._~/%+=,-]*)?$ ]] \
+  || TARTCI_GUEST_PROXY_PROBE_URL="https://api.github.com/rate_limit"
 # curl's --connect-timeout covers the whole connection phase: the TCP connect,
 # the proxy's CONNECT answer and the TLS handshake. The relay holds CONNECT open
 # while it opens an SSH bridge, with up to 30 s of retries across its relay
@@ -28,13 +37,26 @@ TARTCI_GUEST_PROXY_PROBE_URL="${TARTCI_GUEST_PROXY_PROBE_URL:-https://api.github
 # a relay that does not admit the guest closes the socket, a stopped one refuses.
 TARTCI_GUEST_PROXY_CONNECT_TIMEOUT="${TARTCI_GUEST_PROXY_CONNECT_TIMEOUT:-35}"
 TARTCI_GUEST_PROXY_MAX_TIME="${TARTCI_GUEST_PROXY_MAX_TIME:-50}"
+# Normalized as decimal (10#: "08" is not octal) and capped at 4 digits, so the
+# arithmetic below cannot fail or overflow.
+case "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" in ''|*[!0-9]*|??????*) TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=35 ;; esac
+case "$TARTCI_GUEST_PROXY_MAX_TIME" in ''|*[!0-9]*|??????*) TARTCI_GUEST_PROXY_MAX_TIME=50 ;; esac
+TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=$((10#$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT))
+TARTCI_GUEST_PROXY_MAX_TIME=$((10#$TARTCI_GUEST_PROXY_MAX_TIME))
+# Bounded so each attempt's host deadline (max + connect + 15) stays inside the
+# lane heartbeat's freshness window (120 s at the default poll), which is
+# refreshed before every attempt; curl's max time already includes its connect
+# phase.
+[ "$TARTCI_GUEST_PROXY_MAX_TIME" -ge 1 ] && [ "$TARTCI_GUEST_PROXY_MAX_TIME" -le 60 ] || TARTCI_GUEST_PROXY_MAX_TIME=50
+[ "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" -ge 1 ] && [ "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" -le "$TARTCI_GUEST_PROXY_MAX_TIME" ] \
+  || TARTCI_GUEST_PROXY_CONNECT_TIMEOUT=35
+[ "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" -le "$TARTCI_GUEST_PROXY_MAX_TIME" ] || TARTCI_GUEST_PROXY_CONNECT_TIMEOUT="$TARTCI_GUEST_PROXY_MAX_TIME"
 # One retry: the relay sometimes exhausts its bridge attempts (a 502 after
 # about 30 s), which the runner itself would retry through.
-TARTCI_GUEST_PROXY_PROBE_ATTEMPTS="${TARTCI_GUEST_PROXY_PROBE_ATTEMPTS:-2}"
+TARTCI_GUEST_PROXY_PROBE_ATTEMPTS=2
 TARTCI_GUEST_PROXY_RETRY_PAUSE="${TARTCI_GUEST_PROXY_RETRY_PAUSE:-2}"
-# Consecutive probe failures on this lane, reset by a passing probe. Each one
-# lengthens the supervisor's backoff (tartci_guest_proxy_backoff_secs), so a
-# host whose relay is broken does not clone, boot and discard every POLL.
+case "$TARTCI_GUEST_PROXY_RETRY_PAUSE" in ''|*[!0-9]*|???*) TARTCI_GUEST_PROXY_RETRY_PAUSE=2 ;; esac
+# Consecutive probe failures on this lane, reset by a passing probe.
 GUEST_PROXY_PROBE_FAILURES="${GUEST_PROXY_PROBE_FAILURES:-0}"
 
 # Succeeds when $1 is a configured guest proxy: http://192.168.6[4-7].1:PORT
@@ -94,7 +116,7 @@ tartci_guest_proxy_backoff_secs(){
 # guest fails it logs guest_probe_ssh_failed and returns 2. The caller discards
 # the VM either way.
 tartci_guest_proxy_prepare(){
-  local ip="$1" configured="${2:-}" proxy gateway rc=0
+  local ip="$1" configured="${2:-}" proxy gateway rc=0 attempt=1
   # shellcheck disable=SC2034 # GUEST_HTTP_PROXY is read by runner.sh
   [ -n "$configured" ] || { GUEST_HTTP_PROXY=""; return 0; }
   if ! gateway="$(tartci_guest_proxy_gateway "$ip")" \
@@ -106,11 +128,18 @@ tartci_guest_proxy_prepare(){
       "reason=gateway_out_of_range" "streak=$GUEST_PROXY_PROBE_FAILURES"
     return 1
   fi
-  local attempt=1
   while :; do
     rc=0
-    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
-      "$(tartci_guest_proxy_probe_command "$proxy")" </dev/null >/dev/null 2>&1 || rc=$?
+    ! declare -F heartbeat >/dev/null || heartbeat guest-proxy-probe
+    # curl's own deadlines start only once curl runs in the guest, so the whole
+    # ssh call also gets a host-side wall-clock bound: a stalled SSH session or
+    # guest shell cannot hold the VM past it (rc=124).
+    python3 "${TARTCI_ROOT:?}/scripts/bounded_command.py" \
+      --timeout "$((TARTCI_GUEST_PROXY_MAX_TIME + TARTCI_GUEST_PROXY_CONNECT_TIMEOUT + 15))" \
+      --operation guest_proxy_probe -- \
+    ssh -n ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
+      "$(tartci_guest_proxy_probe_command "$proxy")" \
+      </dev/null >/dev/null 2>&1 || rc=$?
     [ "$rc" -ne 0 ] || break
     if [ "$rc" -eq 255 ]; then
       # ssh itself failed: the guest, not the proxy, is what is unreachable.

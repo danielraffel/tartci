@@ -97,8 +97,11 @@ class ProfileTests(unittest.TestCase):
             for name, body in fleet.rendered_plists(fleet.load(profile)).items():
                 env = plistlib.loads(body)["EnvironmentVariables"]
                 with self.subTest(host=host, plist=name):
+                    # vellum-gate-pr (m3's PR-class second slot) sets no refresh
+                    # on purpose: vellum-gate owns the one fleet-wide Vellum share.
                     if (env.get("TARTCI_RUNNER_REPO") == "Generous-Corp/vellum"
-                            and host in REFRESH_HOSTS):
+                            and host in REFRESH_HOSTS
+                            and not name.endswith(".vellum-gate-pr.plist")):
                         self.assertEqual(env.get("TARTCI_REFRESH_AFTER_EVERY_SERVE"), "1")
                     else:
                         self.assertNotIn("TARTCI_REFRESH_AFTER_EVERY_SERVE", env)
