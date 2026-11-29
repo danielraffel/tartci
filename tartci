@@ -384,7 +384,7 @@ cmd_host() {
   local file="${TARTCI_HOST_MODE_FILE:-$HOME/.tartci/state/host-mode}" value
   case "${1:-}" in
     '')
-      value="$(tr -d '[:space:]' <"$file" 2>/dev/null || true)"
+      value="$(tr -d '[:space:]' 2>/dev/null <"$file" || true)"
       case "$value" in home|away|auto) ;; *) value=auto ;; esac
       echo "host mode: $value"
       ;;
@@ -1535,7 +1535,7 @@ PY
         || runner_breaker_json='{"state":"unreadable"}'
       [ -n "$runner_breaker_json" ] || runner_breaker_json='{"state":"unreadable"}'
       local host_mode
-      host_mode="$(tr -d '[:space:]' <"${TARTCI_HOST_MODE_FILE:-$HOME/.tartci/state/host-mode}" 2>/dev/null || true)"
+      host_mode="$(tr -d '[:space:]' 2>/dev/null <"${TARTCI_HOST_MODE_FILE:-$HOME/.tartci/state/host-mode}" || true)"
       case "$host_mode" in home|away|auto) ;; *) host_mode=auto ;; esac
       if [ "$status_json" = 1 ]; then
         local lease_fit_json
