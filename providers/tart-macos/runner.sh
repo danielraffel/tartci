@@ -565,6 +565,8 @@ source "$TARTCI_ROOT/providers/tart-macos/slot-priority.lib.sh"
 source "$TARTCI_ROOT/providers/tart-macos/pr-class-yield.lib.sh"
 # shellcheck source=providers/tart-macos/vm-dhcp.lib.sh
 source "$TARTCI_ROOT/providers/tart-macos/vm-dhcp.lib.sh"
+# shellcheck source=providers/tart-macos/runner-breaker.lib.sh
+source "$TARTCI_ROOT/providers/tart-macos/runner-breaker.lib.sh"
 # shellcheck source=providers/tart-macos/lease-fit.lib.sh
 source "$TARTCI_ROOT/providers/tart-macos/lease-fit.lib.sh"
 # shellcheck source=providers/tart-macos/heartbeat-keepalive.lib.sh
@@ -2610,6 +2612,8 @@ run_runner_until_done_unlayered(){
     wait "$ssh_pid" 2>/dev/null || true
     return 1
   fi
+  # From here a runner that exits without connecting is breaker evidence.
+  tartci_runner_breaker_launched
   start="$(date +%s)"
   [ "$ASSIGNMENT_V2_IDLE_RETARGET_SECS" -le 0 ] \
     || retarget_next=$((start + ASSIGNMENT_V2_IDLE_RETARGET_SECS))
@@ -2631,6 +2635,7 @@ run_runner_until_done_unlayered(){
       sed '/^TARTCI_GUEST_HEARTBEAT /d; s/^/[actions-runner] /' "$runner_log" >&2 || true
       return 124
     fi
+    tartci_runner_breaker_watch "$vm" "$runner_log"
     if [ "$listening_at" = 0 ] && grep -q 'Listening for Jobs' "$runner_log" 2>/dev/null; then
       listening_at="$now"
       tartci_lifecycle_mark listening "$now"
@@ -3163,6 +3168,16 @@ run_one(){
     fi
     return 75
   fi
+  # The host's runner-unreachable breaker: guest runners on this host have
+  # stopped reaching GitHub, so a boot only spends a VM. Checked before the
+  # job claim, so a lane that backs off here publishes no claim for peers to
+  # wait on. See runner-breaker.lib.sh.
+  if ! tartci_runner_breaker_check; then
+    tartci_vm_dhcp_cancel "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}" runner_breaker
+    heartbeat runner-unreachable
+    note "[$i] guest runners on this host are not reaching GitHub (runner breaker open) — not booting; \`tartci pool status\` shows the evidence, \`tartci pool undrain\` resets it"
+    return 75
+  fi
   # One booting VM per queued job: a lane whose class's queued jobs are all
   # covered by another lane (on this host, or already minted in the fleet)
   # does not clone. See providers/tart-macos/job-claim.lib.sh.
@@ -3573,6 +3588,9 @@ run_one(){
 
   run_runner_until_done "$vm" "$ip" "$jit" "$selected_tier" || rc=$?
   tartci_pool_lock_release
+  # Connected or not, recorded while the log is fresh; a trip drains the host
+  # only after this VM is gone (tartci_runner_breaker_after_run).
+  tartci_runner_breaker_listener_done "$vm" "$STATE_DIR/$vm.actions-runner.log"
   # The guest is the only witness to a tool the runner could not start; read
   # it before the VM is discarded. Bounded, and silent when there is nothing.
   tartci_capture_guest_spawn_errors "$vm" "$ip"
@@ -3720,6 +3738,7 @@ tartci_precheck_overlap_validate \
   || die "invalid admission precheck overlap configuration"
 tartci_job_claim_validate || die "invalid job-claim configuration"
 tartci_vm_dhcp_validate || die "invalid VM DHCP breaker configuration"
+tartci_runner_breaker_validate || die "invalid runner breaker configuration"
 tartci_lease_fit_validate || die "invalid lease-fit configuration"
 tartci_heartbeat_keepalive_validate || die "invalid heartbeat keepalive configuration"
 
@@ -3808,6 +3827,9 @@ if [ "$LOOP" = 1 ]; then
       tartci_slot_priority_withdraw
       note "pool $(tartci_pool_read_state) — no new macOS admission; waiting ${POLL}s"
       heartbeat draining
+      # A drain the runner breaker made lifts itself for one probe VM once its
+      # cooldown is over; any other drain is left alone.
+      tartci_runner_breaker_tick
       sleep "$POLL"
       continue
     fi
@@ -4017,6 +4039,7 @@ if [ "$LOOP" = 1 ]; then
       # shellcheck disable=SC2034 # read by tartci_vm_dhcp_cancel (vm-dhcp.lib.sh)
       VM_DHCP_PROBE_BLOCKED_BY=""
       run_one "$i" "$selected_labels" "$selected_tier" || run_rc=$?
+      tartci_runner_breaker_after_run
       # A boot that a short-job-first event stood for and that ran no job.
       ! declare -F tartci_slot_priority_short_outcome >/dev/null \
         || tartci_slot_priority_short_outcome "" "" no_job
@@ -4047,6 +4070,12 @@ if [ "$LOOP" = 1 ]; then
           disk_capacity_exceeded|home_volume_below_floor) SERVING_BLOCKED_CAUSE="disk" ;;
           *) SERVING_BLOCKED_CAUSE="unserved" ;;
         esac
+        [ -n "$SERVING_BLOCKED_SINCE" ] \
+          || SERVING_BLOCKED_SINCE="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+      elif [ "${RUNNER_BREAKER_BACKOFF:-0}" = 1 ]; then
+        SERVING_BLOCKED_STREAK=$((SERVING_BLOCKED_STREAK + 1))
+        SERVING_BLOCKED_LAST_PHASE="$LAST_HEARTBEAT_PHASE"
+        SERVING_BLOCKED_CAUSE="runner_breaker"
         [ -n "$SERVING_BLOCKED_SINCE" ] \
           || SERVING_BLOCKED_SINCE="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
       elif [ "${VM_DHCP_BREAKER_OPEN:-0}" = 1 ]; then
@@ -4227,6 +4256,7 @@ else
   note "ephemeral macOS runner ONCE; golden=$GOLDEN labels=$selected_labels workflow_tier=$selected_tier"
   run_rc=0
   run_one 1 "$selected_labels" "$selected_tier" || run_rc=$?
+  tartci_runner_breaker_after_run
   # --once has no loop-tail accounting pass. Release a granted probe when the
   # one-shot turn returned before cloning, exactly as loop mode does.
   if [ "${VM_DHCP_PROBE:-0}" = 1 ] && [ "${VM_DHCP_PROBE_REPORTED:-0}" != 1 ]; then

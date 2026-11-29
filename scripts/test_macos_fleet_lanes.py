@@ -4346,3 +4346,70 @@ class VerifyReceiptFleetSourceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OverflowHostTests(unittest.TestCase):
+    """`[host] overflow = true`: a travelling or remote host takes only work
+    that has already waited, so it never competes with healthy hosts."""
+
+    def profile(self, extra: str) -> dict:
+        text = HOST_CONFIGS["m5"].read_text(encoding="utf-8")
+        text = text.replace('[host]\nid = "m5"\n', '[host]\nid = "m5"\n' + extra, 1)
+        self.assertIn(extra, text)
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "m5-macos-fleet.toml"
+        path.write_text(text, encoding="utf-8")
+        return fleet.load(path)
+
+    @staticmethod
+    def envs(data: dict) -> dict:
+        return {name: plistlib.loads(body)["EnvironmentVariables"]
+                for name, body in fleet.rendered_plists(data).items()}
+
+    def test_default_hosts_are_unchanged(self) -> None:
+        data = fleet.load(HOST_CONFIGS["m5"])
+        lanes = {lane["id"]: lane for lane in data["lane"]}
+        for name, env in self.envs(data).items():
+            lane_id = name.split(".")[5]
+            with self.subTest(plist=name):
+                self.assertEqual(env["TARTCI_RUNNER_MIN_QUEUED_AGE_SECONDS"],
+                                 str(lanes[lane_id].get("min_queued_age_seconds", 0)))
+                self.assertNotIn("TARTCI_HOST_OVERFLOW", env)
+                self.assertNotIn("TARTCI_RUNNER_BREAKER", env, "the breaker is on by default")
+        vellum = [env for name, env in self.envs(data).items() if ".vellum-gate." in name
+                  or name.endswith(".vellum-gate.plist")]
+        self.assertTrue(vellum)
+        self.assertEqual(vellum[0].get("TARTCI_REFRESH_AFTER_EVERY_SERVE"), "1")
+
+    def test_one_key_makes_every_lane_wait_twenty_minutes(self) -> None:
+        envs = self.envs(self.profile("overflow = true\n"))
+        self.assertTrue(envs)
+        for name, env in envs.items():
+            with self.subTest(plist=name):
+                self.assertGreaterEqual(int(env["TARTCI_RUNNER_MIN_QUEUED_AGE_SECONDS"]), 1200)
+                self.assertEqual(env["TARTCI_HOST_OVERFLOW"], "1")
+                # A post-serve refresh or a merge-group hold is pure cost when
+                # a just-queued job cannot count.
+                self.assertNotIn("TARTCI_REFRESH_AFTER_EVERY_SERVE", env)
+                self.assertNotIn("TARTCI_PR_CLASS_YIELD", env)
+
+    def test_the_overflow_age_can_be_set_and_a_longer_lane_age_wins(self) -> None:
+        self.assertEqual(fleet.effective_min_queued_age(
+            {"overflow": True, "overflow_min_queued_age_seconds": 300}, {}), 300)
+        self.assertEqual(fleet.effective_min_queued_age(
+            {"overflow": True}, {"min_queued_age_seconds": 3600}), 3600)
+        self.assertEqual(fleet.effective_min_queued_age({}, {"min_queued_age_seconds": 0}), 0)
+        envs = self.envs(self.profile("overflow = true\noverflow_min_queued_age_seconds = 600\n"))
+        self.assertEqual({env["TARTCI_RUNNER_MIN_QUEUED_AGE_SECONDS"] for env in envs.values()},
+                         {"600"})
+
+    def test_an_overflow_age_without_overflow_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "overflow_min_queued_age_seconds"):
+            self.profile("overflow_min_queued_age_seconds = 600\n")
+        with self.assertRaisesRegex(ValueError, "host.overflow must be a boolean"):
+            self.profile('overflow = "yes"\n')
+
+    def test_the_runner_breaker_can_be_turned_off_per_host(self) -> None:
+        envs = self.envs(self.profile("runner_breaker = false\n"))
+        self.assertEqual({env.get("TARTCI_RUNNER_BREAKER") for env in envs.values()}, {"0"})

@@ -97,9 +97,13 @@ HOST_KEYS = {
     "agent_floor_cores", "agent_floor_pool_cores", "agent_floor_qos",
     "job_claim_max_age_seconds",
     "home_volume_floor_mode",
-    "vm_dhcp_breaker",
+    "vm_dhcp_breaker", "runner_breaker",
+    "overflow", "overflow_min_queued_age_seconds",
     "external_root", "external_only_mode",
 }
+# An overflow host (`host.overflow = true`) takes only jobs that have already
+# waited this long, unless a lane asks for longer: m1's Vellum lane's 20 min.
+DEFAULT_OVERFLOW_MIN_QUEUED_AGE_SECONDS = 1200
 SCAN_APP_REPO_PREFIX = "Generous-Corp/"
 GITHUB_APP_KEYS = {"id", "private_key_path", "cache_dir"}
 STACKED_IMAGE_KEYS = {
@@ -665,6 +669,18 @@ def load(path: Path) -> dict:
     dhcp_breaker = host.get("vm_dhcp_breaker")
     if dhcp_breaker is not None and type(dhcp_breaker) is not bool:
         fail("host.vm_dhcp_breaker must be a boolean")
+    # The runner-unreachable breaker (scripts/runner_breaker.py), on by default.
+    runner_breaker = host.get("runner_breaker")
+    if runner_breaker is not None and type(runner_breaker) is not bool:
+        fail("host.runner_breaker must be a boolean")
+    overflow = host.get("overflow")
+    if overflow is not None and type(overflow) is not bool:
+        fail("host.overflow must be a boolean")
+    overflow_age = host.get("overflow_min_queued_age_seconds")
+    if overflow_age is not None and (overflow is not True or type(overflow_age) is not int
+                                     or not 60 <= overflow_age <= 7200):
+        fail("host.overflow_min_queued_age_seconds must be an integer from 60 through 7200, "
+             "with host.overflow = true")
     agent_floor_qos = host.get("agent_floor_qos")
     if agent_floor_qos is not None and agent_floor_qos not in ("utility", "background"):
         fail('host.agent_floor_qos must be "utility" or "background"')
@@ -3202,6 +3218,26 @@ def fallback_peer_target(host_id: str, profiles_dir: Path | None = None) -> str:
     return f"tartci-{host_id}"
 
 
+def host_overflow(host: dict) -> bool:
+    """`host.overflow = true`: this host serves only work that has already waited."""
+    return host.get("overflow") is True
+
+
+def effective_min_queued_age(host: dict, lane: dict) -> int:
+    """The lane's own minimum queued age, raised to the host's overflow age.
+
+    An overflow host (a travelling laptop, a remote machine) takes only jobs
+    that have already waited `overflow_min_queued_age_seconds` (default 1200),
+    so it never competes with healthy hosts for fresh work. A lane that asks
+    for longer keeps its own. Without `overflow` the lane's value is unchanged.
+    """
+    age = int(lane.get("min_queued_age_seconds", 0) or 0)
+    if not host_overflow(host):
+        return age
+    floor = host.get("overflow_min_queued_age_seconds", DEFAULT_OVERFLOW_MIN_QUEUED_AGE_SECONDS)
+    return max(age, int(floor))
+
+
 def lane_plist(
     data: dict,
     lane: dict,
@@ -3249,8 +3285,12 @@ def lane_plist(
         # Marks a LaunchAgent run: the interpreter picker refuses to search
         # PATH under it (providers/common/toml-python.lib.sh).
         "TARTCI_LAUNCHD": "1",
-        "TARTCI_RUNNER_MIN_QUEUED_AGE_SECONDS": str(lane.get("min_queued_age_seconds", 0)),
+        "TARTCI_RUNNER_MIN_QUEUED_AGE_SECONDS": str(effective_min_queued_age(host, lane)),
     }
+    if host_overflow(host):
+        # Visible in the plist and the lane's environment; the age above is
+        # what makes the lane overflow-only.
+        env["TARTCI_HOST_OVERFLOW"] = "1"
     if lane.get("runtime_measure"):
         env["TARTCI_RUNTIME_MEASURE"] = "1"
         env["TARTCI_RUNTIME_STORE"] = f"{host['home']}/.tartci/runtime"
@@ -3312,6 +3352,8 @@ def lane_plist(
         })
     if host.get("vm_dhcp_breaker") is False:
         env["TARTCI_VM_DHCP_BREAKER"] = "0"
+    if host.get("runner_breaker") is False:
+        env["TARTCI_RUNNER_BREAKER"] = "0"
     if "github_api_timeout_seconds" in host:
         env["TARTCI_GH_TIMEOUT_SECS"] = str(host["github_api_timeout_seconds"])
     if "home_volume_floor_mode" in host:
@@ -3335,7 +3377,9 @@ def lane_plist(
             f"{row.get('workflow', '')}|{row['job']}" for row in lane["short_jobs"]
         )
         env["TARTCI_SHORT_JOB_FIRST"] = lane.get("short_job_first", "shadow")
-    if lane.get("pr_class_yield_to_merge_group") is True:
+    if lane.get("pr_class_yield_to_merge_group") is True and not host_overflow(host):
+        # Not on an overflow host: a hold would idle the whole grace period,
+        # since a just-queued merge-group job cannot count under its minimum age.
         # providers/tart-macos/pr-class-yield.lib.sh: before a PR-class VM starts,
         # one fresh read for queued merge-group runs; yield and hold if any.
         env["TARTCI_PR_CLASS_YIELD"] = "1"
@@ -3344,7 +3388,9 @@ def lane_plist(
         # queue_scan.py reads the newest N merge_group runs' jobs on every
         # refresh; absent, the lane keeps the plain newest-then-rotation order.
         env["TARTCI_QUEUE_MERGE_GROUP_QUOTA"] = str(lane["queue_merge_group_quota"])
-    if lane.get("refresh_after_every_serve"):
+    if lane.get("refresh_after_every_serve") and not host_overflow(host):
+        # Not on an overflow host: a just-queued job cannot count under its
+        # minimum age, so a post-serve refresh there is pure cost.
         # runner.sh refresh_after_serve: after any served job, not only a
         # merge-group one, the next selection rescans uncached once.
         env["TARTCI_REFRESH_AFTER_EVERY_SERVE"] = "1"

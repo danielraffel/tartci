@@ -105,6 +105,8 @@ BLOCKED_PHASES = frozenset({
     "lease-wait", "lease-never-fits",
     # vm-dhcp.lib.sh: the host's VM DHCP is not answering; no boot can succeed.
     "vm-dhcp-breaker-open",
+    # runner-breaker.lib.sh: this host's guest runners are not reaching GitHub.
+    "runner-unreachable",
     "inventory-unavailable",
     # vm-lease.lib.sh: refused for disk, freeing caches before one retry.
     "disk-denial-reclaim",

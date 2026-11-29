@@ -1026,6 +1026,7 @@ cmd_pool() {
         # Emergency stop deliberately bypasses the cooperative JIT-start lock.
         tartci_pool_write_participation 0
         tartci_pool_write_state off
+        tartci_pool_runner_breaker off >/dev/null
       else
         pool_change_log "requested" "$@"
         tartci_pool_config_verdicts on
@@ -1218,6 +1219,9 @@ EOF
         tartci_pool_write_state on
         tartci_pool_write_participation 1
         tartci_pool_lock_release
+        # Turned on by hand (not self-update's --restore-receipt): an open
+        # runner breaker probes one VM now instead of waiting out its cooldown.
+        [ "$restore_receipt" = 1 ] || tartci_pool_runner_breaker on >/dev/null
       fi
       echo "state: $sub; participation: $target"
       echo "runner agents changed: $n"
@@ -1269,8 +1273,17 @@ EOF
       # so it works on a host whose receipt `pool on` currently rejects (for
       # example after a macOS update) and returns it to exactly the service it
       # had before the drain. Refused unless the pool is draining.
-      [ "$(tartci_pool_read_state)" = draining ] \
-        || { echo "pool undrain refused: pool is $(tartci_pool_read_state), not draining" >&2; return 5; }
+      if [ "$(tartci_pool_read_state)" != draining ]; then
+        # The runner breaker can hold a host without a drain (its own drain
+        # was refused, or the pool was turned back on); undrain resets it.
+        if [ "${TARTCI_RUNNER_BREAKER_SELF:-0}" != 1 ] && tartci_pool_runner_breaker_held; then
+          pool_change_log "runner breaker reset (pool was $(tartci_pool_read_state))" "$@"
+          tartci_pool_runner_breaker undrain >/dev/null
+          echo "runner breaker reset: $host boots again (pool was already $(tartci_pool_read_state))"
+          return 0
+        fi
+        echo "pool undrain refused: pool is $(tartci_pool_read_state), not draining" >&2; return 5
+      fi
       pool_change_log "requested" "$@"
       tartci_pool_lock_acquire || { echo "pool transition busy" >&2; return 4; }
       local label launchd_target
@@ -1284,6 +1297,7 @@ EOF
       tartci_pool_write_state on
       tartci_pool_write_participation 1
       tartci_pool_lock_release
+      tartci_pool_runner_breaker undrain >/dev/null
       echo "undrained: $host admits work again (agents were never unloaded)"
       ;;
     drain)
@@ -1312,6 +1326,8 @@ EOF
       # Persist no-new-admission before touching any process. Native leases see
       # participation=0; cooperative providers observe pool-state=draining.
       tartci_pool_write_state draining
+      # An operator's drain is never the runner breaker's to lift.
+      tartci_pool_runner_breaker drain >/dev/null
       # Scoped to receipt-owned agents: `launchctl disable` suppresses restart
       # until something enables the service again, and the only thing that does
       # is `pool on`, which activates the receipted set. Disabling an unowned
@@ -1468,13 +1484,19 @@ PY
       store_json="$("$status_python" "$HERE/scripts/store_stall.py" --cached --json 2>/dev/null)" \
         || store_json='{"state":"unprobed","detail":"probe unavailable","stalled":[]}'
       [ -n "$store_json" ] || store_json='{"state":"unprobed","detail":"probe unavailable","stalled":[]}'
+      # The runner-unreachable breaker (scripts/runner_breaker.py): whether
+      # this host's guest runners reach GitHub, with the evidence when not.
+      local runner_breaker_json
+      runner_breaker_json="$("$status_python" "$HERE/scripts/runner_breaker.py" status --json 2>/dev/null)" \
+        || runner_breaker_json='{"state":"unreadable"}'
+      [ -n "$runner_breaker_json" ] || runner_breaker_json='{"state":"unreadable"}'
       if [ "$status_json" = 1 ]; then
         local lease_fit_json
         lease_fit_json="$("$status_python" "$HERE/scripts/lease_fit.py" report --agents-dir "$agents_dir" 2>/dev/null)" \
           || lease_fit_json='{"managed":null}'
         [ -n "$lease_fit_json" ] || lease_fit_json='{"managed":null}'
-        printf '{"host":"%s","state":"%s","participating":%s,"pool_transition_lock":%s,"fleet":%s,"lease_fit":%s,"warm_vm":%s,"reclaim":%s,"power":%s,"launchd_timers":%s,"launcher":%s,"store":%s,"runners":[' \
-          "$host" "$state" "$([ "$part" = 1 ] && echo true || echo false)" "$lock_health_json" "$fleet_readiness" "$lease_fit_json" "$warm_vm_json" "$reclaim_json" "$power_json" "$launchd_timers_json" "$launcher_json" "$store_json"
+        printf '{"host":"%s","state":"%s","participating":%s,"pool_transition_lock":%s,"fleet":%s,"lease_fit":%s,"warm_vm":%s,"reclaim":%s,"power":%s,"launchd_timers":%s,"launcher":%s,"store":%s,"runner_breaker":%s,"runners":[' \
+          "$host" "$state" "$([ "$part" = 1 ] && echo true || echo false)" "$lock_health_json" "$fleet_readiness" "$lease_fit_json" "$warm_vm_json" "$reclaim_json" "$power_json" "$launchd_timers_json" "$launcher_json" "$store_json" "$runner_breaker_json"
         local first=1 label loaded owned
         while IFS= read -r label; do
           [ -n "$label" ] || continue
@@ -1490,6 +1512,7 @@ EOF
         echo "host: $host"
         echo "state: $state"
         echo "participating: $([ "$part" = 1 ] && echo yes || echo 'NO (opted out)')"
+        "$status_python" "$HERE/scripts/runner_breaker.py" status 2>/dev/null || echo "runner breaker: UNREADABLE"
         "$status_python" "$HERE/scripts/warm_vm_status.py" 2>/dev/null || echo "warm vm: UNREADABLE"
         "$status_python" "$HERE/scripts/reclaim_status.py" 2>/dev/null || echo "reclaim: UNREADABLE"
         "$status_python" "$HERE/scripts/power_status.py" 2>/dev/null || echo "power: UNREADABLE"
