@@ -69,66 +69,198 @@ class DerivationTests(unittest.TestCase):
 class PrepareTests(unittest.TestCase):
     """Drive tartci_guest_proxy_prepare with a stub ssh standing in for the guest."""
 
-    def prepare(self, ip: str, configured: str, ssh_rc: int = 0) -> dict:
+    def prepare(self, ip: str, configured: str, ssh_rc: int | str = 0, streak: int = 0) -> dict:
+        """ssh_rc: one exit code, or space-separated codes for successive calls."""
         with tempfile.TemporaryDirectory() as td:
             events, ssh_log = Path(td) / "events", Path(td) / "ssh"
             prog = textwrap.dedent(f"""\
                 source "{LIB}"
+                TARTCI_GUEST_PROXY_RETRY_PAUSE=0
+                GUEST_PROXY_PROBE_FAILURES={streak}
                 event(){{ printf '%s %s\\n' "$1" "$2" >> "{events}"; }}
                 note(){{ :; }}
-                ssh(){{ printf '%s\\n' "$*" >> "{ssh_log}"; return {ssh_rc}; }}
+                SSH_RCS=({ssh_rc}); SSH_CALL=0
+                ssh(){{ printf '%s\\n' "$*" >> "{ssh_log}"
+                       local r="${{SSH_RCS[$SSH_CALL]:-${{SSH_RCS[${{#SSH_RCS[@]}}-1]}}}}"
+                       SSH_CALL=$((SSH_CALL + 1)); return "$r"; }}
                 SSH_OPTS=(-o BatchMode=yes); SSH_KEY_PRIV=/k; VM_USER=admin
                 GUEST_HTTP_PROXY=stale
                 rc=0; tartci_guest_proxy_prepare "{ip}" "{configured}" || rc=$?
-                printf 'rc=%s proxy=%s\\n' "$rc" "$GUEST_HTTP_PROXY"
+                printf 'rc=%s proxy=%s streak=%s\\n' "$rc" "$GUEST_HTTP_PROXY" "$GUEST_PROXY_PROBE_FAILURES"
                 """)
             started = time.monotonic()
             proc = subprocess.run(["bash", "-c", prog], capture_output=True, text=True, check=False)
             read = lambda p: p.read_text() if p.exists() else ""  # noqa: E731
             return {"out": proc.stdout.strip(), "events": read(events), "ssh": read(ssh_log),
-                    "seconds": time.monotonic() - started}
+                    "calls": len(read(ssh_log).splitlines()),
+                    "seconds": time.monotonic() - started, "stderr": proc.stderr}
 
     def test_unconfigured_proxy_is_a_no_op(self) -> None:
         got = self.prepare("192.168.65.4", "")
-        self.assertEqual((got["out"], got["events"], got["ssh"]), ("rc=0 proxy=", "", ""))
+        self.assertEqual((got["out"], got["events"], got["ssh"]),
+                         ("rc=0 proxy= streak=0", "", ""))
 
     def test_probe_goes_through_the_derived_gateway(self) -> None:
-        got = self.prepare("192.168.65.4", CONFIGURED)
-        self.assertEqual(got["out"], "rc=0 proxy=http://192.168.65.1:49125")
+        got = self.prepare("192.168.65.4", CONFIGURED, streak=2)
+        self.assertEqual(got["out"], "rc=0 proxy=http://192.168.65.1:49125 streak=0")
         self.assertIn("admin@192.168.65.4", got["ssh"])
         self.assertIn("--proxy 'http://192.168.65.1:49125'", got["ssh"])
-        self.assertIn("--connect-timeout '5'", got["ssh"])
-        self.assertIn("https://api.github.com/", got["ssh"])
+        self.assertIn("--connect-timeout '35' --max-time '50'", got["ssh"])
+        self.assertIn("'https://api.github.com/rate_limit'", got["ssh"])
         self.assertNotIn("192.168.64.1", got["ssh"])
         self.assertEqual(got["events"].strip(),
                          "guest_proxy result=ok gateway=192.168.65.1 proxy=http://192.168.65.1:49125")
 
+    def test_one_failed_probe_is_retried(self) -> None:
+        got = self.prepare("192.168.65.4", CONFIGURED, ssh_rc="56 0")
+        self.assertEqual(got["out"], "rc=0 proxy=http://192.168.65.1:49125 streak=0")
+        self.assertEqual(got["calls"], 2)
+
     def test_unreachable_proxy_fails_fast_and_names_the_gateway(self) -> None:
         got = self.prepare("192.168.65.4", CONFIGURED, ssh_rc=7)
-        self.assertTrue(got["out"].startswith("rc=1 "), got["out"])
+        self.assertEqual(got["out"], "rc=1 proxy=stale streak=1")
+        self.assertEqual(got["calls"], 2)
         self.assertEqual(got["events"].strip(),
                          "guest_proxy_unreachable reason=probe_failed gateway=192.168.65.1 "
-                         "proxy=http://192.168.65.1:49125 rc=7")
+                         "proxy=http://192.168.65.1:49125 rc=7 attempts=2 streak=1")
         self.assertLess(got["seconds"], 10)
+
+    def test_ssh_failure_is_not_blamed_on_the_proxy(self) -> None:
+        got = self.prepare("192.168.65.4", CONFIGURED, ssh_rc=255)
+        self.assertEqual(got["out"], "rc=2 proxy=stale streak=0")
+        self.assertEqual(got["calls"], 1)
+        self.assertEqual(got["events"].strip(),
+                         "guest_probe_ssh_failed gateway=192.168.65.1 "
+                         "proxy=http://192.168.65.1:49125 rc=255")
+        self.assertNotIn("guest_proxy_unreachable", got["events"])
 
     def test_guest_outside_vmnet_is_refused_without_a_probe(self) -> None:
         got = self.prepare("192.168.1.20", CONFIGURED)
-        self.assertTrue(got["out"].startswith("rc=1 "), got["out"])
+        self.assertEqual(got["out"], "rc=1 proxy=stale streak=1")
         self.assertEqual(got["ssh"], "")
         self.assertIn("guest_proxy_unreachable reason=gateway_out_of_range ip=192.168.1.20",
                       got["events"])
+
+
+class BackoffTests(unittest.TestCase):
+    def backoff(self, streak: int, poll: int = 20) -> int:
+        proc = subprocess.run(
+            ["bash", "-c", f'source "{LIB}"; GUEST_PROXY_PROBE_FAILURES={streak}; '
+                           f'tartci_guest_proxy_backoff_secs {poll}'],
+            capture_output=True, text=True, check=True)
+        return int(proc.stdout)
+
+    def test_repeated_probe_failures_escalate_and_cap(self) -> None:
+        self.assertEqual([self.backoff(n) for n in range(6)], [20, 20, 60, 300, 300, 300])
+
+    def test_never_shorter_than_poll(self) -> None:
+        self.assertEqual(self.backoff(0, poll=45), 45)
+        self.assertEqual(self.backoff(1, poll=45), 45)
+        self.assertEqual(self.backoff(2, poll=45), 60)
+
+    def test_supervisor_sleeps_the_backoff(self) -> None:
+        body = RUNNER.read_text()
+        self.assertIn('heartbeat backoff; sleep "$(tartci_guest_proxy_backoff_secs "$POLL")"', body)
+        self.assertNotIn('heartbeat backoff; sleep "$POLL"', body)
+
+
+class SlowRelayTests(unittest.TestCase):
+    """Real curl, the lib's own probe command, a CONNECT proxy that answers in 7 s.
+
+    m5's relay takes over 5 s for every CONNECT while its first relay host is
+    down; a 5 s --connect-timeout (which covers the proxy CONNECT and TLS)
+    failed those with rc 28.
+    """
+
+    DELAY = 7
+
+    def setUp(self) -> None:
+        import shutil
+        import ssl
+        import threading
+        import socket
+        if not shutil.which("curl") or not shutil.which("openssl"):
+            self.skipTest("needs curl and openssl")
+        self._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self._tmp.name)
+        self.cert, key = tmp / "cert.pem", tmp / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-keyout", str(key), "-out", str(self.cert)],
+                       check=True, capture_output=True)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(self.cert), str(key))
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.port = self.listener.getsockname()[1]
+        delay = self.DELAY
+
+        def serve() -> None:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            with conn:
+                request = b""
+                while b"\r\n\r\n" not in request:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    request += chunk
+                if not request.startswith(b"CONNECT "):
+                    return
+                time.sleep(delay)  # the relay opening its SSH bridge
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                try:
+                    with context.wrap_socket(conn, server_side=True) as tls:
+                        data = b""
+                        while b"\r\n\r\n" not in data:
+                            chunk = tls.recv(4096)
+                            if not chunk:
+                                return
+                            data += chunk
+                        tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                                    b"Connection: close\r\n\r\n{}")
+                except (OSError, ssl.SSLError):
+                    return
+
+        self.thread = threading.Thread(target=serve, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.listener.close()
+        self.thread.join(timeout=5)
+        self._tmp.cleanup()
+
+    def test_a_slow_but_working_relay_passes(self) -> None:
+        proxy = f"http://127.0.0.1:{self.port}"
+        command = subprocess.run(
+            ["bash", "-c", f'source "{LIB}"; '
+                           f'TARTCI_GUEST_PROXY_PROBE_URL=https://localhost:443/rate_limit; '
+                           f'tartci_guest_proxy_probe_command "{proxy}"'],
+            capture_output=True, text=True, check=True).stdout
+        self.assertIn("--connect-timeout '35'", command)
+        started = time.monotonic()
+        proc = subprocess.run(["bash", "-c", command], capture_output=True, text=True,
+                              env={"PATH": "/usr/bin:/bin", "CURL_CA_BUNDLE": str(self.cert),
+                                   "SSL_CERT_FILE": str(self.cert)},
+                              check=False, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertGreaterEqual(time.monotonic() - started, self.DELAY)
 
 
 class RunnerWiringTests(unittest.TestCase):
     def test_probe_runs_before_the_runner_and_discards_on_failure(self) -> None:
         body = RUNNER.read_text()
         self.assertIn('source "$TARTCI_ROOT/providers/tart-macos/guest-proxy.lib.sh"', body)
-        call = 'if ! tartci_guest_proxy_prepare "$ip" "$GUEST_HTTP_PROXY_CONFIGURED"; then'
+        call = 'tartci_guest_proxy_prepare "$ip" "$GUEST_HTTP_PROXY_CONFIGURED" || proxy_rc=$?'
         at = body.index(call)
         self.assertLess(body.index('ip="$CURRENT_IP"'), at)
         self.assertLess(at, body.index('if ! ensure_runner_version "$ip"; then'))
-        branch = body[at:body.index("  fi\n", at)]
+        branch = body[at:body.index("\n  fi\n", at)]
         for step in ("runtime_emit_complete fail guest_proxy_unreachable",
+                     "runtime_emit_complete fail guest_probe_ssh_failed",
                      "discard_current_vm", "tartci_release_vm_lease", "return 1"):
             self.assertIn(step, branch)
 
@@ -143,6 +275,11 @@ class RunnerWiringTests(unittest.TestCase):
     def test_pool_usage_counts_the_discard(self) -> None:
         import pool_usage
         self.assertIn("guest_proxy_unreachable", pool_usage.DISCARD_REASONS)
+        self.assertIn("guest_probe_ssh_failed", pool_usage.DISCARD_REASONS)
+
+    def test_stale_boot_recovery_covers_the_probe(self) -> None:
+        import tartci_launchd_watchdog
+        self.assertIn("guest-proxy-probe", tartci_launchd_watchdog.STALE_BOOT_PHASES)
 
 
 class RelayRouteValidationTests(unittest.TestCase):

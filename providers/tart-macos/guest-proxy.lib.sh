@@ -17,12 +17,25 @@
 #
 # Callers provide: event, note, ssh (with SSH_OPTS, SSH_KEY_PRIV, VM_USER).
 
-TARTCI_GUEST_PROXY_PROBE_URL="${TARTCI_GUEST_PROXY_PROBE_URL:-https://api.github.com/}"
-# The connect timeout is what catches an unreachable gateway (a reset or no
-# route fails at TCP connect). The total stays above the relay's own 30 s
-# --connect-deadline so a slow but working relay is not mistaken for a dead one.
-TARTCI_GUEST_PROXY_CONNECT_TIMEOUT="${TARTCI_GUEST_PROXY_CONNECT_TIMEOUT:-5}"
-TARTCI_GUEST_PROXY_MAX_TIME="${TARTCI_GUEST_PROXY_MAX_TIME:-40}"
+# /rate_limit does not count against the egress IP's unauthenticated limit, and
+# without --fail any HTTP answer (a 403 included) proves the tunnel works.
+TARTCI_GUEST_PROXY_PROBE_URL="${TARTCI_GUEST_PROXY_PROBE_URL:-https://api.github.com/rate_limit}"
+# curl's --connect-timeout covers the whole connection phase: the TCP connect,
+# the proxy's CONNECT answer and the TLS handshake. The relay holds CONNECT open
+# while it opens an SSH bridge, with up to 30 s of retries across its relay
+# hosts (over 5 s on m5 whenever its first relay host is down), so the connect
+# timeout stays above that deadline. An unreachable gateway still fails at once:
+# a relay that does not admit the guest closes the socket, a stopped one refuses.
+TARTCI_GUEST_PROXY_CONNECT_TIMEOUT="${TARTCI_GUEST_PROXY_CONNECT_TIMEOUT:-35}"
+TARTCI_GUEST_PROXY_MAX_TIME="${TARTCI_GUEST_PROXY_MAX_TIME:-50}"
+# One retry: the relay sometimes exhausts its bridge attempts (a 502 after
+# about 30 s), which the runner itself would retry through.
+TARTCI_GUEST_PROXY_PROBE_ATTEMPTS="${TARTCI_GUEST_PROXY_PROBE_ATTEMPTS:-2}"
+TARTCI_GUEST_PROXY_RETRY_PAUSE="${TARTCI_GUEST_PROXY_RETRY_PAUSE:-2}"
+# Consecutive probe failures on this lane, reset by a passing probe. Each one
+# lengthens the supervisor's backoff (tartci_guest_proxy_backoff_secs), so a
+# host whose relay is broken does not clone, boot and discard every POLL.
+GUEST_PROXY_PROBE_FAILURES="${GUEST_PROXY_PROBE_FAILURES:-0}"
 
 # Succeeds when $1 is a configured guest proxy: http://192.168.6[4-7].1:PORT
 # with PORT in 1-65535. Prints the port.
@@ -53,29 +66,70 @@ tartci_guest_proxy_for_ip(){
   printf 'http://%s:%s\n' "$gateway" "$port"
 }
 
+# The command the guest runs: one request through $1. Its exit is curl's.
+tartci_guest_proxy_probe_command(){
+  printf "curl -sS -o /dev/null --noproxy '' --proxy '%s' --connect-timeout '%s' --max-time '%s' '%s'" \
+    "$1" "$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT" "$TARTCI_GUEST_PROXY_MAX_TIME" \
+    "$TARTCI_GUEST_PROXY_PROBE_URL"
+}
+
+# The supervisor's sleep after a failed work entry: $1 (its POLL) until the
+# probe has failed on this lane, then 20 s, 60 s and 300 s, capped there, never
+# shorter than $1.
+tartci_guest_proxy_backoff_secs(){
+  local poll="${1:-20}" wait
+  case "$GUEST_PROXY_PROBE_FAILURES" in
+    0) wait=0 ;;
+    1) wait=20 ;;
+    2) wait=60 ;;
+    *) wait=300 ;;
+  esac
+  [ "$wait" -gt "$poll" ] || wait="$poll"
+  printf '%s\n' "$wait"
+}
+
 # $1 guest IP, $2 configured proxy (empty: no proxy, nothing to do). On success
-# sets GUEST_HTTP_PROXY to this VM's proxy and returns 0. On failure logs
-# guest_proxy_unreachable and returns 1; the caller discards the VM.
+# sets GUEST_HTTP_PROXY to this VM's proxy and returns 0. When the proxy is
+# unreachable it logs guest_proxy_unreachable and returns 1; when ssh to the
+# guest fails it logs guest_probe_ssh_failed and returns 2. The caller discards
+# the VM either way.
 tartci_guest_proxy_prepare(){
   local ip="$1" configured="${2:-}" proxy gateway rc=0
   # shellcheck disable=SC2034 # GUEST_HTTP_PROXY is read by runner.sh
   [ -n "$configured" ] || { GUEST_HTTP_PROXY=""; return 0; }
   if ! gateway="$(tartci_guest_proxy_gateway "$ip")" \
      || ! proxy="$(tartci_guest_proxy_for_ip "$ip" "$configured")"; then
+    GUEST_PROXY_PROBE_FAILURES=$((GUEST_PROXY_PROBE_FAILURES + 1))
     note "guest $ip is outside vmnet's 192.168.64.0/22; no relay gateway to use"
-    event guest_proxy_unreachable "reason=gateway_out_of_range ip=$ip configured=$configured" \
-      "reason=gateway_out_of_range"
+    event guest_proxy_unreachable \
+      "reason=gateway_out_of_range ip=$ip configured=$configured streak=$GUEST_PROXY_PROBE_FAILURES" \
+      "reason=gateway_out_of_range" "streak=$GUEST_PROXY_PROBE_FAILURES"
     return 1
   fi
-  ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
-    "curl -sS -o /dev/null --noproxy '' --proxy '$proxy' --connect-timeout '$TARTCI_GUEST_PROXY_CONNECT_TIMEOUT' --max-time '$TARTCI_GUEST_PROXY_MAX_TIME' '$TARTCI_GUEST_PROXY_PROBE_URL'" \
-    </dev/null >/dev/null 2>&1 || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    note "guest $ip cannot reach $TARTCI_GUEST_PROXY_PROBE_URL through $proxy (rc=$rc)"
-    event guest_proxy_unreachable "reason=probe_failed gateway=$gateway proxy=$proxy rc=$rc" \
-      "reason=probe_failed" "rc=$rc"
-    return 1
-  fi
+  local attempt=1
+  while :; do
+    rc=0
+    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
+      "$(tartci_guest_proxy_probe_command "$proxy")" </dev/null >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || break
+    if [ "$rc" -eq 255 ]; then
+      # ssh itself failed: the guest, not the proxy, is what is unreachable.
+      note "guest $ip did not answer ssh for the proxy probe (rc=255)"
+      event guest_probe_ssh_failed "gateway=$gateway proxy=$proxy rc=$rc" "rc=$rc"
+      return 2
+    fi
+    if [ "$attempt" -ge "$TARTCI_GUEST_PROXY_PROBE_ATTEMPTS" ]; then
+      GUEST_PROXY_PROBE_FAILURES=$((GUEST_PROXY_PROBE_FAILURES + 1))
+      note "guest $ip cannot reach $TARTCI_GUEST_PROXY_PROBE_URL through $proxy (rc=$rc, $attempt attempts)"
+      event guest_proxy_unreachable \
+        "reason=probe_failed gateway=$gateway proxy=$proxy rc=$rc attempts=$attempt streak=$GUEST_PROXY_PROBE_FAILURES" \
+        "reason=probe_failed" "rc=$rc" "attempts=$attempt" "streak=$GUEST_PROXY_PROBE_FAILURES"
+      return 1
+    fi
+    attempt=$((attempt + 1))
+    sleep "$TARTCI_GUEST_PROXY_RETRY_PAUSE"
+  done
+  GUEST_PROXY_PROBE_FAILURES=0
   # shellcheck disable=SC2034 # read by runner.sh
   GUEST_HTTP_PROXY="$proxy"
   event guest_proxy "result=ok gateway=$gateway proxy=$proxy"

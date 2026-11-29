@@ -122,6 +122,8 @@ DEFAULT_STALE_BOOT_S = 900  # 15 minutes: a boot/admission phase should make pro
 STALE_BOOT_PHASES = frozenset({
     "booting", "admission-precheck", "cloning", "registering",
     "ensuring-runner", "aqua-preflight", "chrome-preflight", "minting-jit",
+    # guest-proxy.lib.sh: the pre-runner proxy probe, bounded by curl's --max-time.
+    "guest-proxy-probe",
     # vm-lease.lib.sh: the lease-denial reclaim, bounded at 300 s.
     "disk-denial-reclaim",
 })

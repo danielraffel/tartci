@@ -3370,9 +3370,16 @@ run_one(){
   # so every download the job makes resolves through the configured resolvers.
   tartci_apply_guest_dns "$ip"
   heartbeat guest-proxy-probe
-  if ! tartci_guest_proxy_prepare "$ip" "$GUEST_HTTP_PROXY_CONFIGURED"; then
-    note "[$i] guest cannot reach GitHub through the host relay — discarding unregistered VM"
-    runtime_emit_complete fail guest_proxy_unreachable 1 "" "$logdir"
+  local proxy_rc=0
+  tartci_guest_proxy_prepare "$ip" "$GUEST_HTTP_PROXY_CONFIGURED" || proxy_rc=$?
+  if [ "$proxy_rc" -ne 0 ]; then
+    if [ "$proxy_rc" -eq 2 ]; then
+      note "[$i] guest stopped answering ssh before the proxy probe — discarding unregistered VM"
+      runtime_emit_complete fail guest_probe_ssh_failed 1 "" "$logdir"
+    else
+      note "[$i] guest cannot reach GitHub through the host relay — discarding unregistered VM"
+      runtime_emit_complete fail guest_proxy_unreachable 1 "" "$logdir"
+    fi
     discard_current_vm
     tartci_release_vm_lease
     return 1
@@ -4110,7 +4117,9 @@ if [ "$LOOP" = 1 ]; then
       # run_one returned and its VM is gone (checked above): say so before any
       # backoff, or the last in-run phase (admission-deferred, minting-jit,
       # job-running) reads as busy for the whole sleep.
-      if [ "$run_rc" = 0 ]; then heartbeat loop; else heartbeat backoff; sleep "$POLL"; fi
+      # A lane whose guests keep failing the proxy probe backs off further
+      # each time (tartci_guest_proxy_backoff_secs), up to 300 s.
+      if [ "$run_rc" = 0 ]; then heartbeat loop; else heartbeat backoff; sleep "$(tartci_guest_proxy_backoff_secs "$POLL")"; fi
       CURRENT_LABELS="$LABELS"
       # A denied warm hand-off leaves the VM parked on its own reservation.
       if [ -z "$WARM_VM" ] || [ "$resv" != "$WARM_RESV" ]; then
