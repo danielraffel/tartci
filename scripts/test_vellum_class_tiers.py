@@ -321,7 +321,7 @@ class RefreshAfterEveryServeTests(unittest.TestCase):
                        for name, body in fleet.rendered_plists(fleet.load(PROFILES[host])).items()
                        if name.endswith(".vellum-gate.plist"))
             self.assertEqual(env["TARTCI_QUEUE_FORCED_DISCOVERIES_PER_HOUR"],
-                             "13" if host in YIELD_HOSTS else "8", host)
+                             "8", host)
 
     def test_the_runner_refuses_it_off_the_tier_loop(self) -> None:
         """A hand-set env on a single-label or event-class-v2 lane stays off."""
