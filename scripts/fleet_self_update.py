@@ -39,6 +39,12 @@ no new mechanics; every step is a command that already exists:
   6. Any failure after the drain restores the approval pin and runs `pool
      on` through the installed shim, so the host is left serving on the
      previous generation, and records the failure loudly.
+  7. The pool is put back as the update found it (prior_pool). A host an
+     operator left off (manual-changes.log names no fleet_self_update.py
+     parent) is updated with the pool off and stays off through the update,
+     its rollback and its recovery: no drain, no pool on, an offline verify.
+     An operator drain or opt-out is not updated. The receipt's
+     pool_restored says which state came back.
 
 Every external effect goes through `System`, so the whole procedure runs
 against fakes in the tests. The plan mode performs steps 1-4 read-only.
@@ -3841,6 +3847,79 @@ def installed_tartci(cfg: Config, sys_: System, *args: str, timeout: float = 900
                     timeout=timeout)
 
 
+# The pool transitions whose last entry in manual-changes.log says who left the
+# pool out of service. A refused change changed nothing.
+POOL_CHANGE_ACTIONS = ("pool on", "pool off", "pool drain", "pool undrain")
+SELF_UPDATE_PARENT = "fleet_self_update.py"
+
+
+def manual_change_log_path(cfg: Config) -> Path:
+    """manual_change_log.py's log, under this host's home (tests move it)."""
+    return Path(os.environ.get("TARTCI_MANUAL_CHANGE_LOG")
+                or cfg.home / "Library" / "Logs" / "tartci" / "manual-changes.log")
+
+
+def pool_set_by(cfg: Config) -> tuple[str, str]:
+    """(who made the last pool change, the evidence): "self-update" when a
+    fleet_self_update.py process is among its parents, "operator" for any
+    other caller, "unknown" when the log is missing or names no change.
+    """
+    path = manual_change_log_path(cfg)
+    try:
+        lines = path.read_text(errors="replace").splitlines()[-500:]
+    except OSError as exc:
+        return "unknown", f"{path} unreadable ({type(exc).__name__})"
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict) or row.get("action") not in POOL_CHANGE_ACTIONS:
+            continue
+        if str(row.get("outcome") or "").startswith("refused"):
+            continue
+        parents = row.get("parents") if isinstance(row.get("parents"), list) else []
+        commands = " ".join(str(p.get("command") or "") for p in parents if isinstance(p, dict))
+        who = "self-update" if SELF_UPDATE_PARENT in commands else "operator"
+        return who, f"`{row.get('action')}` at {row.get('ts')} via {row.get('via') or '?'}"
+    return "unknown", f"no pool change recorded in {path}"
+
+
+def prior_pool(cfg: Config, sys_: System) -> dict:
+    """This host's pool before the update touches it, and who left it so.
+
+    `held` is a host an operator (or an unattributable change) took out of
+    service: an update installs on it with the pool off and never turns it on,
+    so the operator's off survives the update, its rollback and its recovery.
+    A host this self-update machinery itself left out (a drain or off whose
+    parent was fleet_self_update.py) is not held: it comes back on as before.
+    m5, 2026-11-28: an operator `pool off` for travel was followed by a
+    self-update's drain, off and `pool on`, and the host booted 58 VMs.
+    """
+    status = installed_tartci(cfg, sys_, "pool", "status", "--json")
+    try:
+        value = json.loads(status.out)
+        state = str(value.get("state") or "unknown")
+        participating = value.get("participating") is True
+    except (json.JSONDecodeError, AttributeError):
+        state, participating = "unknown", False
+    if state == "on" and participating:
+        return {"state": "on", "participating": True, "set_by": None, "held": False,
+                "evidence": "serving"}
+    who, evidence = pool_set_by(cfg)
+    return {"state": state, "participating": participating, "set_by": who,
+            "held": who != "self-update", "evidence": evidence}
+
+
+def describe_prior(prior: dict) -> str:
+    part = 1 if prior.get("participating") else 0
+    if not prior.get("held"):
+        by = f" (set by {prior['set_by']})" if prior.get("set_by") else ""
+        return f"{prior.get('state')}, participation {part}{by}"
+    return (f"{prior.get('state')}, participation {part}, held by "
+            f"{prior.get('set_by')} ({prior.get('evidence')})")
+
+
 def _alive(sys_: System, pid: Any, start: Any) -> bool:
     return isinstance(pid, int) and start is not None and sys_.process_start(pid) == start
 
@@ -3919,7 +3998,17 @@ def recover_interrupted(cfg: Config, sys_: System, paths: list[Path]) -> None:
                 notes.append(f"pin re-matched to the live launcher ({str(running)[:12]})")
         pending = _read_json(cfg.state_dir / tart_pin.PENDING)
         on = None
-        if pending is not None:
+        prior = value.get("pool_prior") if isinstance(value.get("pool_prior"), dict) else {}
+        held = bool(prior.get("held"))
+        if held:
+            # The killed run found the pool held off by an operator and never
+            # turned it on: neither does its recovery.
+            notes.append(f"pool left OFF as {prior.get('set_by')} set it (held; no pool on)")
+            value["pool_restored"] = {"prior": prior.get("state"),
+                                      "prior_participating": bool(prior.get("participating")),
+                                      "set_by": prior.get("set_by"), "held": True,
+                                      "restored": "off", "ok": True}
+        elif pending is not None:
             # Killed mid Tart upgrade: which Tart is linked is unknown. Hold
             # the host OFF rather than serve on it.
             notes.append(f"HOST HELD OFF: killed mid Tart upgrade ({pending.get('installed')} -> "
@@ -3950,15 +4039,13 @@ def recover_interrupted(cfg: Config, sys_: System, paths: list[Path]) -> None:
                                               "ok": False, "detail": message})
         value.update(status="failed", error=message, finished_at=_iso(sys_.now()))
         _write_json(path, value)
+        left_off = pending is not None or on is None or (on.rc != 0 and on.state not in
+                                                         (LANES_DOWN, GUARD_DOWN))
         _write_json(cfg.state_dir / "last.json", {"status": "failed", "target": target,
                                                   "error": message, "at": value["finished_at"],
                                                   "receipt": str(path),
-                                                  "host_off": pending is not None or on is None
-                                                  or (on.rc != 0 and on.state not in
-                                                      (LANES_DOWN, GUARD_DOWN)),
-                                                  "pool_state": "off" if pending is not None
-                                                  or on is None or (on.rc != 0 and on.state not in
-                                                                    (LANES_DOWN, GUARD_DOWN))
+                                                  "host_off": left_off and not held,
+                                                  "pool_state": "off" if left_off
                                                   else (on.state or "on")})
         if pending is not None:
             tart_pin.hold(cfg.state_dir, sys_.now(), message)
@@ -4301,6 +4388,17 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                 prior = None
             if prior:
                 raise Refused(f"already attempted {target[:12]} within {cfg.rate_hours}h: {prior}")
+        pool_prior = prior_pool(cfg, sys_)
+        receipt.value["pool_prior"] = pool_prior
+        receipt.step("pool-prior", describe_prior(pool_prior))
+        if pool_prior["held"] and pool_prior["state"] != "off":
+            # Only an off host can be updated without changing its pool: the
+            # installer needs it off, and putting a drained or opted-out host
+            # back as it was would open admission on the way. Left exactly as
+            # the operator set it until they turn it on or off.
+            raise HostFault(f"pool is {describe_prior(pool_prior)}; an update would have to "
+                            "change it, so this host is not updated until the operator turns "
+                            "the pool on or off")
         layout = planned_layout(cfg)
         consent = (launcher_change_refusal(cfg, target, installed, bool(refresh))
                    if layout != "v2" else None)
@@ -4551,6 +4649,14 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
             receipt.step("launcher-build", f"{bundle} verified for {target[:12]}")
         if not apply:
             tart_plan = tart_decision(cfg, sys_)
+            if pool_prior["held"]:
+                receipt.step("plan", "pool held off by " + str(pool_prior["set_by"])
+                             + ": would snapshot the running generation, install --apply with "
+                             "the pool off, verify the installed generation offline, and leave "
+                             "the pool off (no drain, no pool on); on any failure after install, "
+                             f"roll back to {installed[:12]} with the pool still off")
+                receipt.finish("planned")
+                return EXIT_OK
             receipt.step("plan", "would snapshot the running generation, drain, wait for no "
                          "mid-job lane, pool off, " + ("pin approval, " if helper else "")
                          + (tart_plan.describe() + ", " if tart_plan else "")
@@ -4564,7 +4670,7 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                   repository=repository,
                   helper=helper, approval=approval, excluded=survey.excluded + survey.away,
                   previous_fleet_source=previous_fleet_source, auto_ack=auto_ack,
-                  scheduled=scheduled)
+                  scheduled=scheduled, pool_prior=pool_prior)
         rc = run.execute()
         if rc == EXIT_OK and receipt.value.get("status") == "succeeded":
             publish_fleet_source_verified(cfg, sys_, selected_source)
@@ -4912,6 +5018,9 @@ class Run:
     """
 
     POOL_ON_ATTEMPTS = 3
+    # Defaults for a Run built without __init__ (early recovery's adapter).
+    held = False
+    pool_prior: dict = {"state": "on", "participating": True, "set_by": None, "held": False}
 
     def __init__(self, cfg: Config, sys_: System, receipt: Receipt, *, me: str, target: str,
                  previous: str, profile: Path, install_args: list[str], allow: bool,
@@ -4919,8 +5028,14 @@ class Run:
                  repository: str | None = None,
                  excluded: list[str] | None = None,
                  previous_fleet_source: dict[str, Any] | None = None,
-                 auto_ack: bool = False, scheduled: bool = False) -> None:
+                 auto_ack: bool = False, scheduled: bool = False,
+                 pool_prior: dict | None = None) -> None:
         self.cfg, self.sys, self.receipt = cfg, sys_, receipt
+        # The pool as the update found it. A held host (an operator's off) is
+        # updated with the pool off and is never turned on by any path below.
+        self.pool_prior = dict(pool_prior or {"state": "on", "participating": True,
+                                              "set_by": None, "held": False})
+        self.held = bool(self.pool_prior.get("held"))
         # The launcher change was acknowledged automatically, not by a person
         # waiting to grant Removable Volumes: a lost grant rolls back.
         self.auto_ack = auto_ack
@@ -5012,6 +5127,11 @@ class Run:
                                           terminated=True)
             except Exception as exc:  # noqa: BLE001 - never leave the host out
                 return self._safe_recover(f"{type(exc).__name__} during {self.phase}: {exc}")
+            restored = "off" if self.held else "on"
+            self.receipt.value["pool_state"] = restored
+            self._record_restored(restored)
+            self.receipt.step("pool-restore", f"pool {restored}: restored the prior "
+                              f"{describe_prior(self.pool_prior)}")
             self._record_skew_after_apply()
             close_launcher_probe_alert(self.cfg)
             close_lane_spawn_alert(self.cfg)
@@ -5075,6 +5195,9 @@ class Run:
         self.receipt.step("snapshot-verify", "snapshot launcher verifies against the current pin")
 
     def _update(self) -> None:
+        if self.held:
+            self._update_held()
+            return
         cfg, sys_ = self.cfg, self.sys
         self.phase = "drain"
         drain = tartci(cfg, sys_, "pool", "drain", *self.flag)
@@ -5138,6 +5261,53 @@ class Run:
         self.phase = "support-agents"
         self._support_agents()
         self._vm_dhcp_verify()
+
+    def _update_held(self) -> None:
+        """Update a host an operator holds OFF without changing its pool.
+
+        No drain, no `pool off` (it is off; a transition would also make this
+        update the last recorded pool change and so un-hold the host on the
+        next run), no Tart upgrade (it boots a probe VM and needs the pool
+        verified on), no `pool on`, and no VM network probe. The installer
+        requires the pool off and leaves it off; verification is the part
+        that needs no lane: the generation executed and the launchd guard.
+        """
+        cfg, sys_ = self.cfg, self.sys
+        self.phase = "held-off"
+        state = self._pool_state()
+        if state != "off":
+            raise Refused(f"pool is {state}, not the operator's off it was a moment ago; "
+                          "not updated")
+        self.receipt.step("held-off", f"pool {describe_prior(self.pool_prior)}: installing "
+                          "with the pool off; it stays off")
+        if self.pin_path is not None and self.approval is not None:
+            self.phase = "pin"
+            self._write_pin(self.approval.read_text())
+            self.pin_moved = True
+            self.receipt.step("pin", "new launcher approval pinned (previous in the snapshot)")
+            dry = tartci(cfg, sys_, *self.install_args, repository=self.repository)
+            if dry.rc != 0:
+                self.receipt.step("install-dry-run", f"refused: {dry.text[:300]}", ok=False)
+                raise Refused(f"sealed-launcher post-pin installer staging refused: {dry.text}")
+            self.receipt.step("install-dry-run", "staging checks ok; pin validation runs in install --apply")
+        self.phase = "install"
+        self._install(self.install_args)
+        self.receipt.step("install", f"applied {self.target[:12]}")
+        self.phase = "relay"
+        self._relay()
+        self.phase = "verify"
+        verify_held(cfg, sys_, self.target, self.receipt)
+        self.phase = "support-agents"
+        self._support_agents()
+
+    def _hold_off(self) -> str:
+        """A held host's recovery: the pool stays as the operator left it.
+
+        Never `pool on` or `undrain`. Returns the pool state it is in."""
+        state = self._pool_state_quiet()
+        self.receipt.step("pool-restore", f"held by {self.pool_prior.get('set_by')}: left "
+                          f"{state} (no pool on)", ok=state == "off")
+        return state
 
     def _support_agents(self) -> None:
         """Converge the declared support agents with the installed generation.
@@ -5433,8 +5603,13 @@ class Run:
         """`pool on`, and during a launchd stall the lanes demand-spawned and
         seen running. False when pool on failed, or when it succeeded and the
         lanes did not start: then `spawn_failure` says why and pool on is not
-        retried (the pool is on; reinstalling would not start a lane)."""
+        retried (the pool is on; reinstalling would not start a lane).
+        Never on a held host: an operator's off is not this update's to undo."""
         self.spawn_failure = self.spawn_state = None
+        if self.held:
+            self.receipt.step("pool-on", "skipped: the pool is held off by "
+                              f"{self.pool_prior.get('set_by')}", ok=False)
+            return False
         for attempt in range(1, self.POOL_ON_ATTEMPTS + 1):
             args = ["pool", "on"]
             if restore_receipt:
@@ -5713,7 +5888,11 @@ class Run:
         reopened, agents re-enabled), which restores exactly the service it had
         and never strands it drained. `allow_reinstall=False` (a terminated
         run, with launchd's SIGKILL pending) tries `pool on` only.
+
+        A held host (an operator's off) is left off: see _hold_off.
         """
+        if self.held:
+            return self._hold_off()
         if self._pool_on(restore_receipt=restore_receipt):
             return "on"
         if self.spawn_failure:
@@ -5761,7 +5940,7 @@ class Run:
         return (self.spawn_state or LANES_DOWN) if self.spawn_failure else self._pool_state()
 
     def _undrain_or(self, state: str) -> str:
-        if state != "draining":
+        if state != "draining" or self.held:
             return state
         result = tartci(self.cfg, self.sys, "pool", "undrain")
         if result.rc == 0:
@@ -5787,11 +5966,14 @@ class Run:
                 self._repin_to_live()
                 if self._running() == self.previous:
                     self._restore_previous_source_env()
-                on = self._pool_on()
+                on = not self.held and self._pool_on()
             except BaseException:  # noqa: BLE001
                 pass
             state = ("on" if on else (self.spawn_state or LANES_DOWN) if self.spawn_failure
                      else self._pool_state_quiet())
+            if self.held:
+                self.receipt.step("pool-restore", f"held by {self.pool_prior.get('set_by')}: "
+                                  f"left {state} (no pool on)", ok=state == "off")
             return self._terminal("failed", pool_state=state, message=f"{reason}; RECOVERY INTERRUPTED "
                                   f"({type(exc).__name__}: {exc}); host is "
                                   f"{'on' if on else 'possibly OFF'} running "
@@ -5924,7 +6106,7 @@ class Run:
             self._restore_previous_source_env()
             state = self._ensure_on(restore_receipt=True,
                                     failed_previous_source_env=failed_previous_source_env)
-            if state not in ("on", "undrained"):
+            if not self._restored(state):
                 return self._terminal("failed", f"{reason}; HOST LEFT {state.upper()}: pool on "
                                       f"failed (generation {self.previous[:12]} is installed)",
                                       pool_state=state)
@@ -5946,12 +6128,18 @@ class Run:
         rollback_pin_ok = self.helper is None
         rollback_pool_on_ok = False
         try:
-            self._wait_idle()
-            self._latch_stall()
-            off = tartci(cfg, sys_, "pool", "off", *self.flag)
-            self._record_stopped(off.out)
-            if off.rc != 0:
-                raise Failed(f"pool off for rollback failed: {off.text}")
+            if self.held:
+                # Still off since the operator set it: no pool transition.
+                state = self._pool_state()
+                if state != "off":
+                    raise Failed(f"held host's pool is {state}, not off, before the rollback")
+            else:
+                self._wait_idle()
+                self._latch_stall()
+                off = tartci(cfg, sys_, "pool", "off", *self.flag)
+                self._record_stopped(off.out)
+                if off.rc != 0:
+                    raise Failed(f"pool off for rollback failed: {off.text}")
             self._reinstall_previous()
             # The pool-off output names the target generation. Validate the
             # restored generation against its own serving set instead.
@@ -5960,6 +6148,13 @@ class Run:
             rollback_install_ok = True
             rollback_pin_ok = True
             self.receipt.step("rollback-install", f"reinstalled {self.previous[:12]}")
+            if self.held:
+                verify_held(cfg, sys_, self.previous, self.receipt)
+                self._hold_off()
+                return self._terminal("rolled_back",
+                                      _rollback_terminal_message(reason, self.previous)
+                                      + "; pool left OFF as the operator set it",
+                                      pool_state="off")
             if not self._pool_on(restore_receipt=True):
                 if self.spawn_failure:
                     raise Failed("the rollback's pool on succeeded but its lanes did not come "
@@ -5995,10 +6190,28 @@ class Run:
             return self._terminal("failed", message, pool_state=state)
         return self._terminal("rolled_back", _rollback_terminal_message(reason, self.previous))
 
+    def _restored(self, state: str) -> bool:
+        """Whether `state` is the service this host had before the update:
+        serving, or for a held host, the operator's off."""
+        return state in ("on", "undrained") or (self.held and state == "off")
+
+    def _record_restored(self, state: str) -> None:
+        """The receipt's record of which pool state the update put back."""
+        self.receipt.value["pool_restored"] = {
+            "prior": self.pool_prior.get("state"),
+            "prior_participating": bool(self.pool_prior.get("participating")),
+            "set_by": self.pool_prior.get("set_by"),
+            "held": self.held, "restored": state, "ok": self._restored(state)}
+
     def _terminal(self, status: str, message: str, *, pool_state: str = "on") -> int:
         self.receipt.value["pool_state"] = pool_state
+        self._record_restored(pool_state)
+        # A held host left off is the operator's state, not an outage: no
+        # host-off alert, and nothing (recover_left_off, the watchdog) turns
+        # it on later on the strength of this record.
         self.receipt.value["host_off"] = pool_state not in ("on", "undrained", LANES_DOWN,
-                                                            GUARD_DOWN)
+                                                            GUARD_DOWN) \
+            and not (self.held and pool_state == "off")
         if self.stall and self.stall != "unknown" and self.receipt.value["host_off"]:
             # No supervisor runs with the pool off, so no guard either, and in
             # a stall launchd starts neither the watchdog nor self-update:
@@ -6271,6 +6484,37 @@ def scan_arg_problems(cfg: Config, sys_: System) -> ScanArgs:
                 break
     return ScanArgs(problems, f"{checked} queue-scan commands across {len(plists)} lanes parse",
                     unchecked)
+
+
+def verify_held(cfg: Config, sys_: System, target: str, receipt: Receipt) -> None:
+    """verify() for a host held OFF: what needs no running lane. The pool is
+    still off, `target` is what the host executes, and the guard is present.
+    Lane readiness is proven by the operator's own `pool on`."""
+    problems = []
+    status = installed_tartci(cfg, sys_, "pool", "status", "--json")
+    try:
+        state = str(json.loads(status.out).get("state") or "unknown")
+    except (json.JSONDecodeError, AttributeError):
+        state = "unknown"
+    if state != "off":
+        problems.append(f"pool is {state}, not off, after a held update")
+    try:
+        running, source = installed_commit(cfg)
+        if running != target:
+            problems.append(f"{source} runs {running[:12]}, not {target[:12]}")
+    except Refused as exc:
+        problems.append(str(exc))
+    guard = installed_tartci(cfg, sys_, "launchd", "guard", "--command",
+                             "launchctl kickstart -k gui/1/com.danielraffel.tartci."
+                             "tart-runner-macos-fleet.verify.lane")
+    allow = installed_tartci(cfg, sys_, "launchd", "guard", "--command", "launchctl list")
+    if guard.rc != 2 or allow.rc != 0:
+        problems.append(f"installed tartci launchd guard missing or wrong "
+                        f"(block={guard.rc}, allow={allow.rc})")
+    if problems:
+        raise Failed(f"verification of {target[:12]}: " + "; ".join(problems))
+    receipt.step("verify", f"pool held off, executing {target[:12]}, guard present "
+                 "(lanes not started: the operator's pool on proves them)")
 
 
 def verify(cfg: Config, sys_: System, target: str, receipt: Receipt) -> None:

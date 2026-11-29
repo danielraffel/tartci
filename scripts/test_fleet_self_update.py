@@ -558,7 +558,9 @@ class FakeSystem(su.System):
                 return ok(json.dumps({"state": "on", "participating": True,
                                       "fleet": {"managed": True, "fleet_ready": False,
                                                 "problems": ["broken"]}}))
-            if self.settling_reads > 0:
+            if self.settling_reads > 0 and self.on_at is not None:
+                # Only a supervisor loaded by pool on settles: the read of the
+                # pool before the update finds it serving.
                 self.settling_reads -= 1
                 return ok(json.dumps({"state": "on", "participating": True,
                                       "fleet": {"managed": True, "fleet_ready": False,
@@ -984,7 +986,10 @@ class HappyPathTests(Base):
             "capacity_floor.py", "pool drain", "pool off --plan")]
         order.append(first(lambda c: c.startswith("./tartci pool off") and "--plan" not in c))
         order += [first(lambda c, n=n: n in c) for n in ("--apply", "pool on")]
-        order.append(first(lambda c: "pool status" in c and not c.startswith("ssh")))
+        on = order[-1]
+        # The pool is read before the update (pool-prior) and again to verify.
+        order.append(next(i for i, c in enumerate(joined)
+                          if i > on and "pool status" in c and not c.startswith("ssh")))
         self.assertEqual(order, sorted(order))
         self.assertEqual(self.last()["status"], "succeeded")
         self.assertFalse((self.cfg.state_dir / "active.json").exists())
@@ -4035,6 +4040,156 @@ class RollbackTests(Base):
         self.assertEqual(self.sys.running(), INSTALLED)
         self.assertIn(f"previous generation {INSTALLED[:12]}", self.last()["error"])
         self.assertFalse(any("rollback" in str(a) for a, _ in self.sys.calls))
+
+
+class PoolPriorRestoreTests(Base):
+    """The update puts back the pool it found. m5, 2026-11-26..28: an
+    operator `pool off` for travel, then a self-update's drain, off and
+    `pool on` (parents: fleet_self_update.py) booted 58 VMs over a travel link."""
+
+    OPERATOR = [{"pid": 900, "command": "/Users/x/.local/bin/tartci pool off"},
+                {"pid": 899, "command": "-zsh"}]
+    SELF_UPDATE = [{"pid": 900, "command": "./tartci pool off --allow-last-serving-host"},
+                   {"pid": 899, "command": "python3 /Users/x/.local/share/tartci/"
+                                           "update-checkout/scripts/fleet_self_update.py --apply"}]
+
+    def log_change(self, action: str, parents: list[dict],
+                   outcome: str = "proceeding: every owned lane idle") -> None:
+        # manual_change_log.py's default path under this host's home.
+        path = self.home / "Library" / "Logs" / "tartci" / "manual-changes.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as handle:
+            handle.write(json.dumps({"ts": "2026-11-26T19:04:23Z", "action": action,
+                                     "outcome": outcome, "via": "ssh",
+                                     "parents": parents}) + "\n")
+
+    def pool_changes(self) -> list[str]:
+        """Every pool transition this run issued (plans and status excluded)."""
+        return [" ".join(a) for a, _ in self.sys.calls
+                if "pool" in a and any(w in a for w in ("on", "off", "drain", "undrain"))
+                and "--plan" not in a and "status" not in a]
+
+    def receipt(self) -> dict:
+        return json.loads(Path(self.last()["receipt"]).read_text())
+
+    def operator_off(self) -> None:
+        self.sys.pool_state = "off"
+        self.log_change("pool off", self.OPERATOR)
+
+    def assertHeldOff(self) -> None:
+        self.assertEqual("off", self.sys.pool_state)
+        self.assertEqual([], self.pool_changes())
+        self.assertIs(False, self.last()["host_off"])
+        self.assertEqual("off", self.last()["pool_state"])
+        restored = self.receipt()["pool_restored"]
+        self.assertEqual(("off", "operator", True, "off"),
+                         (restored["prior"], restored["set_by"], restored["held"],
+                          restored["restored"]), restored)
+        # Nothing later turns it on on the strength of this record.
+        outcome = su.recover_left_off(self.cfg, self.sys)
+        self.assertIs(False, outcome["attempted"], outcome)
+        self.assertEqual("off", self.sys.pool_state)
+        self.assertEqual([], self.pool_changes())
+
+    def test_an_operator_off_host_is_updated_and_stays_off(self) -> None:
+        self.operator_off()
+        self.assertUpdated(self.apply())
+        self.assertNotEqual(INSTALLED, self.sys.running())
+        self.assertTrue(any("--apply" in a for a, _ in self.sys.calls))
+        self.assertHeldOff()
+        verify = [s["detail"] for s in self.receipt()["steps"] if s["step"] == "verify"]
+        self.assertTrue(verify and "pool held off" in verify[-1], verify)
+
+    def test_an_off_host_with_no_recorded_cause_stays_off(self) -> None:
+        self.sys.pool_state = "off"
+        self.assertUpdated(self.apply())
+        self.assertEqual("off", self.sys.pool_state)
+        self.assertEqual([], self.pool_changes())
+        self.assertEqual("unknown", self.receipt()["pool_restored"]["set_by"])
+
+    def test_an_operator_off_host_stays_off_after_a_rollback(self) -> None:
+        self.operator_off()
+        self.sys.installed_after = "c" * 40   # the new generation fails verification
+        self.assertEqual(su.EXIT_FAILED, self.apply())
+        self.assertEqual(INSTALLED, self.sys.running())
+        self.assertEqual("rolled_back", self.last()["status"], self.last())
+        self.assertIn("pool left OFF as the operator set it", self.last()["error"])
+        self.assertHeldOff()
+
+    def test_an_operator_off_host_stays_off_after_a_failed_install(self) -> None:
+        self.operator_off()
+        self.sys.install_rcs = [1]
+        self.assertEqual(su.EXIT_FAILED, self.apply())
+        self.assertEqual(INSTALLED, self.sys.running())
+        self.assertNotIn("HOST LEFT", self.last()["error"])
+        self.assertHeldOff()
+
+    def test_an_interrupted_held_run_is_recovered_without_pool_on(self) -> None:
+        self.operator_off()
+        path = self.cfg.state_dir / "attempts" / "interrupted-held.json"
+        su._write_json(path, {"mode": "apply", "status": "running", "pid": 999999,
+                              "target": T_OLD, "previous": INSTALLED,
+                              "steps": [{"step": "announce"}, {"step": "install"}],
+                              "stopped_lanes": [],
+                              "pool_prior": {"state": "off", "participating": False,
+                                             "set_by": "operator", "held": True}})
+        su.recover_interrupted(self.cfg, self.sys, [path])
+        self.assertEqual("off", self.sys.pool_state)
+        self.assertEqual([], self.pool_changes())
+        self.assertIs(False, self.last()["host_off"])
+        self.assertIn("pool left OFF as operator set it", json.loads(path.read_text())["error"])
+
+    def test_an_operator_drain_stays_drained(self) -> None:
+        self.sys.pool_state = "draining"
+        self.log_change("pool drain", self.OPERATOR, outcome="requested")
+        self.assertEqual(su.EXIT_REFUSED, self.apply())
+        self.assertEqual("draining", self.sys.pool_state)
+        self.assertEqual([], self.pool_changes())
+        self.assertEqual(INSTALLED, self.sys.running())
+        self.assertIn("not updated until the operator", self.last_attempt()["error"])
+
+    def last_attempt(self) -> dict:
+        return json.loads(sorted((self.cfg.state_dir / "attempts").glob("*.json"))[-1]
+                          .read_text())
+
+    def test_a_host_self_update_left_off_comes_back_on(self) -> None:
+        self.sys.pool_state = "off"
+        self.log_change("pool off", self.OPERATOR)
+        self.log_change("pool off", self.SELF_UPDATE)   # the newest change is the update's
+        self.assertUpdated(self.apply())
+        self.assertEqual("on", self.sys.pool_state)
+        restored = self.receipt()["pool_restored"]
+        self.assertEqual(("off", "self-update", False, "on"),
+                         (restored["prior"], restored["set_by"], restored["held"],
+                          restored["restored"]))
+
+    def test_a_refused_operator_change_does_not_count(self) -> None:
+        self.sys.pool_state = "off"
+        self.log_change("pool off", self.SELF_UPDATE)
+        self.log_change("pool on", self.OPERATOR, outcome="refused: a lane is mid-job or unknown")
+        self.assertUpdated(self.apply())
+        self.assertEqual("on", self.sys.pool_state)
+
+    def test_an_ordinary_on_host_comes_back_on(self) -> None:
+        self.log_change("pool on", self.OPERATOR)
+        self.assertUpdated(self.apply())
+        self.assertEqual("on", self.sys.pool_state)
+        changes = self.pool_changes()
+        self.assertTrue(any("pool drain" in c for c in changes), changes)
+        self.assertTrue(changes[-1].endswith("pool on"), changes)
+        restored = self.receipt()["pool_restored"]
+        self.assertEqual(("on", False, "on", True),
+                         (restored["prior"], restored["held"], restored["restored"],
+                          restored["ok"]))
+
+    def test_a_plan_on_an_operator_off_host_says_it_stays_off(self) -> None:
+        self.operator_off()
+        self.assertEqual(su.EXIT_OK, self.plan())
+        self.assertEqual([], self.sys.mutations())
+        plan = json.loads(sorted((self.cfg.state_dir / "attempts").glob("*.json"))[-1]
+                          .read_text())
+        detail = [s["detail"] for s in plan["steps"] if s["step"] == "plan"][-1]
+        self.assertIn("leave the pool off (no drain, no pool on)", detail)
 
 
 class RelayRollbackTests(Base):
