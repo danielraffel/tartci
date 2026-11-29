@@ -333,7 +333,12 @@ class StaleActionProfileTests(unittest.TestCase):
         import sys
         sys.path.insert(0, str(ROOT / "scripts"))
         import macos_fleet_lanes as fleet
-        body = (ROOT / "profiles" / "m1-macos-fleet.toml").read_text()
+        # The shipped m1 profile already canaries stop-runner on its lanes;
+        # strip those lines so the test controls the one value it injects.
+        body = "".join(
+            line for line in (ROOT / "profiles" / "m1-macos-fleet.toml").read_text().splitlines(True)
+            if not line.startswith("stale_action")
+        )
         marker = "guest_heartbeat_stale_seconds = 600\n"
         self.assertIn(marker, body)
         with tempfile.TemporaryDirectory() as td:
@@ -350,8 +355,11 @@ class StaleActionProfileTests(unittest.TestCase):
             path.write_text(body.replace(marker, marker + 'stale_action = "cancel-job"\n', 1))
             with self.assertRaisesRegex(ValueError, "stale_action"):
                 fleet.load(path)
-        # No shipped profile sets it yet: the default stays cancel-run.
+        # Only the m1 canary sets it: every other shipped profile keeps the
+        # default cancel-run.
         for profile in sorted((ROOT / "profiles").glob("*-macos-fleet.toml")):
+            if profile.name == "m1-macos-fleet.toml":
+                continue
             with self.subTest(profile=profile.name):
                 self.assertNotIn(b"TARTCI_STALE_ACTION",
                                  b"".join(fleet.rendered_plists(fleet.load(profile)).values()))
