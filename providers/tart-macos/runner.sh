@@ -2545,7 +2545,7 @@ tartci_idle_delete_runner(){
 
 # A listener ssh session can drop while the guest keeps working (m1: every
 # host-to-guest session ended in `client_loop: send disconnect: Broken pipe`
-# while GitHub step timings kept moving). Before acting on a stale heartbeat or
+# while GitHub step timings kept moving). Before acting on a stale beat, or
 # a dead stream, look at the guest over a FRESH connection. Prints `alive` when
 # the guest still runs the job's process (Runner.Worker once a job is assigned,
 # Runner.Listener while idle), `dead` when it answers and it is gone, and
