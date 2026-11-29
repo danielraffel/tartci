@@ -3859,16 +3859,17 @@ def manual_change_log_path(cfg: Config) -> Path:
                 or cfg.home / "Library" / "Logs" / "tartci" / "manual-changes.log")
 
 
-def pool_set_by(cfg: Config) -> tuple[str, str]:
-    """(who made the last pool change, the evidence): "self-update" when a
-    fleet_self_update.py process is among its parents, "operator" for any
-    other caller, "unknown" when the log is missing or names no change.
+def pool_set_by(cfg: Config) -> tuple[str, str | None, str]:
+    """(who made the last pool change, its action, the evidence): who is
+    "self-update" when a fleet_self_update.py process is among its parents,
+    "operator" for any other caller, "unknown" (action None) when the log is
+    missing or names no change.
     """
     path = manual_change_log_path(cfg)
     try:
         lines = path.read_text(errors="replace").splitlines()[-500:]
     except OSError as exc:
-        return "unknown", f"{path} unreadable ({type(exc).__name__})"
+        return "unknown", None, f"{path} unreadable ({type(exc).__name__})"
     for line in reversed(lines):
         try:
             row = json.loads(line)
@@ -3881,8 +3882,9 @@ def pool_set_by(cfg: Config) -> tuple[str, str]:
         parents = row.get("parents") if isinstance(row.get("parents"), list) else []
         commands = " ".join(str(p.get("command") or "") for p in parents if isinstance(p, dict))
         who = "self-update" if SELF_UPDATE_PARENT in commands else "operator"
-        return who, f"`{row.get('action')}` at {row.get('ts')} via {row.get('via') or '?'}"
-    return "unknown", f"no pool change recorded in {path}"
+        return (who, str(row.get("action")),
+                f"`{row.get('action')}` at {row.get('ts')} via {row.get('via') or '?'}")
+    return "unknown", None, f"no pool change recorded in {path}"
 
 
 def prior_pool(cfg: Config, sys_: System) -> dict:
@@ -3892,7 +3894,8 @@ def prior_pool(cfg: Config, sys_: System) -> dict:
     service: an update installs on it with the pool off and never turns it on,
     so the operator's off survives the update, its rollback and its recovery.
     A host this self-update machinery itself left out (a drain or off whose
-    parent was fleet_self_update.py) is not held: it comes back on as before.
+    parent was fleet_self_update.py), or whose operator last asked for it on,
+    is not held: it comes back on as before.
     m5, 2026-11-28: an operator `pool off` for travel was followed by a
     self-update's drain, off and `pool on`, and the host booted 58 VMs.
     """
@@ -3906,9 +3909,14 @@ def prior_pool(cfg: Config, sys_: System) -> dict:
     if state == "on" and participating:
         return {"state": "on", "participating": True, "set_by": None, "held": False,
                 "evidence": "serving"}
-    who, evidence = pool_set_by(cfg)
+    who, action, evidence = pool_set_by(cfg)
+    # Held: the operator's last change took the host out (an off or a drain),
+    # or nothing says who did. An operator's `pool on` or `undrain` that left
+    # it out (a `pool on` that failed rolls back to off) asked for service,
+    # so the update brings it on as before.
+    held = who == "unknown" or (who == "operator" and action in ("pool off", "pool drain"))
     return {"state": state, "participating": participating, "set_by": who,
-            "held": who != "self-update", "evidence": evidence}
+            "action": action, "held": held, "evidence": evidence}
 
 
 def describe_prior(prior: dict) -> str:
@@ -4647,6 +4655,14 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                 verify_auto_ack_team(cfg, sys_, receipt, bundle, live_team)
             install_args += ["--launch-helper-source", str(bundle)]
             receipt.step("launcher-build", f"{bundle} verified for {target[:12]}")
+        if apply and pool_prior["held"] and "--launch-helper-source" in install_args:
+            # A new launcher's Removable Volumes probe and its automatic
+            # rollback run in `pool on`, which a held host never gets: the
+            # failure would surface at the operator's own pool on, with no
+            # rollback. Taken once the host serves again.
+            raise HostFault(f"pool is {describe_prior(pool_prior)} and this update installs a "
+                            "new TartCI Launcher, whose volume probe needs pool on; not updated "
+                            "until the operator turns the pool on")
         if not apply:
             tart_plan = tart_decision(cfg, sys_)
             if pool_prior["held"]:

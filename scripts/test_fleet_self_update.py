@@ -4170,6 +4170,16 @@ class PoolPriorRestoreTests(Base):
         self.assertUpdated(self.apply())
         self.assertEqual("on", self.sys.pool_state)
 
+    def test_an_operator_pool_on_that_failed_is_not_a_hold(self) -> None:
+        # pool on rolls itself back to off when it fails; the operator asked
+        # for service, so the update brings the host on.
+        self.sys.pool_state = "off"
+        self.log_change("pool off", self.OPERATOR)
+        self.log_change("pool on", self.OPERATOR, outcome="requested")
+        self.assertUpdated(self.apply())
+        self.assertEqual("on", self.sys.pool_state)
+        self.assertIs(False, self.receipt()["pool_restored"]["held"])
+
     def test_an_ordinary_on_host_comes_back_on(self) -> None:
         self.log_change("pool on", self.OPERATOR)
         self.assertUpdated(self.apply())
@@ -4190,6 +4200,22 @@ class PoolPriorRestoreTests(Base):
                           .read_text())
         detail = [s["detail"] for s in plan["steps"] if s["step"] == "plan"][-1]
         self.assertIn("leave the pool off (no drain, no pool on)", detail)
+
+
+class PoolPriorSealedTests(Base):
+    sealed = True
+    OPERATOR = PoolPriorRestoreTests.OPERATOR
+    log_change = PoolPriorRestoreTests.log_change
+    pool_changes = PoolPriorRestoreTests.pool_changes
+    operator_off = PoolPriorRestoreTests.operator_off
+
+    def test_a_held_host_does_not_take_a_new_launcher(self) -> None:
+        self.operator_off()
+        self.assertEqual(su.EXIT_REFUSED, self.apply())
+        self.assertEqual("off", self.sys.pool_state)
+        self.assertEqual([], self.pool_changes())
+        self.assertEqual(INSTALLED, self.sys.running())
+        self.assertFalse(any("--apply" in a for a, _ in self.sys.calls))
 
 
 class RelayRollbackTests(Base):
