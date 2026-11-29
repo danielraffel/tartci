@@ -141,6 +141,7 @@ fair_share_after_secs = 1800
 
 [[lane]]
 id = "pulp-gate"
+stale_action = "stop-runner"
 repo = "Generous-Corp/pulp"
 runtime_measure = true
 runtime_tags = "pulp"
@@ -241,6 +242,7 @@ runner_group_id = 1
 
 [[lane]]
 id = "spectr-gate"
+stale_action = "stop-runner"
 repo = "danielraffel/spectr"
 runner_group_id = 1
 registration_scope = "repository"
@@ -259,6 +261,7 @@ guest_heartbeat_stale_seconds = 600
 
 [[lane]]
 id = "forge-gate"
+stale_action = "stop-runner"
 repo = "Generous-Corp/forge"
 runner_group_id = 11
 golden = "pulp-build-runner:latest"
@@ -281,6 +284,7 @@ guest_heartbeat_stale_seconds = 600
 
 [[lane]]
 id = "vellum-gate"
+stale_action = "stop-runner"
 repo = "Generous-Corp/vellum"
 runner_group_id = 8
 golden = "pulp-build-runner:latest"
