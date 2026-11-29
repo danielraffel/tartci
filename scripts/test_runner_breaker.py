@@ -75,6 +75,12 @@ class TripTests(BreakerTestCase):
             self.assertFalse(self.fail_vm(i * 60, vm=f"v{i}")["tripped"])
         self.assertEqual(len(self.state()["streak"]), 30)
 
+    def test_a_fast_cadence_past_the_row_cap_still_trips_on_the_span(self) -> None:
+        os.environ["TARTCI_RUNNER_BREAKER_COLLAPSE_SECS"] = "0"
+        results = [self.fail_vm(at, vm=f"v{at}")["tripped"] for at in range(0, 601, 5)]
+        self.assertTrue(results[-1])
+        self.assertFalse(any(results[:-1]))
+
     def test_three_lanes_failing_in_one_blip_do_not_trip_it(self) -> None:
         # One two-minute network blip that three lanes booted into is one event.
         for at, lane in ((0, "a"), (20, "b"), (45, "c")):

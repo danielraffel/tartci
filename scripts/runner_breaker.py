@@ -118,7 +118,7 @@ def _int_env(name: str, default: int, minimum: int) -> int:
 
 def k_value() -> int:
     # Never below 2: one failure must never trip the breaker.
-    return max(2, _int_env("TARTCI_RUNNER_BREAKER_K", K, 1))
+    return min(STREAK_KEEP, max(2, _int_env("TARTCI_RUNNER_BREAKER_K", K, 1)))
 
 
 def span_secs() -> int:
@@ -312,7 +312,9 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
             collapse = _int_env("TARTCI_RUNNER_BREAKER_COLLAPSE_SECS", COLLAPSE_SECS, 0)
             if not streak or now - float(streak[-1]["at"]) >= collapse:
                 streak.append(row)
-            streak = streak[-STREAK_KEEP:]
+            if len(streak) > STREAK_KEEP:
+                # Pin the oldest live row so the span survives any cadence.
+                streak = streak[:1] + streak[-(STREAK_KEEP - 1):]
             state["streak"] = streak
             # The span runs from the oldest live failure, not the K-th newest:
             # a host that fails every 2 minutes must still trip.
