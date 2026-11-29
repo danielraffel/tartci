@@ -1215,7 +1215,10 @@ tartci_lane_claim(){
 # the next pass and never stops the lane.
 tartci_event_log_rotate(){
   local size
-  size="$(wc -c <"$EVENT_LOG" 2>/dev/null | tr -d ' ')"
+  # A new lane has no log yet. Under set -e a failed `<` redirect would
+  # end the lane, so check first.
+  [ -f "$EVENT_LOG" ] || return 0
+  size="$(wc -c 2>/dev/null <"$EVENT_LOG" | tr -d ' ')" || return 0
   case "$size" in ''|*[!0-9]*) return 0 ;; esac
   [ "$size" -ge "$EVENT_LOG_MAX_BYTES" ] || return 0
   mv -f "$EVENT_LOG" "$EVENT_LOG.1" 2>/dev/null || return 0
