@@ -23,10 +23,10 @@ also a configuration finding, surfaced by tartci doctor fleet.
 With fair share on (scripts/fair_share.py) and --repo given, two more answers
 follow the acquire rules: a starved lane is asked about at gate priority, and a
 lane whose lease fits but would displace a starved lane of another repository
-answers `yield`, so it neither scans nor asks Shipyard for a VM it would be
+answers yield, so it neither scans nor asks Shipyard for a VM it would be
 refused at acquire. With --fair-share-hold the lane holds the queue head
-(merge-group or short-job demand): it keeps `fits_now` and the answer names
-the yield it skipped (`fair_share_yield_skipped`).
+(merge-group or short-job demand): it keeps fits_now and the answer names
+the yield it skipped (fair_share_yield_skipped).
 
 Exit codes: 0 fits now, 3 not now, 4 never, 5 yield (fair share), 1 could not
 tell. Callers must treat 1 as "unknown" and fall back to acquiring as before.
