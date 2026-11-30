@@ -158,7 +158,8 @@ ccache_write_isolation = true
 # Return to 600 once the store is seeded and the median is under 15 min.
 min_queued_age_seconds = 2700
 # Overflow only (2026-10-16): m1 takes a PR-head job only once it has queued
-# for 600 s. The young-work fallback (fallback_preferred_hosts) is removed:
+# for min_queued_age_seconds (600 s then, 2700 s now). The young-work
+# fallback (fallback_preferred_hosts) is removed:
 # over 2026-10-12..16, 40 of m1's 56 gate jobs had waited under 10 min when it
 # took them, so a faster host would have started them within minutes, and m1's
 # 32.7 min median gate (m3 17.9, m5s 18.7, m5 21.9) made each of them slower.
@@ -219,7 +220,7 @@ v2_gate_classes = ["pulp-build-pr-head"]
 # the gap is the host, not the second slot. Each merge-group batch m1 took held
 # the whole queue about 13 min longer, and a replay of the same arrivals without
 # m1 leaves median and p90 total time unchanged and merge-group p90 slightly
-# better. m1 keeps both slots, PR-head work queued 600 s or more, and release
+# better. m1 keeps both slots, PR-head work queued min_queued_age_seconds+, and release
 # work; merge-group goes to m3, m5 and m5studio.
 # Rollback: restore the merge-group tier, both classes in v2_gate_classes, and
 # merge-group in both slot orders, then regenerate fleet/advertised-labels.json.

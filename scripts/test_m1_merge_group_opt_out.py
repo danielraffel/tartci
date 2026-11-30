@@ -57,7 +57,7 @@ class ProfileTests(unittest.TestCase):
     def test_m1_takes_only_overflow_work_with_no_young_fallback(self) -> None:
         # 2700 s while m1's ccache store is cold; 600 once it is seeded.
         lane = pulp_gate("m1")
-        self.assertGreaterEqual(lane["min_queued_age_seconds"], 600)
+        self.assertEqual(lane["min_queued_age_seconds"], 2700)
         self.assertNotIn("fallback_preferred_hosts", lane)
 
     def test_the_other_gate_hosts_still_serve_merge_group(self) -> None:
