@@ -72,14 +72,35 @@ tartci_ccache_layer_guest_fragments_clear(){
   CCACHE_LAYER_GUEST_ENV=""
 }
 
+# The guest-side TARTCI_DIAG line naming the ccache the build will use. The
+# SSH session has no Homebrew on PATH, so resolve ccache the way the build step
+# does (brew shellenv) inside a subshell that leaves the job's PATH alone.
+# Read-only, and it always exits 0 so it can never fail the job. Never prints an
+# empty value: ccache=absent when there is none, "unknown" or "unresolved" when
+# a field cannot be read.
+CCACHE_LAYER_GUEST_BREW="${CCACHE_LAYER_GUEST_BREW:-/opt/homebrew/bin/brew}"
+tartci_ccache_layer_guest_diag(){
+  local vm="$1"
+  # shellcheck disable=SC2016 # everything but the brew path and vm expands in the guest
+  printf '%s' '{ ( eval "$('"'$CCACHE_LAYER_GUEST_BREW'"' shellenv 2>/dev/null)" >/dev/null 2>&1;'\
+' cc=$(command -v ccache 2>/dev/null);'\
+' if [ -n "$cc" ]; then'\
+' v=$(CCACHE_COMPILERCHECK=content "$cc" --version 2>/dev/null | head -n1);'\
+' ck=$(CCACHE_COMPILERCHECK=content "$cc" --show-config 2>/dev/null | sed -n "s/^.*compiler_check = //p" | head -n1);'\
+' cp=$(command -v c++ 2>/dev/null);'\
+' printf "TARTCI_DIAG ccache-write-isolation=on vm='"$vm"' ccache=%s compilercheck=%s compiler=%s\n" "${v:-unknown}" "${ck:-unknown}" "${cp:-unresolved}";'\
+' else printf "TARTCI_DIAG ccache-write-isolation=on vm='"$vm"' ccache=absent\n"; fi ) || true; }'
+}
+
 # Build the guest fragments for one VM's job. Pure (no filesystem access), so
 # the exact text the guest receives is testable without a VM.
 tartci_ccache_layer_guest_fragments(){
-  local vm="$1"
+  local vm="$1" diag
   if [ "$CCACHE_LAYER_ENABLED" != 1 ]; then
     tartci_ccache_layer_guest_fragments_clear
     return 0
   fi
+  diag="$(tartci_ccache_layer_guest_diag "$vm")"
   # ccache splits remote_storage on spaces, and the Tart share path has them,
   # so the guest reaches the shared store through a space-free symlink. The
   # job directory is guest-local: nothing the guest writes lands on the host.
@@ -89,7 +110,7 @@ ln -sfn '$CCACHE_LAYER_GUEST_SHARED' ~/.tartci-ccache/shared && \
 rm -f ~/Library/Caches/ccache && ln -sfn ~/.tartci-ccache/job/local ~/Library/Caches/ccache && \
 export CCACHE_DIR=\"\$HOME/.tartci-ccache/job/local\" CCACHE_REMOTE_ONLY=true \
 CCACHE_REMOTE_STORAGE=\"file:\$HOME/.tartci-ccache/shared|read-only file:\$HOME/.tartci-ccache/job/remote\" && \
-printf 'TARTCI_DIAG ccache-write-isolation=on vm=$vm ccache=%s\n' \"\$(ccache --version 2>/dev/null | head -n1)\" && "
+${diag} && "
   # shellcheck disable=SC2016,SC2034 # awk fields and $HOME belong to the guest
   CCACHE_LAYER_GUEST_ENV="awk -F= '\$1 !~ /^(CCACHE_DIR|CCACHE_REMOTE_ONLY|CCACHE_REMOTE_STORAGE)\$/' .env.tartci > .env.tartci.layer && \
 mv .env.tartci.layer .env.tartci && \
