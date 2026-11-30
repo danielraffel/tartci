@@ -118,9 +118,6 @@ class ValidatorTests(unittest.TestCase):
             self.check(lane)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class VellumMergeGroupOptOutTests(unittest.TestCase):
     """m1 runs no Vellum merge-group proof: it blocks the queue head ~75 min."""
@@ -138,3 +135,7 @@ class VellumMergeGroupOptOutTests(unittest.TestCase):
     def test_studio_hosts_still_serve_vellum_merge_group(self) -> None:
         for host in ("m3", "m5studio"):
             self.assertIn("vellum-build-macos-merge-group", self.vellum_tiers(host), host)
+
+
+if __name__ == "__main__":
+    unittest.main()
