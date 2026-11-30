@@ -642,8 +642,10 @@ class ProfileRenderTests(unittest.TestCase):
         bad_self = self._run(self._profile('fallback_preferred_hosts = ["m1"]\n'))
         self.assertNotEqual(bad_self.returncode, 0)
         self.assertIn("fallback_preferred_hosts", bad_self.stderr + bad_self.stdout)
-        zero_age = self._profile('fallback_preferred_hosts = ["studio"]\n').replace(
-            "min_queued_age_seconds = 600", "min_queued_age_seconds = 0", 1)
+        # The shipped age is not pinned (m1 runs 2700 while its ccache is cold).
+        zero_age = re.sub(r"(?m)^min_queued_age_seconds = \d+$", "min_queued_age_seconds = 0",
+                          self._profile('fallback_preferred_hosts = ["studio"]\n'), count=1)
+        self.assertIn("min_queued_age_seconds = 0", zero_age)
         self.assertNotEqual(self._run(zero_age).returncode, 0)
 
     @testing_support.requires_tomllib
