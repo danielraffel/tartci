@@ -1468,6 +1468,31 @@ fair_share_demand_probe(){
   case "$fq" in ''|*[!0-9]*) ;; *) event fair_share_demand_probe "queued=$fq labels=$flabels tier=$ftier" ;; esac
 }
 
+# Fair share would make this lane yield, but its slot-demand detail is stale
+# (it was busy running a job), so it cannot tell whether it holds the queue
+# head (vm-lease.lib.sh tartci_fair_share_hold_reason). Scan once: when the
+# verdict first turns to yield (at most once a minute), then at most once per
+# TARTCI_FAIR_SHARE_PROBE_SECS. Returns 0 when it scanned.
+FAIR_SHARE_HOLD_PROBE_AT=0
+fair_share_hold_probe(){
+  local now since selection fq flabels ftier
+  now="$(date +%s)"
+  since=$((now - FAIR_SHARE_HOLD_PROBE_AT))
+  if [ "${LEASE_FIT_LAST_VERDICT:-}" = yield ]; then
+    [ "$since" -ge "${TARTCI_FAIR_SHARE_PROBE_SECS:-300}" ] || return 1
+  else
+    [ "$since" -ge 60 ] || return 1
+  fi
+  FAIR_SHARE_HOLD_PROBE_AT="$now"
+  tartci_heartbeat_keepalive_start
+  selection="$(select_work)"
+  tartci_heartbeat_keepalive_stop
+  IFS='|' read -r fq flabels ftier <<< "$selection"
+  tartci_fair_share_demand_seen "$fq" "$flabels" "$(fair_share_detail_file "$ftier")"
+  event fair_share_hold_probe "queued=$fq labels=$flabels tier=$ftier"
+  return 0
+}
+
 select_work(){
   local tier_labels q tier=0 legacy_selection v2_selection
   if [ "$ASSIGNMENT_MODE" = observe ]; then

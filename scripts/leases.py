@@ -1485,6 +1485,7 @@ def blocking_waiter(
     repo: str = "",
     since: Any = 0,
     vm_slot_cap: int = 0,
+    fair_share_hold: str = "",
 ) -> dict[str, Any] | None:
     """The highest-ranked waiter this grant would displace, or None.
 
@@ -1493,9 +1494,11 @@ def blocking_waiter(
     ranked: it is one volume-wide axis both leases are admitted against anyway.
     With fair share on, a starved waiter of another repository is checked
     first (fair_share_blocker), and a starved grant is not ranked below
-    another repository's waiter by priority alone.
+    another repository's waiter by priority alone. A grant that holds the
+    queue head (`fair_share_hold`: merge-group or short-job demand) skips the
+    fair-share check; priority ranking is unchanged.
     """
-    if fair_share.enabled(cfg):
+    if fair_share.enabled(cfg) and not fair_share_hold:
         blocker = fair_share_blocker(
             cfg, waiters, before, after, repo=repo, since=since,
             self_waiter_id=self_waiter_id, vm_slot_cap=vm_slot_cap,
@@ -1564,6 +1567,7 @@ def rank_check(
     repo: str = "",
     since: Any = 0,
     vm_slot_cap: int = 0,
+    fair_share_hold: str = "",
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Called under the store lock. Prunes expired waiters; returns the blocker."""
     if not waiters_enabled(cfg) or not is_vm_kind(kind):
@@ -1574,7 +1578,7 @@ def rank_check(
         write_waiters(store_dir, live)
     return blocking_waiter(
         cfg, live, before, after, priority, waiter_id,
-        repo=repo, since=since, vm_slot_cap=vm_slot_cap,
+        repo=repo, since=since, vm_slot_cap=vm_slot_cap, fair_share_hold=fair_share_hold,
     ), problems
 
 
@@ -2101,6 +2105,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 repo=fair_repo,
                 since=fair_since,
                 vm_slot_cap=int(getattr(args, "vm_slot_cap", 0) or 0),
+                fair_share_hold=str(getattr(args, "fair_share_hold", "") or ""),
             )
             problems.extend(waiter_problems)
             if blocker is not None:

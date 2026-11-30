@@ -582,5 +582,218 @@ class ShippedProfileTests(unittest.TestCase):
             self.assertEqual(fleet.load(bad_path)["leases"]["fair_share_after_secs"], 0)
 
 
+def _iso(delta_secs: int = 0) -> str:
+    import datetime as dt
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=delta_secs)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _detail(classes: dict, written: str = "") -> dict:
+    return {"schema": 1, "written_at": written or _iso(), "witness_only": True,
+            "classes": classes}
+
+
+MERGE_GROUP_QUEUED = {"merge_group": {"count": 1, "oldest_created_at": _iso(-1500)}}
+PR_QUEUED = {"pull_request": {"count": 2, "oldest_created_at": _iso(-3600)}}
+SHORT_QUEUED = {"pull_request": {
+    "count": 1, "oldest_created_at": _iso(-600),
+    "short": {"count": 1, "oldest_created_at": _iso(-600), "name": "sterile-consumer"}}}
+
+
+class QueueHeadHoldTests(FairShareCase):
+    """Vellum, 2026-11-30 08:20-08:45Z: a 1.5-minute merge-group
+    sterile-consumer job queued 25 minutes while Vellum's lane logged
+    fair_share_yield to Forge. A lane holding merge-group or short-job demand
+    keeps its turn; pull-request demand still yields."""
+
+    def hold_fit(self, hold: str = "") -> tuple[int, dict]:
+        args = ["--cores", "4", "--priority", "vm", "--repo", VELLUM, *self.common(),
+                "--vm-slot-cap", "2"]
+        if hold:
+            args += ["--fair-share-hold", hold]
+        return self.run_json(LEASE_FIT, *args)
+
+    def hold_acquire(self, lease_id: str, hold: str = "") -> tuple[int, dict]:
+        args = ["acquire", "--id", lease_id, "--cores", "4", "--priority", "vm",
+                "--kind", VM_KIND, "--pid", str(os.getpid()), "--disk-path", str(self.disk),
+                "--repo", VELLUM, "--demand-since", "0", "--vm-slot-cap", "2"]
+        if hold:
+            args += ["--fair-share-hold", hold]
+        return self.leases(*args)
+
+    def forge_starved_for_the_last_slot(self) -> None:
+        """One VM slot left of two, and Forge's lane starved for it."""
+        self.knobs(fair=AFTER)
+        self.assertEqual(self.vm("vm-pulp-a", "110", PULP, cores=4)[0], 0)
+        self.assertEqual(self.wait("waiter-forge", "vm", "Generous-Corp/forge",
+                                   self.now - 4 * 3600, cores=4)[0], 0)
+
+    def test_lease_fit_skips_the_yield_for_the_queue_head(self) -> None:
+        self.forge_starved_for_the_last_slot()
+        rc, body = self.hold_fit()
+        self.assertEqual((rc, body["verdict"]), (5, "yield"), body)
+        for reason in fair_share.HOLD_REASONS:
+            rc, body = self.hold_fit(reason)
+            self.assertEqual((rc, body["verdict"]), (0, "fits_now"), body)
+            self.assertNotIn("yield_to", body)
+            skipped = body["fair_share_yield_skipped"]
+            self.assertEqual(skipped["reason"], reason)
+            self.assertEqual(skipped["yield_to"]["repo"], "Generous-Corp/forge")
+
+    def test_acquire_grants_the_queue_head_and_defers_pr_work(self) -> None:
+        self.forge_starved_for_the_last_slot()
+        rc, body = self.hold_acquire("vm-vellum-pr")
+        self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
+        rc, body = self.hold_acquire("vm-vellum-mg", "merge_group_demand")
+        self.assertEqual(rc, 0, body)
+        # Release and slot ranking are unchanged: the lease keeps its priority.
+        self.assertEqual(body["lease"]["priority"], 60)
+
+    def test_hold_reason_reads_the_event_class_and_short_rows(self) -> None:
+        self.assertEqual(fair_share.hold_reason([_detail(MERGE_GROUP_QUEUED)]),
+                         "merge_group_demand")
+        self.assertEqual(fair_share.hold_reason([_detail(PR_QUEUED)]), "")
+        self.assertEqual(fair_share.hold_reason([_detail(SHORT_QUEUED)]), "short_job_demand")
+        self.assertEqual(fair_share.hold_reason([_detail(PR_QUEUED), _detail(MERGE_GROUP_QUEUED)]),
+                         "merge_group_demand")
+        emptied = {"merge_group": {"count": 0, "oldest_created_at": None}}
+        self.assertEqual(fair_share.hold_reason([_detail(emptied)]), "")
+        self.assertIsNone(fair_share.hold_reason([None]))
+        self.assertIsNone(fair_share.hold_reason([]))
+
+    def test_the_profile_knob_defaults_on_and_turns_off(self) -> None:
+        import host_profile
+        env = {k: v for k, v in os.environ.items() if k != "TARTCI_FAIR_SHARE_HOLD_QUEUE_HEAD"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(host_profile.lease_policy_settings(str(self.profile))
+                            ["fair_share_hold_queue_head"])
+            self.profile.write_text(self.profile.read_text()
+                                    + "fair_share_hold_queue_head = false\n")
+            self.assertFalse(host_profile.lease_policy_settings(str(self.profile))
+                             ["fair_share_hold_queue_head"])
+        env["TARTCI_FAIR_SHARE_HOLD_QUEUE_HEAD"] = "1"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(host_profile.lease_policy_settings(str(self.profile))
+                            ["fair_share_hold_queue_head"])
+
+    def test_the_v2_scanner_counts_short_jobs(self) -> None:
+        import assignment_scan
+        argv = ["assignment_scan.py", "--repo", VELLUM, "--workflow", "Locked macOS GPU proof",
+                "--labels", "self-hosted,vellum-sterile-consumer",
+                "--require-label", "vellum-sterile-consumer", "--lane-id", "l",
+                "--generation", "g"]
+        env = dict(os.environ, TARTCI_SHORT_JOBS="Locked macOS GPU proof|sterile-consumer")
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env, clear=True):
+            scanner = assignment_scan.AssignmentScanner(assignment_scan.parse_args())
+        scanner.detail.add({"id": 7, "event": "merge_group", "name": "Locked macOS GPU proof"},
+                           {"id": 8, "name": "sterile-consumer", "created_at": _iso(-60)})
+        short = scanner.detail.as_dict()["classes"]["merge_group"]["short"]
+        self.assertEqual(short["count"], 1)
+
+
+class ShellQueueHeadHoldTests(unittest.TestCase):
+    """The lane's gate reads its own slot-demand detail files and passes
+    --fair-share-hold; lease_fit is stubbed with the semantics tested above."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def write(self, tier: str, classes: dict, written: str = "") -> None:
+        (self.tmp / f"lane.slot-demand.{tier}.json").write_text(
+            json.dumps(_detail(classes, written)))
+
+    def gate(self, *, hold: str = "True", body: str = "", env: str = "") -> subprocess.CompletedProcess:
+        script = (
+            "set -euo pipefail\n"
+            f"TARTCI_ROOT={ROOT}\nREPO={VELLUM}\nSTATE_DIR={self.tmp}\nRUNNER_NAME=lane\n"
+            + env +
+            "note(){ echo \"NOTE $*\"; }\nevent(){ echo \"EVENT $*\"; }\n"
+            "heartbeat(){ echo \"HEARTBEAT $*\"; }\n"
+            f"source {VM_LEASE_LIB}\nsource {LEASE_FIT_LIB}\n"
+            "tartci_profile_value(){ case \"$1\" in fair_share_after_secs) echo 1800;; "
+            f"fair_share_hold_queue_head) echo {hold};; *) echo False;; esac; }}\n"
+            "tartci_vm_leases_enabled(){ return 0; }\n"
+            # lease_fit.py's answer: a starved Forge lane wants this slot.
+            "tartci_lease_fit_probe(){\n"
+            "  if tartci_fair_share_hold_args | grep -q -- --fair-share-hold; then\n"
+            "    echo '{\"requested_cores\":4,\"fair_share_yield_skipped\":{\"reason\":\"'"
+            "\"$(tartci_fair_share_hold_reason)\"'\",\"yield_to\":{\"lane\":\"studio-forge-gate\","
+            "\"repo\":\"Generous-Corp/forge\"}}}'; return 0\n"
+            "  fi\n"
+            "  echo '{\"requested_cores\":4,\"yield_to\":{\"lane\":\"studio-forge-gate\","
+            "\"repo\":\"Generous-Corp/forge\"}}'; return 5\n"
+            "}\n"
+            + body +
+            'echo "reason=$(tartci_fair_share_hold_reason)"\n'
+            "tartci_lease_fit_gate && echo GO || echo WAIT\n"
+            "tartci_lease_fit_gate && echo GO || echo WAIT\n"
+        )
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+    def test_merge_group_demand_does_not_yield(self) -> None:
+        self.write("vellum-build-macos", PR_QUEUED)
+        self.write("vellum-build-macos-merge-group", MERGE_GROUP_QUEUED)
+        proc = self.gate()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("reason=merge_group_demand", proc.stdout)
+        self.assertEqual(proc.stdout.count("GO"), 2, proc.stdout)
+        self.assertNotIn("EVENT fair_share_yield ", proc.stdout)
+        # Logged once, not once per poll.
+        self.assertEqual(proc.stdout.count("EVENT fair_share_yield_skipped"), 1, proc.stdout)
+        self.assertIn("EVENT fair_share_yield_skipped reason=merge_group_demand "
+                      "yield_to=studio-forge-gate repo=Generous-Corp/forge", proc.stdout)
+
+    def test_pull_request_demand_still_yields(self) -> None:
+        self.write("vellum-build-macos", PR_QUEUED)
+        proc = self.gate()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("reason=none", proc.stdout)
+        self.assertEqual(proc.stdout.count("WAIT"), 2, proc.stdout)
+        self.assertIn("EVENT fair_share_yield cores=4", proc.stdout)
+        self.assertIn("yield_to=studio-forge-gate repo=Generous-Corp/forge", proc.stdout)
+        self.assertNotIn("fair_share_yield_skipped", proc.stdout)
+
+    def test_a_queued_short_job_does_not_yield(self) -> None:
+        self.write("vellum-sterile-consumer", SHORT_QUEUED)
+        proc = self.gate()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("reason=short_job_demand", proc.stdout)
+        self.assertEqual(proc.stdout.count("GO"), 2, proc.stdout)
+        self.assertIn("EVENT fair_share_yield_skipped reason=short_job_demand", proc.stdout)
+
+    def test_the_off_switch_restores_the_yield(self) -> None:
+        self.write("vellum-build-macos-merge-group", MERGE_GROUP_QUEUED)
+        on = self.gate()
+        self.assertEqual(on.stdout.count("GO"), 2, on.stdout)
+        self.assertIn("fair_share_yield_skipped", on.stdout)
+        off = self.gate(hold="False")
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertIn("reason=\n", off.stdout)
+        self.assertEqual(off.stdout.count("WAIT"), 2, off.stdout)
+        self.assertIn("EVENT fair_share_yield cores=4", off.stdout)
+        self.assertNotIn("fair_share_yield_skipped", off.stdout)
+
+    def test_a_stale_lane_scans_once_before_yielding(self) -> None:
+        """It just finished a proof, so its last detail file is old."""
+        self.write("vellum-build-macos-merge-group", MERGE_GROUP_QUEUED, written=_iso(-1800))
+        fresh = json.dumps(_detail(MERGE_GROUP_QUEUED))
+        body = (
+            "tartci_heartbeat_keepalive_start(){ :; }\ntartci_heartbeat_keepalive_stop(){ :; }\n"
+            "fair_share_detail_file(){ :; }\nFAIR_SHARE_HOLD_PROBE_AT=0\n"
+            f"select_work(){{ echo SCAN >&2; printf '%s' '{fresh}' > "
+            f"{self.tmp}/lane.slot-demand.vellum-build-macos-merge-group.json; "
+            "echo '1|self-hosted,vellum-build-macos-merge-group|1'; }\n"
+            + runner_function("fair_share_hold_probe") + "\n"
+        )
+        proc = self.gate(body=body)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("reason=unknown", proc.stdout)
+        self.assertEqual(proc.stderr.count("SCAN"), 1, proc.stderr)
+        self.assertIn("EVENT fair_share_hold_probe queued=1", proc.stdout)
+        self.assertEqual(proc.stdout.count("GO"), 2, proc.stdout)
+        self.assertIn("fair_share_yield_skipped reason=merge_group_demand", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

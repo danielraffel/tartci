@@ -72,6 +72,9 @@ LEASES_KEYS = {
     "slot_priority_release_first",
     # Rank a starved VM lane ahead of other repositories (scripts/fair_share.py).
     "fair_share_after_secs",
+    # Fair share never takes the turn of a lane holding merge-group or
+    # short-job demand (default true; false restores the old yield).
+    "fair_share_hold_queue_head",
     # A non-gate guest taking the last slot may use the gate reserve (leases.py).
     "vm_slot_lending",
     # Starvation bound of slot priority's short-job-first rule.
@@ -859,6 +862,8 @@ def load(path: Path) -> dict:
         fair = lease_policy.get("fair_share_after_secs", 0)
         if type(fair) is not int or not (fair == 0 or 300 <= fair <= 14400):
             fail("leases.fair_share_after_secs must be 0 or an integer from 300 to 14400")
+        if type(lease_policy.get("fair_share_hold_queue_head", True)) is not bool:
+            fail("leases.fair_share_hold_queue_head must be a boolean")
         passes = lease_policy.get("short_job_first_max_passes", 1)
         if type(passes) is not int or not 1 <= passes <= 10:
             fail("leases.short_job_first_max_passes must be an integer from 1 to 10")
