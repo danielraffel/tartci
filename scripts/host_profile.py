@@ -633,6 +633,9 @@ SLOT_PRIORITY_DEFAULT_PROMOTE_AFTER_SECS = 2700
 # `fair_share_after_secs` (scripts/fair_share.py): a VM lane that has had work
 # it could not place for this long is ranked ahead of other repositories on the
 # host. 0 (the default) is off. TARTCI_FAIR_SHARE_AFTER_SECS overrides the file.
+# `fair_share_hold_queue_head` (default true): a lane whose own queue holds
+# merge-group or short-job demand never yields its turn under fair share.
+# TARTCI_FAIR_SHARE_HOLD_QUEUE_HEAD (0/1) overrides the file.
 # `short_job_first_max_passes` (default 1) and `short_job_first_max_pass_secs`
 # (default 600): the starvation bound of slot priority's short-job-first rule
 # (scripts/slot_priority.py). A waiting lane is passed over by a short job at
@@ -718,6 +721,11 @@ def lease_policy_settings(fleet_profile: str | None = None) -> dict[str, Any]:
     raw = os.environ.get("TARTCI_FAIR_SHARE_AFTER_SECS")
     if raw is not None and raw.strip().isdigit():
         fair = int(raw.strip())
+    hold = table.get("fair_share_hold_queue_head")
+    hold = hold if type(hold) is bool else True
+    raw = os.environ.get("TARTCI_FAIR_SHARE_HOLD_QUEUE_HEAD")
+    if raw is not None and raw.strip() in ("0", "1"):
+        hold = raw.strip() == "1"
     max_passes = table.get("short_job_first_max_passes")
     if type(max_passes) is not int or max_passes < 0:
         max_passes = SHORT_JOB_FIRST_DEFAULT_MAX_PASSES
@@ -733,6 +741,7 @@ def lease_policy_settings(fleet_profile: str | None = None) -> dict[str, Any]:
         "slot_priority_promote_after_secs": promote,
         "slot_priority_release_first": release_first,
         "fair_share_after_secs": fair,
+        "fair_share_hold_queue_head": hold,
         "short_job_first_max_passes": max_passes,
         "short_job_first_max_pass_secs": max_pass_secs,
     }

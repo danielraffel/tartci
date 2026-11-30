@@ -768,6 +768,10 @@ class InstallMacosFleetTests(unittest.TestCase):
         old = time.time() - 3 * 86400
         os.utime(transcript, (old, old))
         env = self.env.copy()
+        # Run from an agent session the script refuses a reap before the prompt
+        # this test expects (test_agent_hygiene.py scrubs the same markers).
+        for agent_marker in ("CLAUDECODE", "CODEX_SANDBOX", "CODEX_HOME_SESSION"):
+            env.pop(agent_marker, None)
         env.update(AH_PS_SNAPSHOT_FILE=str(snapshot), AH_TRANSCRIPT_DIRS=str(transcripts),
                    AH_STALE_DAYS="2", AH_PROC_PCT="1000", AH_SWAP_PCT="1000")
         code, output = self.run_agent_wrapper_tty(wrapper, env)

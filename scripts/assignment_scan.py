@@ -65,7 +65,7 @@ from pathlib import Path
 from typing import Any
 
 from bounded_subprocess import ObservationError, run_bounded
-from slot_demand import DemandDetail
+from slot_demand import DemandDetail, parse_short_jobs
 import queue_head_inversion
 from observation_lock import FairObservationLock, ObservationBackoff, ObservationTimeout, timed_out
 from gh_identity import (
@@ -480,7 +480,12 @@ class AssignmentScanner:
         # Event class and age of the jobs this scan counted, for slot priority.
         # Only the witness when the scan stops at one, so its age is a lower
         # bound on the class's oldest queued job.
-        self.detail = DemandDetail(witness_only=not args.exhaustive_count)
+        # A lane's declared short jobs get a per-class `short` row, which
+        # fair share reads (scripts/fair_share.py hold_reason).
+        self.detail = DemandDetail(
+            witness_only=not args.exhaustive_count,
+            short_jobs=parse_short_jobs(getattr(args, "short_jobs", "")),
+        )
         # Measured by the preflight and carried into every failure, so a
         # refusal names which credential hit which ceiling.
         self.identity: GitHubIdentity | None = None
@@ -1155,6 +1160,12 @@ def parse_args() -> argparse.Namespace:
         "--detail-file",
         help="also write the counted jobs' event classes and oldest created_at here "
         "(scripts/slot_demand.py); makes no extra API call",
+    )
+    parser.add_argument(
+        "--short-jobs",
+        default=os.environ.get("TARTCI_SHORT_JOBS", ""),
+        help="`workflow|job` lines naming the lane's short jobs; the detail file "
+        "then counts them per class",
     )
     parser.add_argument(
         "--exhaustive-count",

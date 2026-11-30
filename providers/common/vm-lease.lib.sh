@@ -767,6 +767,50 @@ tartci_fair_share_args(){
   printf '%s\n' --repo "$REPO" --demand-since "$TARTCI_FAIR_DEMAND_SINCE"
 }
 
+# Fair share never takes the turn of a lane whose own queue holds the queue
+# head: a merge_group job, or one of its configured short jobs of any class
+# (scripts/fair_share.py hold_reason). Read from the slot-demand detail files
+# this lane's scans already wrote; no GitHub call. `[leases]
+# fair_share_hold_queue_head = false` or TARTCI_FAIR_SHARE_HOLD_QUEUE_HEAD=0
+# restores the old yield.
+_tartci_fair_share_hold_knob=""
+
+tartci_fair_share_hold_enabled(){
+  tartci_fair_share_enabled || return 1
+  if [ -z "$_tartci_fair_share_hold_knob" ]; then
+    _tartci_fair_share_hold_knob="$(tartci_profile_value fair_share_hold_queue_head 2>/dev/null)" \
+      || _tartci_fair_share_hold_knob=True
+    case "$_tartci_fair_share_hold_knob" in True|False) ;; *) _tartci_fair_share_hold_knob=True ;; esac
+  fi
+  [ "$_tartci_fair_share_hold_knob" = True ]
+}
+
+# Prints merge_group_demand, short_job_demand, none, or unknown (no fresh
+# detail file: the lane has not looked recently). Prints nothing when off.
+tartci_fair_share_hold_reason(){
+  local files=() file reason
+  tartci_fair_share_hold_enabled || return 0
+  [ -n "${STATE_DIR:-}" ] && [ -n "${RUNNER_NAME:-}" ] || { printf 'unknown\n'; return 0; }
+  for file in "$STATE_DIR/$RUNNER_NAME".slot-demand.*.json; do
+    [ -f "$file" ] && files+=("$file")
+  done
+  [ "${#files[@]}" -gt 0 ] || { printf 'unknown\n'; return 0; }
+  reason="$(python3 "$TARTCI_ROOT/scripts/fair_share.py" hold-reason ${files[@]+"${files[@]}"} 2>/dev/null)" \
+    || reason=unknown
+  case "$reason" in merge_group_demand|short_job_demand|none) ;; *) reason=unknown ;; esac
+  printf '%s\n' "$reason"
+}
+
+# `--fair-share-hold <reason>`, one word per line, when this lane holds the
+# queue head; nothing otherwise (lease_fit.py and leases.py acquire).
+tartci_fair_share_hold_args(){
+  local reason
+  reason="$(tartci_fair_share_hold_reason)"
+  case "$reason" in
+    merge_group_demand|short_job_demand) printf '%s\n' --fair-share-hold "$reason" ;;
+  esac
+}
+
 # A starved lane that could not place its work this poll keeps its waiter
 # registered (and refreshed), whatever stopped it: the slot cap, the lease
 # budget or a deferral. $1 lane id, $2 kind, $3 provider for the VM size.
@@ -957,6 +1001,11 @@ tartci_acquire_vm_lease(){
   done < <(tartci_fair_share_args)
   if [ "${#fair_args[@]}" -gt 0 ] && declare -F tartci_effective_cap >/dev/null; then
     fair_args+=(--vm-slot-cap "$(tartci_effective_cap)")
+  fi
+  if [ "${#fair_args[@]}" -gt 0 ]; then
+    while IFS= read -r fair_arg; do
+      [ -z "$fair_arg" ] || fair_args+=("$fair_arg")
+    done < <(tartci_fair_share_hold_args)
   fi
   out="$(_tartci_vm_lease_acquire_call)" || rc=$?
   if [ "$rc" -ne 0 ]; then
