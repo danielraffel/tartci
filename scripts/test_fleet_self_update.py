@@ -666,6 +666,7 @@ class Base(unittest.TestCase):
     # acknowledged; LauncherConsentTests exercises the consent gate itself.
     consent_gate = False
     scan_args_stubbed = True
+    lane_start_stubbed = True
 
     def setUp(self) -> None:
         self.td = tempfile.TemporaryDirectory()
@@ -682,6 +683,13 @@ class Base(unittest.TestCase):
                                           return_value=su.ScanArgs([], "stubbed: every lane's scan parses"))
             scan_args.start()
             self.addCleanup(scan_args.stop)
+        # Each lane's start-up event is read from its events.jsonl;
+        # LaneStartVerifyTests exercises it, the rest take it as logged.
+        if self.lane_start_stubbed:
+            started = mock.patch.object(su, "lane_start_problems",
+                                        return_value=([], "stubbed: every lane started"))
+            started.start()
+            self.addCleanup(started.stop)
         # Starvation opens and closes a GitHub issue through host_off; record,
         # never call ghapp.
         import host_off
@@ -7810,6 +7818,109 @@ class ScanArgsVerifyTests(Base):
         step = self.verify_steps()
         self.assertFalse(step["ok"])
         self.assertIn("did not run to an answer (exit 1)", step["detail"])
+
+
+class LaneStartVerifyTests(Base):
+    """Verify fails for a lane that never logs a start-up event.
+
+    2026-11-29: m3's vellum-gate-pr lane exited 1 about 1,800 times in 8 h and
+    self-update's verify passed; 2026-09-13: 3,684 launches in 6 h.
+    """
+
+    lane_start_stubbed = False
+    SINCE = 1_000.0
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = Path(self.td.name) / "support"
+        runner = self.root / "providers" / "tart-macos" / "runner.sh"
+        runner.parent.mkdir(parents=True)
+        runner.write_text('event supervisor_start "pid=$$"\n')
+        receipt = json.loads(self.cfg.install_receipt.read_text())
+        receipt["support"]["root"] = str(self.root)
+        self.cfg.install_receipt.write_text(json.dumps(receipt))
+        self.logs = {"lane-a": Path(self.td.name) / "a.jsonl", "lane-b": Path(self.td.name) / "b.jsonl"}
+        wait = mock.patch.object(su, "LANE_START_WAIT_SECONDS", 0)
+        wait.start()
+        self.addCleanup(wait.stop)
+        rendered = self.cfg.state_dir / "verify-start-render"
+
+        def run_twice(sys_, argv, **kw):
+            rendered.mkdir(parents=True, exist_ok=True)
+            for lane, log in self.logs.items():
+                (rendered / f"{lane}.plist").write_bytes(plistlib.dumps(
+                    {"Label": lane, "EnvironmentVariables": {
+                        "TARTCI_QUEUE_LANE_ID": lane, "TARTCI_EVENT_LOG": str(log)}}))
+            return su.Result(0, "", "")
+        patch = mock.patch.object(su, "_run_twice", run_twice)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def log(self, lane: str, event: str, ts: str) -> None:
+        with self.logs[lane].open("a") as handle:
+            handle.write(json.dumps({"ts": ts, "event": event, "runner": lane}) + "\n")
+
+    def test_a_lane_that_never_logs_a_startup_event_fails_naming_it(self) -> None:
+        self.log("lane-a", "supervisor_start", "1970-01-01T00:20:00Z")
+        problems, _ = su.lane_start_problems(self.cfg, self.sys, self.SINCE)
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("lane lane-b", problems[0])
+        self.assertNotIn("lane-a", problems[0])
+
+    def test_every_lane_logging_a_startup_event_passes(self) -> None:
+        self.log("lane-a", "supervisor_start", "1970-01-01T00:20:00Z")
+        self.log("lane-b", "supervisor_handoff_wait", "1970-01-01T00:20:01Z")
+        problems, note = su.lane_start_problems(self.cfg, self.sys, self.SINCE)
+        self.assertEqual([], problems)
+        self.assertIn("2 of 2", note)
+
+    def test_a_startup_event_from_before_the_install_does_not_count(self) -> None:
+        for lane in self.logs:
+            self.log(lane, "supervisor_start", "1970-01-01T00:01:00Z")
+        problems, _ = su.lane_start_problems(self.cfg, self.sys, self.SINCE)
+        self.assertEqual(2, len(problems))
+
+    def test_a_generation_that_writes_no_startup_event_is_not_checked(self) -> None:
+        (self.root / "providers/tart-macos/runner.sh").write_text("# an older generation\n")
+        problems, note = su.lane_start_problems(self.cfg, self.sys, self.SINCE)
+        self.assertEqual([], problems)
+        self.assertIn("not checked", note)
+
+    def test_verify_raises_failed_naming_the_lane_so_the_rollback_runs(self) -> None:
+        self.log("lane-a", "supervisor_start", "1970-01-01T00:20:00Z")
+        receipt = su.Receipt(self.cfg, self.sys, INSTALLED, "verify")
+        with mock.patch.object(su, "scan_arg_problems", return_value=su.ScanArgs([], "ok")):
+            with self.assertRaises(su.Failed) as caught:
+                su.verify(self.cfg, self.sys, INSTALLED, receipt, lane_start_since=self.SINCE)
+        self.assertIn("lane lane-b", str(caught.exception))
+        step = next(s for s in receipt.value["steps"] if s["step"] == "lane-start")
+        self.assertFalse(step["ok"])
+
+    def test_verify_without_a_since_does_not_check_startup(self) -> None:
+        # A rollback verifies the previous generation, which may not write it.
+        receipt = su.Receipt(self.cfg, self.sys, INSTALLED, "verify")
+        with mock.patch.object(su, "scan_arg_problems", return_value=su.ScanArgs([], "ok")):
+            su.verify(self.cfg, self.sys, INSTALLED, receipt)
+        self.assertFalse([s for s in receipt.value["steps"] if s["step"] == "lane-start"])
+
+
+class LaneStartRollbackTests(Base):
+    """A lane that never starts up after the install rolls the host back."""
+
+    def test_a_lane_that_never_starts_rolls_back_to_the_previous_generation(self) -> None:
+        def problems(cfg, sys_, since):
+            if sys_.running() == INSTALLED:
+                return [], "the previous generation is not checked"
+            return ["lane m3-vellum-gate-pr wrote no start-up event after the install"], ""
+        with mock.patch.object(su, "lane_start_problems", problems):
+            self.assertEqual(self.apply(), su.EXIT_FAILED)
+        last = self.last()
+        self.assertEqual(last["status"], "rolled_back", last)
+        self.assertIn("m3-vellum-gate-pr", last["error"])
+        self.assertEqual(self.sys.running(), INSTALLED)
+
+    def test_control_every_lane_starts_and_the_update_succeeds(self) -> None:
+        self.assertUpdated(self.apply())
 
 
 class ScanArgsRollbackTests(Base):

@@ -3944,6 +3944,9 @@ if [ "$LOOP" = 1 ]; then
   BLIND_ESCALATION_FILE="$STATE_DIR/$RUNNER_NAME.scan-blind-escalated"
   # Starts launchd timer jobs if launchd stops starting them (interval-guard.lib.sh).
   tartci_interval_guard_start
+  # The proof that this lane's loop started: self-update verify and the
+  # watchdog's crash-loop signature (lane_crash_loop.py) read it.
+  event supervisor_start "pid=$$ runner=$RUNNER_NAME"
   tartci_lane_claim
   heartbeat loop
   while true; do

@@ -1759,6 +1759,29 @@ def lane_handoff_pass(status_only: bool = False, now: float | None = None) -> st
     return None
 
 
+def lane_crash_loop_pass(launch_agents_dir: str, status_only: bool = False,
+                         now: float | None = None) -> str | None:
+    """Report a lane whose launchd `runs` count jumped with no start-up event
+    (scripts/lane_crash_loop.py). Report only: it never stops a lane. The
+    attestation's launch rate covers persistent Actions runners; this covers
+    tartci lanes, which it does not. Never raises.
+    """
+    try:
+        import lane_crash_loop  # noqa: PLC0415 - sibling module
+        now = utcnow() if now is None else now
+        out = lane_crash_loop.alert_pass(now, launch_agents_dir=launch_agents_dir,
+                                         save=not status_only)
+    except Exception as exc:  # noqa: BLE001 - the heal pass must go on
+        return (f"{_iso(utcnow())} launchd-watchdog: WARN lane-crash-loop check FAILED "
+                f"({type(exc).__name__}: {exc}); a crash-looping lane would not be reported")
+    if out["found"]:
+        lanes = ", ".join(f"{i['lane']} ({i['runs_delta']} launches in {i['window_s'] // 60} "
+                          f"min, last exit {i['last_exit_code']})" for i in out["found"])
+        return (f"{_iso(now)} launchd-watchdog: WARN lane crash loop, no start-up event: "
+                f"{lanes} (report only)")
+    return None
+
+
 def debug_hold_pass() -> str | None:
     """Expire failed gate VMs kept for debugging (scripts/debug_hold.py): stop
     an inspection left running, delete at TTL or once their PR is merged or
@@ -2355,6 +2378,10 @@ def main(argv: list[str] | None = None) -> int:
     handoff_line = lane_handoff_pass(status_only=args.status or args.dry_run)
     if handoff_line:
         print(handoff_line)
+    crash_loop_line = lane_crash_loop_pass(args.launch_agents_dir,
+                                           status_only=args.status or args.dry_run)
+    if crash_loop_line:
+        print(crash_loop_line)
 
     agents = discover_agents(args.launch_agents_dir)
     participating = pool_participating(args.participation_file)
