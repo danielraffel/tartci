@@ -48,6 +48,32 @@ class WheelhouseReadyTests(unittest.TestCase):
         self.assertFalse(self._ready("relative/wheelhouse"))
         self.assertFalse(self._ready(""))
 
+    def test_a_linked_or_dotted_path_is_not_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            (real / "x-1-py3-none-any.whl").write_bytes(b"x")
+            link = Path(tmp) / "link"
+            link.symlink_to(real)
+            self.assertTrue(self._ready(str(real)))  # control: same bytes, real path
+            self.assertFalse(self._ready(str(link)))
+            self.assertFalse(self._ready(str(link) + "/"))
+            self.assertFalse(self._ready(f"{tmp}/other/../real"))
+            self.assertFalse(self._ready(f"{tmp}/./real"))
+
+    def test_a_linked_or_dotted_path_is_not_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            (real / "x-1-py3-none-any.whl").write_bytes(b"x")
+            link = Path(tmp) / "link"
+            link.symlink_to(real)
+            self.assertTrue(self._ready(str(real)))  # control: same bytes, real path
+            self.assertFalse(self._ready(str(link)))
+            self.assertFalse(self._ready(str(link) + "/"))
+            self.assertFalse(self._ready(f"{tmp}/other/../real"))
+            self.assertFalse(self._ready(f"{tmp}/./real"))
+
 
 class WheelhouseSyncTests(unittest.TestCase):
     """Drive the sync script with a stub interpreter standing in for pip."""

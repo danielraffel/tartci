@@ -84,6 +84,7 @@ import gate_ccache_trim
 import scratch_dirs
 import state_retention
 import tmp_checkouts
+import never_index
 import worktree_outputs
 
 try:
@@ -1643,6 +1644,9 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
         worktree = worktree_outputs.run(fix=args.fix,
                                         profile=pulp_reapers.default_profile_path())
     receipt["worktree_outputs"] = worktree
+    # Worktree roots stay out of Spotlight, as VM stores do (never_index.py).
+    receipt["never_index"] = never_index.run(
+        fix=args.fix, profile=pulp_reapers.default_profile_path())
     # Gate ccache entries unused for N days (gate_ccache_trim.py for the
     # gates): only with no VM running or leased, under the guard's lock.
     progress.emit("gate ccache: checking the fleet profile", force=True)

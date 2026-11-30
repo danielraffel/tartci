@@ -23,6 +23,13 @@ pip_wheelhouse_ready(){
   case "$dir" in
     *:*|*$'\n'*|*$'\r'*) return 1;;
   esac
+  # Host-directory policy (Orchard's HostDirPolicy): a shared path is named
+  # exactly. No `.` or `..` component, and the directory itself is not a link
+  # that would share whatever it points at.
+  case "/$dir/" in
+    */../*|*/./*) return 1;;
+  esac
+  [ ! -L "${dir%/}" ] || return 1
   [ -d "$dir" ] || return 1
   for wheel in "$dir"/*.whl; do
     [ -f "$wheel" ] && return 0
