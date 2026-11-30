@@ -299,7 +299,9 @@ ccache_write_isolation = true
 # lane fit only the 6-core non-gate budget, which any agent build took: a slot
 # sat free with Vellum queued for 275 min a day. Stop rule: any Pulp gate-lane
 # core-lease denial, or Pulp merge_group wait p90 above 30 min (19.8 before).
-# Rollback: supervisors = 1 and priority = "vm".
+# Rollback: supervisors = 1 and priority = "vm", and add the slot-2 LaunchAgent
+# label (the lane label plus ".slot2") to this lane's replaces_launchd_labels so
+# self-update retires it, then refresh the advertised-label digest.
 supervisors = 2
 min_queued_age_seconds = 0
 # Vellum's merge-group sterile job appears only when its GPU job ends, long
