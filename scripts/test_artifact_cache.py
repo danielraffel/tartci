@@ -69,6 +69,36 @@ class ReadyTests(unittest.TestCase):
         self.assertFalse(self._ready("relative/cache"))
         self.assertFalse(self._ready(""))
 
+    def test_a_linked_or_dotted_path_is_not_ready(self) -> None:
+        # HostDirPolicy: the shared path is named exactly, never through a
+        # link or a `..` component.
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            (real / "sha256").mkdir(parents=True)
+            (real / "sha256" / ("0" * 64)).write_bytes(b"x")
+            link = Path(tmp) / "link"
+            link.symlink_to(real)
+            self.assertTrue(self._ready(str(real)))  # control: same bytes, real path
+            self.assertFalse(self._ready(str(link)))
+            self.assertFalse(self._ready(str(link) + "/"))
+            self.assertFalse(self._ready(f"{tmp}/other/../real"))
+            self.assertFalse(self._ready(f"{tmp}/./real"))
+
+    def test_a_linked_or_dotted_path_is_not_ready(self) -> None:
+        # HostDirPolicy: the shared path is named exactly, never through a
+        # link or a `..` component.
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            (real / "sha256").mkdir(parents=True)
+            (real / "sha256" / ("0" * 64)).write_bytes(b"x")
+            link = Path(tmp) / "link"
+            link.symlink_to(real)
+            self.assertTrue(self._ready(str(real)))  # control: same bytes, real path
+            self.assertFalse(self._ready(str(link)))
+            self.assertFalse(self._ready(str(link) + "/"))
+            self.assertFalse(self._ready(f"{tmp}/other/../real"))
+            self.assertFalse(self._ready(f"{tmp}/./real"))
+
 
 class AddTests(unittest.TestCase):
     """`add` stores verified bytes under their digest, through a stub curl."""

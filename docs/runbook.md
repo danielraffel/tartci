@@ -86,8 +86,17 @@ budgets; pin only if you disagree (see "Onboarding a new host").
    label scheme (`<repo>-build` + a host-pin `<repo>-build-<tag>`); install them
    as launchd agents (or `tartci serve <os>`). GitHub then routes matching jobs
    here whenever this host is idle.
-5. **Join the pool.** `tartci pool on` (or the GUI "All lanes" toggle).
-   `tartci pool status` confirms the runners are loaded and participating.
+5. **Join the pool.** `tartci setup` left this host **paused** (pool state
+   `draining`, participation 0): a host with no prior pool state admits nothing
+   until you say so (the idea is Orchard's `--workers-start-paused`). Check
+   `tartci doctor` and `tartci pool status`, then admit work with
+   **`tartci pool undrain`**. A host that already has pool state (serving,
+   drained or opted out) is never changed by `tartci setup`. `tartci pool on`
+   (or the GUI "All lanes" toggle) also works once the fleet receipt exists.
+   The first job a new host serves is its canary: watch it
+   (`tartci pool status --usage`), and `tartci pool drain` puts the host back
+   to paused if it fails. `tartci serve ... --once` refuses a drained host, so
+   the canary job is the first one served after the undrain.
 6. **Verify governed.** `tartci host-profile` shows the role + core/memory
    budgets; `tartci leases status` shows the store answering. The governor now
    bounds this host's builds + VMs automatically (core + memory admission).
@@ -335,6 +344,14 @@ indexed — it wastes IO and CPU):
 mkdir -p <vm-store> <iso-store>
 touch <vm-store>/.metadata_never_index    # tells Spotlight to skip this tree
 ```
+
+Worktree roots get the same marker automatically: each reclaim `--fix` pass
+(`scripts/never_index.py`) creates `.metadata_never_index` in the fleet
+profile's `[reclaim]` `worktrees_root` and `extra_worktree_roots` that exist,
+never overwriting an existing marker, never through a link, and never in the
+home directory, a whole volume or anything touching `~/Library`. A lane-owned
+cache root is marked when its mounts are prepared
+(`tartci_mark_never_index`, `providers/tart-macos/lane-cache-root.lib.sh`).
 
 Tart keeps its own VM registry under `~/.tart` by default; point heavy disk
 stores and qcow2 images at `<vm-store>` and gitignore them. **This repo ships
@@ -4658,7 +4675,12 @@ installing prereqs + creating stores, it now:
    budget (`PULP_BUILD_JOBS`) and the lease store answers. If either fails,
    `tartci setup` reports the host is not fully onboarded instead of exiting
    clean, so a half-provisioned host is visible.
-3. **Installs the host agents**: the disk reclaimer, the artifact-cache
+3. **Joins the pool paused** when the host has no pool state yet (neither
+   `~/.config/tartci/pool-state` nor `native-build-participation`): it writes
+   state `draining` and participation 0, the records `tartci pool drain`
+   writes, and prints `tartci pool undrain` as the step that admits work. A host
+   with either file is left exactly as found, so re-running setup is safe.
+4. **Installs the host agents**: the disk reclaimer, the artifact-cache
    refresher, the keychain unlocker, and the schedule backstop where the fleet
    profile says `schedule_backstop = "live"` or `"dry-run"` (only m3 is live;
    see `launchd/README.md`, "Schedule backstop"). Each installer is idempotent
@@ -5773,3 +5795,28 @@ app data. The largest on m5studio is `com.utmapp.UTM` (157 GB of VM disks);
 moving those is done from UTM, by their owner. Stale leftover: with ccache's
 `cache_dir` on the external volume, `~/Library/Caches/ccache`
 (5 GB on m5studio) is unused and can be removed by its owner.
+
+## Host mount checklist (Orchard `HostDirPolicy`)
+
+Every host directory a guest mounts is judged against the policy Orchard
+applies to `--dir` mounts (`HostDirPolicy`: deny by default, a prefix
+allowlist, read-only where possible, no `..`, no symlinks). Reviewed against
+`providers/tart-macos/runner.sh` (`tart_dirs`) on 2026-11-30:
+
+| Mount | Deny by default | Named exactly (no `..`, no link) | Read-only |
+|---|---|---|---|
+| `ccache` (legacy) | mounted only for a shared-cache boot; release-tier boots mount nothing | lane roots: physical path must equal the named path (`tartci_lane_cache_root_refusal`) | no, by design (the guest writes it); replaced by the read-only layer under write isolation |
+| ccache layer | attached only when the layer boots | layer code | yes |
+| `configure-checks` | as `ccache` | as `ccache`, plus `tartci_shared_cache_tamper_refusal` checks its contents | yes under write isolation, otherwise no |
+| `fetchcontent` | always mounted | operator-set root | yes |
+| `pip-wheelhouse` | mounted only when it holds a wheel | **`.`/`..` and a linked directory refused** (`pip_wheelhouse_ready`) | yes |
+| `artifact-cache` | mounted only when it holds a mirror or blob | **`.`/`..` and a linked directory refused** (`artifact_cache_ready`) | yes |
+| `google-chrome`, chrome-for-testing | mounted only for a verified install | digest-verified install | yes |
+
+Open items, deliberately not changed: there is no central prefix allowlist (each
+root comes from the host or lane profile, which `macos_fleet_lanes.py` validates
+as a normalized absolute path below `host.home` or a volume; the `TARTCI_*_DIR`
+overrides are operator environment and are trusted), and ancestors of a shared
+directory may be links (only the named directory itself is refused), because a
+host cache that sits behind a linked parent would otherwise lose its mount
+silently. Add a mount only with a row here.

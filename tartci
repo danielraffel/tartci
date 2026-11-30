@@ -544,6 +544,8 @@ cmd_setup() {
   . "$HERE/providers/common/onboard.lib.sh"
   tartci_onboard_role "$HERE" || true
   tartci_onboard_verify "$HERE" || echo "setup: host not fully onboarded (see verify above)"
+  # A host with no pool history joins paused; an existing host is untouched.
+  tartci_onboard_join_paused || echo "setup: could not record the paused pool state" >&2
   # The disk reclaimer is part of being a governed host, not an extra. The lease
   # has a disk axis, so a full data volume denies every lease and the host stops
   # serving rather than serving slowly. Idempotent: an unchanged, loaded agent is

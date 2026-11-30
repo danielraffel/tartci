@@ -48,3 +48,25 @@ tartci_onboard_verify() {
   fi
   return "$rc"
 }
+
+# A host with no prior pool state joins paused (Orchard: `--workers-start-paused`):
+# pool-state "draining" plus participation 0, the same two records `tartci pool
+# drain` writes, so an unproven host admits nothing until `tartci pool undrain`.
+# Any existing state or participation record means the host has a pool history
+# and is left exactly as found, so re-running setup never changes a serving,
+# drained or opted-out host. Writes only the two files: no launchctl, no lock.
+# The paths are TARTCI_POOL_STATE_FILE and TARTCI_POOL_PARTICIPATION_FILE, the
+# ones providers/common/pool.lib.sh reads.
+tartci_onboard_join_paused() {
+  local state_f="${TARTCI_POOL_STATE_FILE:-$HOME/.config/tartci/pool-state}"
+  local part_f="${TARTCI_POOL_PARTICIPATION_FILE:-$HOME/.config/tartci/native-build-participation}"
+  if [ -e "$state_f" ] || [ -L "$state_f" ] || [ -e "$part_f" ] || [ -L "$part_f" ]; then
+    printf 'pool: existing state kept (not changed by setup)\n'
+    return 0
+  fi
+  mkdir -p "$(dirname "$state_f")" "$(dirname "$part_f")" || return 1
+  # Participation first, like drain: native leases close before admission does.
+  printf '0\n' > "$part_f.tmp.$$" && mv -f "$part_f.tmp.$$" "$part_f" || return 1
+  printf 'draining\n' > "$state_f.tmp.$$" && mv -f "$state_f.tmp.$$" "$state_f" || return 1
+  printf 'pool: new host joins paused (draining); admit work with: tartci pool undrain\n'
+}

@@ -49,6 +49,18 @@ tartci_lane_cache_root_refusal() {
   return 0
 }
 
+# Keeps Spotlight out of a cache root, as it is kept out of the VM stores. The
+# marker is created exclusively (noclobber), so it is idempotent and never
+# written through a link, and only inside a real directory. Best effort: a
+# marker that cannot be written must not stop a boot.
+tartci_mark_never_index() {
+  local dir="$1"
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  [ -e "$dir/.metadata_never_index" ] || [ -L "$dir/.metadata_never_index" ] && return 0
+  ( set -C; : > "$dir/.metadata_never_index" ) 2>/dev/null || true
+  return 0
+}
+
 # Checks and prepares every directory a VM mounts from the cache root, in the
 # order the boot needs: refuse an unsafe lane root before anything is created
 # or trimmed through it, prepare ccache (then quarantine bad manifests), the
@@ -76,6 +88,7 @@ tartci_prepare_lane_cache_mounts() {
   # guest and every gate configure re-runs all 192 try_compiles.
   tartci_prepare_disk_root "$root/configure-checks" || return 1
   TARTCI_LANE_CACHE_REFUSAL="$(tartci_lane_cache_root_refusal "$root" "$host")" || return 1
+  tartci_mark_never_index "$root"
   [ "$shared" = 1 ] || return 0
   TARTCI_LANE_CACHE_REFUSAL="$(tartci_shared_cache_tamper_refusal "$root")" || return 1
   return 0

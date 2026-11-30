@@ -196,6 +196,37 @@ class MountPreparationTests(unittest.TestCase):
         self.assertEqual(calls, [f"prepare {root}/ccache", "discard", "release",
                                  "complete fail cache_setup_failed 1  log"])
 
+    def test_a_prepared_lane_root_is_kept_out_of_spotlight(self) -> None:
+        root = self.base / "trusted"
+        root.mkdir()
+        rc, _calls, err = self.boot(root, str(self.host))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue((root / ".metadata_never_index").is_file())
+
+    def test_an_existing_marker_is_left_alone(self) -> None:
+        root = self.base / "trusted"
+        root.mkdir()
+        (root / ".metadata_never_index").write_text("keep")
+        rc, _calls, err = self.boot(root, str(self.host))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((root / ".metadata_never_index").read_text(), "keep")
+
+    def test_a_marker_link_is_not_written_through(self) -> None:
+        root = self.base / "trusted"
+        root.mkdir()
+        victim = self.base / "victim"
+        (root / ".metadata_never_index").symlink_to(victim)
+        rc, _calls, err = self.boot(root, str(self.host))
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(victim.exists())
+
+    def test_a_refused_root_gets_no_marker(self) -> None:
+        root = self.base / "trusted"
+        root.symlink_to(self.host)
+        rc, _calls, _err = self.boot(root, str(self.host))
+        self.assertEqual(rc, 1)
+        self.assertFalse((self.host / ".metadata_never_index").exists())
+
     def test_a_host_root_lane_is_prepared_without_checks(self) -> None:
         # No TARTCI_HOST_CI_CACHE: a link in the host-root lane is not judged.
         root = self.base / "linked"
