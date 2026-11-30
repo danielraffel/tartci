@@ -1340,7 +1340,8 @@ class MacosFleetLaneTests(unittest.TestCase):
                             "Generous-Corp/pulp": None,
                             "danielraffel/spectr": "vm" if host_id == "m1" else "gate",
                             "Generous-Corp/forge": "gate",
-                            "Generous-Corp/vellum": "vm",
+                            # m5studio serves Vellum from its gate reserve.
+                            "Generous-Corp/vellum": "gate" if host_id == "m5studio" else "vm",
                         },
                     )
                     for value in values:
