@@ -4074,6 +4074,25 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   300) in a row. Intents live in `slot-intents.json` beside `leases.json`
   (`scripts/slot_priority.py status`). Full rules and limits:
   `docs/assignment-v2-rollout.md`, "Slot priority".
+- **PR-head yield to another repository's merge group (per lane slot,
+  opt-in)**: `[[lane]] yield_pr_head_to = [{ repo = "OWNER/REPO", class =
+  "merge_group", tier = "<PR-head tier label>", slots = [N] }]`. Before the
+  named slots start a VM for that tier, `scripts/pr_head_yield.py` reads the
+  slot-demand detail files the named repository's lanes on this host wrote
+  (`~/.tartci/state/macos-fleet/<lane>[-slotN]/*.slot-demand.*.json`, at most
+  `TARTCI_PR_HEAD_YIELD_MAX_AGE_SECS` old, default 600) and this lane's own. It
+  waits a poll (`pr_head_yield_to_merge_group repo=... demand=N`, once per
+  stretch; `demand_waiting reason=pr_head_yield` per poll;
+  `pr_head_yield_ended` when it claims again) only while the other repository
+  shows queued merge_group demand and this lane's own files show no
+  merge_group demand and no demand in a tier whose label names a release.
+  Merge-group and release claims are never held, and no GitHub call is made.
+  No fresh file for the other repository is unknown, and unknown claims as
+  before. The other repository's demand is only as fresh as its own scans: a
+  lane held by its lease budget or running a VM does not scan, and a tier lane
+  stops at its first tier with demand. Needs `[leases] slot_priority` on or
+  shadow, which is when scans write detail. Rollback: delete the key and
+  re-render.
 - **PR-class yield to a queued merge group (per lane, opt-in)**:
   `[[lane]] pr_class_yield_to_merge_group = true`, optionally
   `merge_group_grace_secs = N` (30 to 600, default 120), on a `[[lane.tier]]`

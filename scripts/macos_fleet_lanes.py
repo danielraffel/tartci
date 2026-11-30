@@ -145,6 +145,8 @@ LANE_KEYS = {
     "short_jobs", "short_job_first",
     # PR-class claims yield to a queued merge-group run (scripts/pr_class_yield.py).
     "pr_class_yield_to_merge_group", "merge_group_grace_secs",
+    # A PR-head claim waits for another repository's merge group (scripts/pr_head_yield.py).
+    "yield_pr_head_to",
 }
 # A short job is named, never guessed: `job` is the job's name, `workflow` (when
 # given) its workflow's. Neither may hold the `|` or newline of the rendered
@@ -509,6 +511,74 @@ def validate_pr_class_yield(lane_id: str, lane: dict) -> None:
     if len(mg) != 1 or mg[0] == len(labels) - 1:
         fail(f"lane {lane_id}: pr_class_yield_to_merge_group needs exactly one "
              "[[lane.tier]] label ending -merge-group and at least one tier after it")
+
+
+PR_HEAD_YIELD_KEYS = {"repo", "class", "tier", "slots"}
+
+
+def validate_pr_head_yield(data: dict, lanes: list) -> None:
+    """`yield_pr_head_to = [{ repo, class = "merge_group", tier, slots }]`.
+
+    One entry per lane. `tier` is the lane's PR-head tier label (the only claim
+    held), `slots` the supervisors it applies to, and `repo` another
+    repository with a lane on this host (its lanes' detail files are the
+    demand read). Slot priority must be on: only then do scans write detail.
+    """
+    repos = {str(lane.get("repo", "")) for lane in lanes if isinstance(lane, dict)}
+    for lane in lanes:
+        if not isinstance(lane, dict) or "yield_pr_head_to" not in lane:
+            continue
+        lane_id = lane.get("id", "")
+        rows = lane["yield_pr_head_to"]
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            fail(f"lane {lane_id}: yield_pr_head_to must be a list of one table")
+        row = rows[0]
+        if set(row) != PR_HEAD_YIELD_KEYS:
+            fail(f"lane {lane_id}: yield_pr_head_to needs exactly {sorted(PR_HEAD_YIELD_KEYS)}")
+        repo = row["repo"]
+        if not isinstance(repo, str) or not REPO.fullmatch(repo) or repo == lane.get("repo"):
+            fail(f"lane {lane_id}: yield_pr_head_to.repo must be another OWNER/REPO")
+        if repo not in repos:
+            fail(f"lane {lane_id}: yield_pr_head_to.repo {repo} has no lane on this host")
+        if row["class"] != "merge_group":
+            fail(f'lane {lane_id}: yield_pr_head_to.class must be "merge_group"')
+        labels = {str(tier.get("label", "")) for tier in (lane.get("tier") or [])
+                  if isinstance(tier, dict)}
+        tier = row["tier"]
+        if not isinstance(tier, str) or tier not in labels or "release" in tier \
+                or tier.endswith("-merge-group"):
+            fail(f"lane {lane_id}: yield_pr_head_to.tier must be one of the lane's "
+                 "PR-head [[lane.tier]] labels")
+        slots = row["slots"]
+        supervisors = lane.get("supervisors", 1)
+        if (not isinstance(slots, list) or not slots
+                or not all(type(s) is int and 1 <= s <= supervisors for s in slots)
+                or len(slots) != len(set(slots))):
+            fail(f"lane {lane_id}: yield_pr_head_to.slots must list unique supervisor "
+                 f"slots from 1 to {supervisors}")
+        if (data.get("leases") or {}).get("slot_priority", "off") == "off":
+            fail(f"lane {lane_id}: yield_pr_head_to needs [leases] slot_priority on or shadow")
+
+
+def pr_head_yield_env(data: dict, lane: dict, slot: int) -> dict[str, str]:
+    """TARTCI_PR_HEAD_YIELD_* for one slot, or nothing."""
+    rows = lane.get("yield_pr_head_to") or []
+    if not rows or slot not in rows[0]["slots"]:
+        return {}
+    row = rows[0]
+    host = data["host"]
+    dirs = []
+    for other in data.get("lane") or []:
+        if not isinstance(other, dict) or other.get("repo") != row["repo"]:
+            continue
+        for other_slot in range(1, int(other.get("supervisors", 1)) + 1):
+            identity = other["id"] if other_slot == 1 else f"{other['id']}-slot{other_slot}"
+            dirs.append(f"{host['home']}/.tartci/state/macos-fleet/{identity}")
+    return {
+        "TARTCI_PR_HEAD_YIELD_REPO": row["repo"],
+        "TARTCI_PR_HEAD_YIELD_TIER": row["tier"],
+        "TARTCI_PR_HEAD_YIELD_DIRS": "\n".join(dirs),
+    }
 
 
 def validate_lane_cache_roots(host: dict, lanes: list) -> None:
@@ -958,6 +1028,7 @@ def load(path: Path) -> dict:
                 f"{'' if slot == 1 else f'.slot{slot}'}"
             )
     validate_lane_cache_roots(host, lanes)
+    validate_pr_head_yield(data, lanes)
     seen: set[str] = set()
     replaced: set[str] = set()
     for lane in lanes:
@@ -3504,6 +3575,7 @@ def lane_plist(
             env["TARTCI_ADMISSION_PRECHECK_OVERLAP_BACKOFF_SECS"] = str(
                 lane["admission_precheck_overlap_backoff_seconds"]
             )
+    env.update(pr_head_yield_env(data, lane, slot))
     slot_order = (lane.get("assignment_slot_tier_order") or {}).get(str(slot))
     if slot_order:
         env["TARTCI_ASSIGNMENT_V2_TIER_ORDER"] = ",".join(slot_order)

@@ -218,6 +218,16 @@ assignment_idle_retarget_seconds = 120
 # in. Rollback: restore slot 2 to the gate classes first, re-render, reload the
 # slots at an idle boundary.
 assignment_slot_tier_order = { 1 = ["pulp-release-tagged", "pulp-release-pr-gate", "pulp-build-merge-group", "pulp-build-pr-head"], 2 = ["pulp-release-tagged", "pulp-build-merge-group", "pulp-build-pr-head", "pulp-release-pr-gate"] }
+# PR-head yield, slot 2 only (2026-11-30): the 20-core gate reserve holds two
+# 8-core Pulp VMs and nothing else, so while both run Vellum's gate-priority
+# merge group cannot start, and a running VM is never pre-empted. Slot 2 does
+# not start a new PR-head VM while vellum-gate's own scans show queued
+# merge_group work and Pulp has no queued merge-group or release work; it
+# still takes merge-group and release jobs. Unknown demand claims as before
+# (scripts/pr_head_yield.py, event pr_head_yield_to_merge_group).
+# Stop rule: revert if Pulp merge_group queue wait p90 rises above 30 min.
+# Rollback: delete this key and re-render.
+yield_pr_head_to = [{ repo = "Generous-Corp/vellum", class = "merge_group", tier = "pulp-build-pr-head", slots = [2] }]
 
 [[lane.tier]]
 label = "pulp-build-merge-group"
