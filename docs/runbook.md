@@ -4163,6 +4163,14 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   unchanged. A promoted lease carries `fair_share_promoted_from`; the lane logs
   `fair_share_granted`. Full rules and limits: `docs/assignment-v2-rollout.md`,
   "Fair share between repositories".
+  A lane never yields while its own queue holds the queue head: a merge_group
+  job, or one of its `short_jobs` of any class, read from its slot-demand
+  detail files (a lane with no fresh file scans once before yielding,
+  `fair_share_hold_probe`). It keeps the turn at lease_fit and at acquire and
+  logs `fair_share_yield_skipped reason=merge_group_demand|short_job_demand`;
+  pull-request demand yields as before. Release ranking and slot priority are
+  unchanged. Rollback: `[leases] fair_share_hold_queue_head = false` (or
+  `TARTCI_FAIR_SHARE_HOLD_QUEUE_HEAD=0`), re-render.
 
 - **A VM lease's memory is the guest's memory** — for a Tart lane, the figure
   charged on the memory axis is the figure the clone is booted with

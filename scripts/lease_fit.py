@@ -23,8 +23,10 @@ also a configuration finding, surfaced by tartci doctor fleet.
 With fair share on (scripts/fair_share.py) and --repo given, two more answers
 follow the acquire rules: a starved lane is asked about at gate priority, and a
 lane whose lease fits but would displace a starved lane of another repository
-answers `yield`, so it neither scans nor asks Shipyard for a VM it would be
-refused at acquire.
+answers yield, so it neither scans nor asks Shipyard for a VM it would be
+refused at acquire. With --fair-share-hold the lane holds the queue head
+(merge-group or short-job demand): it keeps fits_now and the answer names
+the yield it skipped (fair_share_yield_skipped).
 
 Exit codes: 0 fits now, 3 not now, 4 never, 5 yield (fair share), 1 could not
 tell. Callers must treat 1 as "unknown" and fall back to acquiring as before.
@@ -181,6 +183,9 @@ def run(argv: list[str] | None = None) -> tuple[dict[str, Any], int]:
     parser.add_argument("--vm-slot-cap", type=int, default=0,
                         help="VM slots on this host (fair share keeps the last for a starved lane)")
     parser.add_argument("--waiter-id", default="", help="this lane's own waiter, never ranked against it")
+    parser.add_argument("--fair-share-hold", default="", choices=("", *fair_share.HOLD_REASONS),
+                        help="this lane holds the queue head: report a fair-share yield as "
+                             "skipped instead of yielding")
     ours, rest = parser.parse_known_args(argv)
     # Everything else (store dir, role, capacity overrides) is leases.py's own
     # grammar, so the capacity model is the one acquire would use.
@@ -240,7 +245,11 @@ def run(argv: list[str] | None = None) -> tuple[dict[str, Any], int]:
             since=ours.demand_since, self_waiter_id=ours.waiter_id,
             vm_slot_cap=ours.vm_slot_cap,
         )
-        if blocker is not None:
+        if blocker is not None and ours.fair_share_hold:
+            # Merge-group or short-job demand is the queue head: keep the turn.
+            best = dict(best, fair_share_yield_skipped={
+                "reason": ours.fair_share_hold, "yield_to": leases.waiter_summary(blocker)})
+        elif blocker is not None:
             best = dict(best, verdict="yield", yield_to=leases.waiter_summary(blocker))
     rc = {"fits_now": FITS_NOW, "not_now": NOT_NOW, "never": NEVER,
           "yield": YIELD}[best["verdict"]]

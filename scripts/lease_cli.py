@@ -202,6 +202,11 @@ def parse_args(
         help="VM slots on this host, so fair share can keep the last one for a starved lane",
     )
     acquire_parser.add_argument(
+        "--fair-share-hold", default="", choices=("", "merge_group_demand", "short_job_demand"),
+        help="this lane holds the queue head (merge-group or short-job demand): "
+             "never defer it to another repository's starved waiter",
+    )
+    acquire_parser.add_argument(
         "--waiter-id",
         default="",
         help="this lane's VM lease waiter: never ranked against itself, refreshed "

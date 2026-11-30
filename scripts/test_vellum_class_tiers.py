@@ -58,8 +58,14 @@ class ProfileTests(unittest.TestCase):
         for host in PROFILES:
             with self.subTest(host=host):
                 lane = vellum_lane(host)
-                classes = ((PR_HEAD, MERGE_GROUP) if host in PR_FIRST_HOSTS
-                           else (MERGE_GROUP, PR_HEAD))
+                if host == "m1":
+                    # m1 serves no merge-group proof (2026-11-30): its ~75 min GPU
+                    # proof blocks every queue entry behind it.
+                    classes = (PR_HEAD,)
+                elif host in PR_FIRST_HOSTS:
+                    classes = (PR_HEAD, MERGE_GROUP)
+                else:
+                    classes = (MERGE_GROUP, PR_HEAD)
                 self.assertEqual([(t["label"], t["workflow"], t["runner_group_id"])
                                   for t in lane["tier"]],
                                  [(STERILE, WORKFLOW, 8)]

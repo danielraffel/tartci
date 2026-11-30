@@ -23,6 +23,9 @@
 # TARTCI_LEASE_FIT_GATE=0 disables the check.
 
 LEASE_FIT_LAST_VERDICT=""
+# The `reason yield_to` of the last fair_share_yield_skipped event, so it is
+# logged once per change rather than once per poll.
+FAIR_SHARE_SKIP_LAST=""
 
 tartci_lease_fit_enabled(){
   [ "${TARTCI_LEASE_FIT_GATE:-1}" = 1 ] && tartci_vm_leases_enabled
@@ -75,6 +78,9 @@ tartci_lease_fit_probe(){
   if [ "${#fair_args[@]}" -gt 0 ]; then
     fair_args+=(--vm-slot-cap "$(tartci_effective_cap)")
     [ -z "${TARTCI_VM_WAITER_ID:-}" ] || fair_args+=(--waiter-id "$TARTCI_VM_WAITER_ID")
+    while IFS= read -r fair_arg; do
+      [ -z "$fair_arg" ] || fair_args+=("$fair_arg")
+    done < <(tartci_fair_share_hold_args)
   fi
   python3 "$TARTCI_ROOT/scripts/lease_fit.py" --cores "$cores" --mem-mb "$mem" \
     ${priority_args[@]+"${priority_args[@]}"} ${cap_args[@]+"${cap_args[@]}"} \
@@ -83,12 +89,42 @@ tartci_lease_fit_probe(){
   return "$rc"
 }
 
+# Log `fair_share_yield_skipped reason=<why> yield_to=<lane> repo=<repo>` when
+# this lane kept a turn fair share would have given away, once per change.
+tartci_fair_share_note_skip(){
+  local verdict="$1" detail="$2" reason="" lane="" repo="" word key
+  for word in $detail; do
+    case "$word" in
+      skipped_reason=*) reason="${word#*=}" ;;
+      skipped_yield_to=*) lane="${word#*=}" ;;
+      skipped_repo=*) repo="${word#*=}" ;;
+    esac
+  done
+  if [ "$verdict" != fits_now ] || [ -z "$reason" ]; then
+    FAIR_SHARE_SKIP_LAST=""
+    return 0
+  fi
+  key="$reason $lane"
+  [ "$key" != "$FAIR_SHARE_SKIP_LAST" ] || return 0
+  FAIR_SHARE_SKIP_LAST="$key"
+  note "fair share: not yielding to $repo ($lane): this lane holds the queue head ($reason)"
+  event fair_share_yield_skipped "reason=$reason yield_to=$lane repo=$repo"
+}
+
 # 0: go on and poll. 1: this lane cannot lease a VM now (or ever); the caller
 # waits a poll without scanning or asking Shipyard.
 tartci_lease_fit_gate(){
   local out rc=0 verdict detail
   tartci_lease_fit_enabled || return 0
   out="$(tartci_lease_fit_probe 2>/dev/null)" || rc=$?
+  # About to yield with no fresh look at its own queue (it just finished a job,
+  # say): one scan (fair_share_hold_probe, throttled) learns whether it holds
+  # the queue head, and the probe is asked again with that answer.
+  if [ "$rc" -eq 5 ] && declare -F fair_share_hold_probe >/dev/null \
+     && [ "$(tartci_fair_share_hold_reason)" = unknown ] && fair_share_hold_probe; then
+    rc=0
+    out="$(tartci_lease_fit_probe 2>/dev/null)" || rc=$?
+  fi
   case "$rc" in
     0) verdict=fits_now ;;
     3) verdict=not_now ;;
@@ -109,8 +145,14 @@ w = d.get("yield_to") or {}
 if w:
     line += " yield_to=%s repo=%s demand_since=%s" % (
         w.get("lane"), w.get("repo"), w.get("demand_since"))
+s = d.get("fair_share_yield_skipped") or {}
+if s:
+    sw = s.get("yield_to") or {}
+    line += " skipped_reason=%s skipped_yield_to=%s skipped_repo=%s" % (
+        s.get("reason"), sw.get("lane"), sw.get("repo"))
 print(line)
 ' 2>/dev/null)" || detail="detail=unreadable"
+  tartci_fair_share_note_skip "$verdict" "$detail"
   if [ "$verdict" != "$LEASE_FIT_LAST_VERDICT" ]; then
     case "$verdict" in
       never)

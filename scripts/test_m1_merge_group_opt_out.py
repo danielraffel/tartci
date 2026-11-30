@@ -118,5 +118,24 @@ class ValidatorTests(unittest.TestCase):
             self.check(lane)
 
 
+
+class VellumMergeGroupOptOutTests(unittest.TestCase):
+    """m1 runs no Vellum merge-group proof: it blocks the queue head ~75 min."""
+
+    def vellum_tiers(self, host: str) -> list[str]:
+        import tomllib  # noqa: PLC0415  (guarded above for 3.9)
+        profile = tomllib.loads((ROOT / "profiles" / f"{host}-macos-fleet.toml").read_text())
+        lane = next(l for l in profile["lane"] if l["id"] == "vellum-gate")
+        return [tier["label"] for tier in lane.get("tier", [])]
+
+    def test_m1_serves_no_vellum_merge_group(self) -> None:
+        self.assertNotIn("vellum-build-macos-merge-group", self.vellum_tiers("m1"))
+        self.assertIn("vellum-build-macos", self.vellum_tiers("m1"))
+
+    def test_studio_hosts_still_serve_vellum_merge_group(self) -> None:
+        for host in ("m3", "m5studio"):
+            self.assertIn("vellum-build-macos-merge-group", self.vellum_tiers(host), host)
+
+
 if __name__ == "__main__":
     unittest.main()

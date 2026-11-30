@@ -35,9 +35,21 @@ older than N stays starved for the next one, instead of waiting N again
 waited over an hour). Every rule here is work-conserving: a starved lane that
 could not fit anyway blocks nobody.
 
+A lane never yields under fair share while its own queue holds the queue
+head: a merge_group job (every merge-queue entry behind it waits on it) or one
+of its configured short jobs, of any class (Vellum, 2026-11-30: a 1.5-minute
+merge-group sterile-consumer job queued 25 minutes while its lane gave the
+host's next VM to Forge). The lane still yields for pull-request work. Release
+ranking and slot priority are unchanged; only this yield is skipped, and the
+lane logs `fair_share_yield_skipped`. `[leases]
+fair_share_hold_queue_head = false` (or TARTCI_FAIR_SHARE_HOLD_QUEUE_HEAD=0)
+restores the old yield.
+
 CLI: `fair_share.py oldest-queued <detail-file>` prints the oldest queued
 job's created_at as epoch seconds, or nothing when the file is missing,
-stale or names no job.
+stale or names no job. `fair_share.py hold-reason <detail-file>...` prints
+why the lane must not yield (`merge_group_demand`, `short_job_demand`),
+`none`, or `unknown` when no file is fresh.
 """
 from __future__ import annotations
 
@@ -215,7 +227,44 @@ def oldest_queued_epoch(detail: Optional[Dict[str, Any]]) -> int:
     return oldest
 
 
+HOLD_MERGE_GROUP = "merge_group_demand"
+HOLD_SHORT_JOB = "short_job_demand"
+HOLD_REASONS = (HOLD_MERGE_GROUP, HOLD_SHORT_JOB)
+
+
+def hold_reason(details: List[Optional[Dict[str, Any]]]) -> Optional[str]:
+    """Why a lane whose scans wrote `details` must not yield, or "" (or None
+    when no detail is usable, so the caller knows it has not looked).
+
+    merge_group demand is read from the run's event, never from age promotion:
+    an old pull-request job does not hold the lane.
+    """
+    import slot_demand
+
+    usable = [d for d in details if isinstance(d, dict)]
+    if not usable:
+        return None
+    short = False
+    for detail in usable:
+        for cls, row in (detail.get("classes") or {}).items():
+            if not isinstance(row, dict) or int(row.get("count") or 0) <= 0:
+                continue
+            if cls == slot_demand.MERGE_GROUP:
+                return HOLD_MERGE_GROUP
+            sub = row.get("short")
+            if isinstance(sub, dict) and int(sub.get("count") or 0) > 0:
+                short = True
+    return HOLD_SHORT_JOB if short else ""
+
+
 def main(argv: List[str]) -> int:
+    if len(argv) >= 1 and argv[0] == "hold-reason":
+        import slot_demand
+
+        reason = hold_reason([slot_demand.read_detail(path, DETAIL_MAX_AGE_SECS)
+                              for path in argv[1:]])
+        print("unknown" if reason is None else (reason or "none"))
+        return 0
     if len(argv) == 2 and argv[0] == "oldest-queued":
         import slot_demand
 
@@ -223,7 +272,8 @@ def main(argv: List[str]) -> int:
         if epoch:
             print(epoch)
         return 0
-    print("usage: fair_share.py oldest-queued <detail-file>", file=sys.stderr)
+    print("usage: fair_share.py oldest-queued <detail-file> | hold-reason <detail-file>...",
+          file=sys.stderr)
     return 64
 
 
