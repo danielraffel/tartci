@@ -3072,10 +3072,20 @@ boot_vm_to_ssh(){
   [ "$CURRENT_SHARED_CACHE" = 1 ] || event shared_cache_skipped "labels=$labels"
   [ -z "$CHROME_MOUNT_ARG" ] || tart_dirs+=(--dir="$CHROME_MOUNT_ARG")
   [ -z "$CFT_MOUNT_ARG" ] || tart_dirs+=(--dir="$CFT_MOUNT_ARG")
+  refused="$(pip_wheelhouse_policy_refusal "$PIP_WHEELHOUSE_ROOT")"
+  if [ -n "$refused" ]; then
+    note "[$i] pip-wheelhouse mount refused: $PIP_WHEELHOUSE_ROOT: $refused; booting without it"
+    event host_dir_refused "mount=pip-wheelhouse path=$PIP_WHEELHOUSE_ROOT reason=$refused"
+  fi
   CURRENT_PIP_WHEELHOUSE=0
   if pip_wheelhouse_ready "$PIP_WHEELHOUSE_ROOT"; then
     tart_dirs+=(--dir="pip-wheelhouse:$PIP_WHEELHOUSE_ROOT:ro")
     CURRENT_PIP_WHEELHOUSE=1
+  fi
+  refused="$(artifact_cache_policy_refusal "$ARTIFACT_CACHE_ROOT")"
+  if [ -n "$refused" ]; then
+    note "[$i] artifact-cache mount refused: $ARTIFACT_CACHE_ROOT: $refused; booting without it"
+    event host_dir_refused "mount=artifact-cache path=$ARTIFACT_CACHE_ROOT reason=$refused"
   fi
   CURRENT_ARTIFACT_CACHE=0
   if artifact_cache_ready "$ARTIFACT_CACHE_ROOT"; then

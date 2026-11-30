@@ -83,7 +83,8 @@ class OnboardJoinPausedTests(unittest.TestCase):
     def _run(self, td: str) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
         state, part = Path(td) / "pool-state", Path(td) / "participation"
         env = {"TARTCI_POOL_STATE_FILE": str(state),
-               "TARTCI_POOL_PARTICIPATION_FILE": str(part)}
+               "TARTCI_POOL_PARTICIPATION_FILE": str(part),
+               "TARTCI_ONBOARD_AGENTS_DIR": str(Path(td) / "agents")}
         proc = _bash(f"set -euo pipefail; source {LIB}; tartci_onboard_join_paused", env)
         return proc, state, part
 
@@ -132,6 +133,30 @@ class OnboardJoinPausedTests(unittest.TestCase):
                         self.assertEqual(path.read_text(), files[fname])
                     else:
                         self.assertFalse(path.exists(), fname)
+
+    def test_a_host_with_runner_agents_is_never_paused_even_without_pool_files(self) -> None:
+        # A production host whose pool files were lost, with an automated
+        # setup rerun: the installed runner agents say it has served.
+        for label in ("com.danielraffel.tartci.tart-runner-macos-fleet.m5studio.pulp-gate",
+                      "com.danielraffel.pulp.tart-runner-macos-gate", "actions.runner.x.y"):
+            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+                agents = Path(td) / "agents"
+                agents.mkdir()
+                (agents / f"{label}.plist").write_text("<plist/>")
+                proc, state, part = self._run(td)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertFalse(state.exists())
+                self.assertFalse(part.exists())
+                self.assertIn("runner agents already installed", proc.stdout)
+
+    def test_unrelated_and_backup_plists_do_not_block_the_pause(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            agents = Path(td) / "agents"
+            agents.mkdir()
+            (agents / "com.apple.thing.plist").write_text("x")
+            (agents / "com.danielraffel.pulp.tart-runner-linux.plist.bak").write_text("x")
+            proc, state, _part = self._run(td)
+            self.assertEqual(state.read_text().strip(), "draining")
 
     def test_rerunning_setup_does_not_re_pause_an_undrained_host(self) -> None:
         with tempfile.TemporaryDirectory() as td:

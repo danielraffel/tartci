@@ -55,7 +55,9 @@ class WheelhouseReadyTests(unittest.TestCase):
             (real / "x-1-py3-none-any.whl").write_bytes(b"x")
             link = Path(tmp) / "link"
             link.symlink_to(real)
+            (Path(tmp) / "other").mkdir()  # so the dotted path resolves
             self.assertTrue(self._ready(str(real)))  # control: same bytes, real path
+            self.assertTrue(self._ready(f"{tmp}/real/../real") is False)
             self.assertFalse(self._ready(str(link)))
             self.assertFalse(self._ready(str(link) + "/"))
             self.assertFalse(self._ready(f"{tmp}/other/../real"))
@@ -189,6 +191,36 @@ class RunnerWiringTests(unittest.TestCase):
         declared = self.body.index('CURRENT_GUEST_CORES="$lease_cores"')
         self.assertLess(sized, declared)
         self.assertIn('CURRENT_GUEST_MEM_MB="$lease_mem"', self.body)
+
+
+class PolicyRefusalReasonTests(unittest.TestCase):
+    """A refused mount is reported, never silently dropped."""
+
+    def _reason(self, path: str) -> str:
+        proc = subprocess.run(
+            ["bash", "-c", f'source "{LIB}"; pip_wheelhouse_policy_refusal "$1"', "_", path],
+            capture_output=True, text=True, check=False,
+        )
+        return proc.stdout.strip()
+
+    def test_a_link_and_a_dotted_path_are_named(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            (Path(tmp) / "x").mkdir()
+            link = Path(tmp) / "link"
+            link.symlink_to(real)
+            self.assertIn("symlink", self._reason(str(link)))
+            self.assertIn("symlink", self._reason(str(link) + "/"))
+            self.assertIn("..", self._reason(f"{tmp}/x/../real"))
+            self.assertEqual(self._reason(str(real)), "")
+            self.assertEqual(self._reason(str(Path(tmp) / "absent")), "")
+            self.assertEqual(self._reason(f"{tmp}/x/../absent"), "")
+
+    def test_the_runner_logs_a_refusal_as_an_event(self) -> None:
+        body = (ROOT / "providers" / "tart-macos" / "runner.sh").read_text(encoding="utf-8")
+        self.assertIn('pip_wheelhouse_policy_refusal "$PIP_WHEELHOUSE_ROOT"', body)
+        self.assertIn("event host_dir_refused", body)
 
 
 if __name__ == "__main__":
