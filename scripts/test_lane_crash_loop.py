@@ -33,7 +33,7 @@ class CrashLoopTests(unittest.TestCase):
         self.runs = {LABEL: 100}
         self.opened: list[tuple[str, str]] = []
 
-    def start_event(self, at: float, event: str = "supervisor_start") -> None:
+    def start_event(self, at: float, event: str = "job_assigned") -> None:
         with self.log.open("a") as handle:
             handle.write(json.dumps({"ts": clc._iso(at), "event": event}) + "\n")
 
@@ -69,8 +69,17 @@ class CrashLoopTests(unittest.TestCase):
         self.assertEqual([], self.run_pass(NOW + 600)["found"])
         self.assertEqual([], self.opened)
 
-    def test_many_restarts_that_each_start_up_are_not_flagged(self) -> None:
-        # A lane that restarts by design (EX_TEMPFAIL) writes a start-up event each time.
+    def test_a_loop_that_writes_supervisor_start_each_run_and_serves_no_job_is_flagged(self) -> None:
+        # It starts up, then dies in the claim or the scan: the case a
+        # "no start-up event" signature let through.
+        self.run_pass(NOW)
+        for k in range(50):
+            self.start_event(NOW + 10 * k, "supervisor_start")
+        self.runs[LABEL] = 150
+        out = self.run_pass(NOW + 600)
+        self.assertEqual([LABEL], [f["lane"] for f in out["found"]])
+
+    def test_a_lane_that_served_a_job_in_the_window_is_not_flagged(self) -> None:
         self.run_pass(NOW)
         self.start_event(NOW + 300)
         self.runs[LABEL] = 150
@@ -85,7 +94,7 @@ class CrashLoopTests(unittest.TestCase):
         self.run_pass(NOW)
         self.runs[LABEL] = 150
         self.run_pass(NOW + 600)
-        self.start_event(NOW + 700)
+        self.start_event(NOW + 700)  # a job
         self.runs[LABEL] = 151
         self.assertEqual([], self.run_pass(NOW + 1200)["found"])
 

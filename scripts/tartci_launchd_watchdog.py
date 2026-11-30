@@ -1761,7 +1761,7 @@ def lane_handoff_pass(status_only: bool = False, now: float | None = None) -> st
 
 def lane_crash_loop_pass(launch_agents_dir: str, status_only: bool = False,
                          now: float | None = None) -> str | None:
-    """Report a lane whose launchd `runs` count jumped with no start-up event
+    """Report a lane whose launchd `runs` count jumped while it served no job
     (scripts/lane_crash_loop.py). Report only: it never stops a lane. The
     attestation's launch rate covers persistent Actions runners; this covers
     tartci lanes, which it does not. Never raises.
@@ -1777,7 +1777,7 @@ def lane_crash_loop_pass(launch_agents_dir: str, status_only: bool = False,
     if out["found"]:
         lanes = ", ".join(f"{i['lane']} ({i['runs_delta']} launches in {i['window_s'] // 60} "
                           f"min, last exit {i['last_exit_code']})" for i in out["found"])
-        return (f"{_iso(now)} launchd-watchdog: WARN lane crash loop, no start-up event: "
+        return (f"{_iso(now)} launchd-watchdog: WARN lane crash loop, no job served: "
                 f"{lanes} (report only)")
     return None
 
