@@ -790,11 +790,14 @@ class BootTests(Base):
         self.assertEqual(self.events(), "")
 
 
+COMPILER = "Apple clang version 21.0.0 (clang-2100.1.1.101)"
+
+
 class SeedTests(Base):
     """Warming an empty host store from the keys a trusted peer promoted."""
 
     IDENTITY = {"schema": 2, "golden": "pulp-build-runner:latest",
-                "golden_shape_sha256": "a" * 64, "compiler": "Apple clang version 17.0.0"}
+                "golden_shape_sha256": "a" * 64, "compiler": COMPILER}
 
     def setUp(self) -> None:
         # Before any fixture: a skip from setUp never reaches tearDown.
@@ -824,7 +827,7 @@ class SeedTests(Base):
 
     # A schema-1 identity hashed the raw ``tart get`` output; it is retired.
     SCHEMA1 = {"schema": 1, "golden": "pulp-build-runner:latest",
-               "golden_config_sha256": "a" * 64, "compiler": "Apple clang version 17.0.0"}
+               "golden_config_sha256": "a" * 64, "compiler": COMPILER}
 
     def identity_file(self, name: str, **changes: object) -> Path:
         path = self.tmp / f"{name}.identity.json"
@@ -902,7 +905,7 @@ class SeedTests(Base):
         marker = self.tmp / "pulled"
         self.ssh.write_text(f"#!/bin/sh\ntouch {marker}\n")
         for field, value in (("golden_shape_sha256", "b" * 64),
-                             ("compiler", "Apple clang version 16.0.0"),
+                             ("compiler", "Apple clang version 21.0.0 (clang-2100.0.123.102)"),
                              ("golden", "pulp-build-runner:old")):
             with self.subTest(field):
                 self.assert_refused(f"'{field}'",
@@ -1072,7 +1075,7 @@ class SeedTests(Base):
         return fake
 
     def identity_of(self, name: str, stdout: bytes) -> dict:
-        return cl.identity("pulp-build-runner:latest", "Apple clang version 17.0.0\n",
+        return cl.identity("pulp-build-runner:latest", COMPILER + "\n",
                            str(self.fake_tart(name, stdout)))
 
     def test_identity_ignores_size_state_and_key_order(self) -> None:
@@ -1118,11 +1121,23 @@ class SeedTests(Base):
         path = self.tmp / "id.json"
         path.write_text(json.dumps(value))
         self.assertEqual(value["schema"], 2)
-        self.assertEqual(cl.load_identity(path)["compiler"], "Apple clang version 17.0.0")
+        self.assertEqual(cl.load_identity(path)["compiler"], COMPILER)
         import hashlib  # noqa: PLC0415
         shape = (b'{"CPU":4,"Disk":150,"DiskFormat":"raw","Display":"1024x768",'
                  b'"Memory":8192,"OS":"darwin"}')
         self.assertEqual(value["golden_shape_sha256"], hashlib.sha256(shape).hexdigest())
+
+    def test_a_compiler_line_without_a_clang_build_number_is_refused(self) -> None:
+        # The marketing version alone is shared by several Xcode builds.
+        for line in ("Apple clang version 21.0.0", "Apple clang version 21.0.0 (clang-)",
+                     "clang-2100.1.1.101", "Apple clang version 21.0.0 (clang-2100.1.1.101"):
+            with self.subTest(line=line):
+                bad = self.identity_file("bad-compiler", compiler=line)
+                self.assert_refused("clang build number", local_identity=bad, peer_identity=bad)
+                with self.assertRaisesRegex(cl.SeedError, "clang build number"):
+                    cl.identity("pulp-build-runner:latest", line,
+                                str(self.fake_tart("m1", self.TART_GET_M1)))
+        self.assertEqual(self.shared_keys(), set())
 
     def test_a_schema_1_identity_is_refused_as_retired(self) -> None:
         old = self.tmp / "old.identity.json"

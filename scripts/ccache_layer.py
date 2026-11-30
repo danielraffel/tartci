@@ -702,6 +702,11 @@ IDENTITY_FIELDS = ("golden", "golden_shape_sha256", "compiler")
 # a key one Tart version adds must not make two hosts on the same golden differ.
 # Every key here must be present; a missing one refuses rather than hashing less.
 GOLDEN_SHAPE_KEYS = ("CPU", "Memory", "Disk", "DiskFormat", "Display", "OS")
+# The compiler line must carry Apple's clang build number, as
+# ``xcrun clang --version | head -1`` prints it ("Apple clang version 21.0.0
+# (clang-2100.1.1.101)"): the marketing version alone is shared by several
+# Xcode builds, and this field is the only one that tells two toolchains apart.
+COMPILER_BUILD = re.compile(r"\(clang-[0-9]+(\.[0-9]+)*\)")
 DEFAULT_PEER_CACHE_ROOT = "~/.cache/pulp-ci"
 CACHE_ROOT_SHAPE = re.compile(r"^(~/|/)[A-Za-z0-9._/-]*$")
 # The September write-isolation opt-in kept its store at
@@ -740,7 +745,17 @@ def load_identity(path: Path) -> dict[str, str]:
             raise SeedError(f"identity {path} field {key} must be a non-empty string")
     if not HEX64.fullmatch(value["golden_shape_sha256"]):
         raise SeedError(f"identity {path} golden_shape_sha256 must be lowercase SHA-256")
+    check_compiler(value["compiler"])
     return {key: value[key] for key in IDENTITY_FIELDS}
+
+
+def check_compiler(line: str) -> str:
+    """The guest compiler's version line, which must name a clang build."""
+    if not COMPILER_BUILD.search(line):
+        raise SeedError(f"compiler {line.strip()!r} has no clang build number such as "
+                        "(clang-2100.1.1.101); copy the whole line from this host's gate "
+                        "job log or `xcrun clang --version | head -1` in a booted clone")
+    return line.strip()
 
 
 def golden_shape(tart_get_stdout: bytes) -> str:
@@ -762,10 +777,19 @@ def golden_shape(tart_get_stdout: bytes) -> str:
 def identity(golden: str, compiler: str, tart: str = "tart") -> dict[str, object]:
     """This host's lane identity, from ``tart get <golden> --format json``.
 
-    It names the same golden, VM shape and compiler; it does not prove the two
-    disks hold the same bytes. ``CCACHE_COMPILERCHECK=content`` in the guest
-    keys every entry on the compiler binary's content and the inputs on theirs,
-    so a host that differs anyway gets misses, not another host's objects."""
+    It names the same golden, VM shape and compiler line; it does not prove
+    the two disks hold the same bytes. The shape keys say nothing about Xcode,
+    so ``compiler`` is the field that tells two toolchains apart.
+
+    ``CCACHE_COMPILERCHECK=content`` hashes the file ccache is handed. The gate
+    guests compile through ``/usr/bin/cc`` and ``/usr/bin/c++``, the xcrun shim,
+    so it does not hash clang itself. What makes a differing host miss is the
+    content of every header in each translation unit's include closure (SDK,
+    libc++, clang resource headers), plus flags and source, hashed in direct and
+    preprocessor mode. A translation unit whose whole include closure is
+    byte-identical under two Xcodes can still take an object a different clang
+    built; a rebake of the mutable ``:latest`` golden on one host already has
+    that exposure."""
     import hashlib  # noqa: PLC0415
 
     out = subprocess.run([tart, "get", golden, "--format", "json"], capture_output=True,
@@ -775,7 +799,7 @@ def identity(golden: str, compiler: str, tart: str = "tart") -> dict[str, object
     shape = golden_shape(out.stdout)
     return {"schema": IDENTITY_SCHEMA, "golden": golden,
             "golden_shape_sha256": hashlib.sha256(shape.encode()).hexdigest(),
-            "compiler": compiler.strip()}
+            "compiler": check_compiler(compiler)}
 
 
 def check_peer_cache_root(root: str) -> str:
