@@ -132,7 +132,8 @@ class ShellGateTests(Case):
     def test_the_runner_consults_the_gate_before_claiming(self) -> None:
         text = (ROOT / "providers/tart-macos/runner.sh").read_text()
         self.assertIn('tartci_pr_head_yield_gate "$selected_labels" || ph=1', text)
-        self.assertIn('[ "$ph" -eq 0 ] && resv="$(tartci_warm_or_claim_slot', text)
+        self.assertIn('[ "$ph" -eq 0 ] && [ "$pc" -eq 0 ] && [ "$sp" -eq 0 ] '
+                      '&& resv="$(tartci_warm_or_claim_slot', text)
 
 
 class ProfileTests(unittest.TestCase):
