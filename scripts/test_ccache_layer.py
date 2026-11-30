@@ -793,8 +793,8 @@ class BootTests(Base):
 class SeedTests(Base):
     """Warming an empty host store from the keys a trusted peer promoted."""
 
-    IDENTITY = {"schema": 1, "golden": "pulp-build-runner:latest",
-                "golden_config_sha256": "a" * 64, "compiler": "Apple clang version 17.0.0"}
+    IDENTITY = {"schema": 2, "golden": "pulp-build-runner:latest",
+                "golden_shape_sha256": "a" * 64, "compiler": "Apple clang version 17.0.0"}
 
     def setUp(self) -> None:
         # Before any fixture: a skip from setUp never reaches tearDown.
@@ -821,6 +821,10 @@ class SeedTests(Base):
         self.ssh = self.tmp / "fake-ssh"
         self.ssh.write_text(f'#!/bin/sh\nfor a; do last=$a; done\nPATH={shim}:$PATH exec sh -c "$last"\n')
         self.ssh.chmod(0o755)
+
+    # A schema-1 identity hashed the raw ``tart get`` output; it is retired.
+    SCHEMA1 = {"schema": 1, "golden": "pulp-build-runner:latest",
+               "golden_config_sha256": "a" * 64, "compiler": "Apple clang version 17.0.0"}
 
     def identity_file(self, name: str, **changes: object) -> Path:
         path = self.tmp / f"{name}.identity.json"
@@ -897,7 +901,7 @@ class SeedTests(Base):
     def test_a_mismatched_image_or_compiler_is_refused_before_any_pull(self) -> None:
         marker = self.tmp / "pulled"
         self.ssh.write_text(f"#!/bin/sh\ntouch {marker}\n")
-        for field, value in (("golden_config_sha256", "b" * 64),
+        for field, value in (("golden_shape_sha256", "b" * 64),
                              ("compiler", "Apple clang version 16.0.0"),
                              ("golden", "pulp-build-runner:old")):
             with self.subTest(field):
@@ -910,8 +914,10 @@ class SeedTests(Base):
         # The same bad file on both sides, so equality cannot be what refuses it.
         for name, text in (("json", "{not json"),
                            ("extra", json.dumps({**self.IDENTITY, "extra": 1})),
-                           ("hex64", json.dumps({**self.IDENTITY, "golden_config_sha256": "XYZ"})),
-                           ("blank", json.dumps({**self.IDENTITY, "compiler": " "}))):
+                           ("hex64", json.dumps({**self.IDENTITY, "golden_shape_sha256": "XYZ"})),
+                           ("blank", json.dumps({**self.IDENTITY, "compiler": " "})),
+                           ("schema1", json.dumps(self.SCHEMA1)),
+                           ("schema1-relabelled", json.dumps({**self.SCHEMA1, "schema": 2}))):
             with self.subTest(name):
                 bad = self.tmp / f"bad-{name}.json"
                 bad.write_text(text)
@@ -1029,17 +1035,100 @@ class SeedTests(Base):
         self.assertEqual(names, [f"remote/ab/{'1' * 38}"])
         self.assertFalse((self.tmp / "pwned").exists())
 
-    def test_identity_hashes_the_golden_configuration(self) -> None:
-        fake = self.tmp / "tart"
-        fake.write_text('#!/bin/sh\nprintf \'{"cpuCount":8,"os":"darwin"}\'\n')
+    # ``tart get pulp-build-runner:latest --format json`` as printed on m1
+    # (Tart 2.36.0) and m5studio (Tart 2.38.0), 2026-11-29: the same golden,
+    # a different Size and a different key order.
+    TART_GET_M1 = b"""{
+  "Display" : "1024x768",
+  "OS" : "darwin",
+  "State" : "stopped",
+  "DiskFormat" : "raw",
+  "Size" : "45.796",
+  "CPU" : 4,
+  "Disk" : 150,
+  "Running" : false,
+  "Memory" : 8192
+}
+"""
+    TART_GET_M5STUDIO = b"""{
+  "CPU" : 4,
+  "State" : "stopped",
+  "Running" : false,
+  "Size" : "49.923",
+  "DiskFormat" : "raw",
+  "OS" : "darwin",
+  "Memory" : 8192,
+  "Display" : "1024x768",
+  "Disk" : 150
+}
+"""
+
+    def fake_tart(self, name: str, stdout: bytes) -> Path:
+        out = self.tmp / f"{name}.json"
+        out.write_bytes(stdout)
+        fake = self.tmp / f"tart-{name}"
+        fake.write_text(f"#!/bin/sh\ncat {out}\n")
         fake.chmod(0o755)
-        value = cl.identity("pulp-build-runner:latest", "Apple clang version 17.0.0\n", str(fake))
+        return fake
+
+    def identity_of(self, name: str, stdout: bytes) -> dict:
+        return cl.identity("pulp-build-runner:latest", "Apple clang version 17.0.0\n",
+                           str(self.fake_tart(name, stdout)))
+
+    def test_identity_ignores_size_state_and_key_order(self) -> None:
+        m1 = self.identity_of("m1", self.TART_GET_M1)
+        m5 = self.identity_of("m5studio", self.TART_GET_M5STUDIO)
+        self.assertEqual(m1, m5)
+        running = json.loads(self.TART_GET_M1)
+        running.update(State="running", Running=True, Size="51.002")
+        self.assertEqual(self.identity_of("running", json.dumps(running).encode()), m1)
+
+    def test_two_identities_that_differ_only_in_size_and_key_order_seed(self) -> None:
+        self.peer_entry("ab" + "1" * 38, entry(0))
+        files = {}
+        for name, stdout in (("m1", self.TART_GET_M1), ("m5studio", self.TART_GET_M5STUDIO)):
+            files[name] = self.tmp / f"{name}.identity.json"
+            files[name].write_text(json.dumps(self.identity_of(name, stdout)))
+        counts = self.run_seed(local_identity=files["m1"], peer_identity=files["m5studio"])
+        self.assertEqual(counts["promoted"], 1)
+
+    def test_identity_differs_when_the_vm_shape_differs(self) -> None:
+        base = self.identity_of("base", self.TART_GET_M1)
+        for key, value in (("CPU", 8), ("Memory", 16384), ("Disk", 200), ("OS", "linux"),
+                           ("DiskFormat", "asif"), ("Display", "1920x1080"), ("CPU", "4")):
+            with self.subTest(key=key, value=value):
+                config = json.loads(self.TART_GET_M1)
+                config[key] = value
+                other = self.identity_of(f"other-{key}", json.dumps(config).encode())
+                self.assertNotEqual(other["golden_shape_sha256"], base["golden_shape_sha256"])
+
+    def test_identity_refuses_tart_output_without_a_shape_key(self) -> None:
+        for key in cl.GOLDEN_SHAPE_KEYS:
+            with self.subTest(key=key):
+                config = json.loads(self.TART_GET_M1)
+                del config[key]
+                with self.assertRaisesRegex(cl.SeedError, key):
+                    self.identity_of(f"missing-{key}", json.dumps(config).encode())
+        for name, stdout in (("text", b"not json"), ("list", b"[1]")):
+            with self.subTest(name), self.assertRaises(cl.SeedError):
+                self.identity_of(name, stdout)
+
+    def test_identity_is_schema_2_and_loads(self) -> None:
+        value = self.identity_of("m1", self.TART_GET_M1)
         path = self.tmp / "id.json"
         path.write_text(json.dumps(value))
+        self.assertEqual(value["schema"], 2)
         self.assertEqual(cl.load_identity(path)["compiler"], "Apple clang version 17.0.0")
         import hashlib  # noqa: PLC0415
-        self.assertEqual(value["golden_config_sha256"],
-                         hashlib.sha256(b'{"cpuCount":8,"os":"darwin"}').hexdigest())
+        shape = (b'{"CPU":4,"Disk":150,"DiskFormat":"raw","Display":"1024x768",'
+                 b'"Memory":8192,"OS":"darwin"}')
+        self.assertEqual(value["golden_shape_sha256"], hashlib.sha256(shape).hexdigest())
+
+    def test_a_schema_1_identity_is_refused_as_retired(self) -> None:
+        old = self.tmp / "old.identity.json"
+        old.write_text(json.dumps(self.SCHEMA1))
+        self.assert_refused("retired", local_identity=old, peer_identity=old)
+        self.assert_refused("retired", peer_identity=old)
 
 
 class ProfileTests(unittest.TestCase):

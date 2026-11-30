@@ -1118,12 +1118,32 @@ used them; removing an entry only causes a miss):
     while IFS= read -r k; do rm -f -- "${k%"${k#??}"}/${k#??}"; done \
       < "$CACHE_ROOT/ccache-layer-state/promotions/seed-<peer>-<ts>-<id>.keys"
 
-Both lanes must run the same golden and compiler, or the seed only costs disk
-(`CCACHE_COMPILERCHECK=content` keys each entry on the compiler, so a mismatch
-misses rather than links the wrong object). On each host, write the identity
-with the gate golden and the guest compiler's version line (from a gate job log,
-or `xcrun clang --version | head -1` in a booted clone):
+Both lanes must run the same golden and compiler. The identity (schema 2) is
+the golden's name, the guest compiler's version line, and `golden_shape_sha256`:
+the SHA-256 of the golden's `tart get --format json` reduced to `CPU`, `Memory`,
+`Disk`, `DiskFormat`, `Display` and `OS`, with sorted keys. `Size` (the disk's
+used bytes), `State` and `Running` change with use and between hosts, and the key
+order differs between Tart versions, so they are left out; a missing key refuses.
+Hosts on the same golden and compiler match even when their Tart versions differ.
 
+The identity is a guard against an operator mistake, not a proof that the two
+disks hold the same bytes: tartci records no content digest for a macOS golden.
+The correctness guard is `CCACHE_COMPILERCHECK=content`, which the gate guests
+set (`providers/tart-macos/runner.sh`): each entry is keyed on the compiler
+binary's content and each input's content, so a host whose compiler or SDK
+differs anyway gets misses, never another host's objects, and the seed only
+costs disk.
+
+A schema-1 identity (the SHA-256 of the raw `tart get` output, which never
+matched across hosts) is refused as retired; regenerate both files.
+
+On each host, write the identity with the gate golden and the guest compiler's
+version line (from a gate job log, or `xcrun clang --version | head -1` in a
+booted clone). Point Tart at the host's fleet store (`host.tart_home` in
+`~/.config/tartci/macos-fleet-profile.toml`), or `tart get` reads the default
+store, which may hold another copy of the golden or none:
+
+    TART_HOME=<host.tart_home> \
     python3 scripts/ccache_layer.py --root "$CACHE_ROOT/ccache-layers-v1" \
       --state "$CACHE_ROOT/ccache-layer-state" identity \
       --golden pulp-build-runner:latest --compiler "Apple clang version ..." \
