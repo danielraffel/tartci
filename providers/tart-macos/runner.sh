@@ -566,6 +566,8 @@ source "$TARTCI_ROOT/providers/tart-macos/claim-delay.lib.sh"
 source "$TARTCI_ROOT/providers/tart-macos/slot-priority.lib.sh"
 # shellcheck source=providers/tart-macos/pr-class-yield.lib.sh
 source "$TARTCI_ROOT/providers/tart-macos/pr-class-yield.lib.sh"
+# shellcheck source=providers/tart-macos/pr-head-yield.lib.sh
+source "$TARTCI_ROOT/providers/tart-macos/pr-head-yield.lib.sh"
 # shellcheck source=providers/tart-macos/vm-dhcp.lib.sh
 source "$TARTCI_ROOT/providers/tart-macos/vm-dhcp.lib.sh"
 # shellcheck source=providers/tart-macos/runner-breaker.lib.sh
@@ -4188,12 +4190,22 @@ if [ "$LOOP" = 1 ]; then
        && [ "${hh:-0}" -eq 0 ] && [ "$ws" -eq 0 ] && [ -z "$WARM_VM" ]; then
       tartci_pr_class_yield_gate "$selected_labels" "$selected_tier" "$cap" "$r" || pc=1
     fi
+    # PR-head yield (opt-in, pr-head-yield.lib.sh): a PR-head claim waits while
+    # another repository on this host has queued merge-group work and this
+    # repository has none of merge-group or release class. Unset, or any
+    # unknown, claims as before. No GitHub call.
+    ph=0
+    if [ "$sp" -eq 0 ] && [ "$pc" -eq 0 ] && [ "${q:-0}" -gt 0 ] \
+       && { [ "${p:-0}" -eq 0 ] || [ "${yb:-0}" -gt 0 ]; } \
+       && [ "${hh:-0}" -eq 0 ] && [ "$ws" -eq 0 ] && [ -z "$WARM_VM" ]; then
+      tartci_pr_head_yield_gate "$selected_labels" || ph=1
+    fi
     # Idle gate: boot only when (1) this lane has work, (2) a VM slot is free,
     # (3) no higher-priority lane is waiting/running, and (4) the host is healthy.
     # (3) is always satisfied when the priority feature is off (priority_demand
     # returns 0) and (4) when host-health yield is off (host_health_yield returns
     # 0), so this is a no-op for a runner with neither feature enabled.
-    if [ "${q:-0}" -gt 0 ] && { [ "${p:-0}" -eq 0 ] || [ "${yb:-0}" -gt 0 ]; } && [ "${hh:-0}" -eq 0 ] && [ "$ws" -eq 0 ] && [ "$pc" -eq 0 ] && [ "$sp" -eq 0 ] && resv="$(tartci_warm_or_claim_slot "$cap" "$r")" && [ -n "$resv" ]; then
+    if [ "${q:-0}" -gt 0 ] && { [ "${p:-0}" -eq 0 ] || [ "${yb:-0}" -gt 0 ]; } && [ "${hh:-0}" -eq 0 ] && [ "$ws" -eq 0 ] && [ "$ph" -eq 0 ] && [ "$pc" -eq 0 ] && [ "$sp" -eq 0 ] && resv="$(tartci_warm_or_claim_slot "$cap" "$r")" && [ -n "$resv" ]; then
       CURRENT_RESV="$resv"
       # Holding a slot now; this lane no longer competes for one.
       tartci_slot_priority_withdraw
@@ -4339,6 +4351,18 @@ if [ "$LOOP" = 1 ]; then
       note "deferring ${POLL}s (queued=$q running_macos_vms=$r/$cap) — PR-class yield: merge-group work is queued for $REPO (holding the slot)"
       event demand_waiting "queued=$q running=$r/$cap reserved=$reserved reason=pr_class_yield" \
         queued="$q" running="$r" cap="$cap" poll="$POLL" reason=pr_class_yield reserved="$reserved"
+      heartbeat waiting
+      sleep "$POLL"
+    elif [ "$ph" -eq 1 ]; then
+      # Another repository's merge group waits for the capacity this PR-head
+      # VM would take. Neither a lease waiter nor a slot intent: either would
+      # rank this lane against the lane it is making room for.
+      tartci_slot_priority_withdraw
+      tartci_vm_lease_waiter_withdraw
+      reserved="$(tartci_count_reservations)"
+      note "deferring ${POLL}s (queued=$q running_macos_vms=$r/$cap) — PR-head yield: $TARTCI_PR_HEAD_YIELD_REPO has queued merge-group work"
+      event demand_waiting "queued=$q running=$r/$cap reserved=$reserved reason=pr_head_yield" \
+        queued="$q" running="$r" cap="$cap" poll="$POLL" reason=pr_head_yield reserved="$reserved"
       heartbeat waiting
       sleep "$POLL"
     elif [ "$ws" -eq 1 ]; then
