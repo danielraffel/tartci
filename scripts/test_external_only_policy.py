@@ -385,6 +385,10 @@ class CliTests(unittest.TestCase):
         profile = Path(self.tmp.name) / "fleet.toml"
         profile.write_text('[host]\nid = "t"\nexternal_root = "/Volumes/Example2"\n')
         env = dict(self.env, TARTCI_FLEET_PROFILE=str(profile), HOME=self.tmp.name)
+        # A relative PYTHONPATH (prepush runs with PYTHONPATH=scripts) cannot be
+        # made absolute once the cwd is gone, and Python 3.15 aborts at startup.
+        # The script finds its own imports beside itself.
+        env.pop("PYTHONPATH", None)
         proc = subprocess.run([sys.executable, "-c", script], text=True, capture_output=True, env=env, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
