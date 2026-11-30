@@ -353,11 +353,12 @@ label = "vellum-sterile-consumer"
 workflow = "Locked macOS GPU proof"
 runner_group_id = 8
 
-[[lane.tier]]
-label = "vellum-build-macos-merge-group"
-workflow = "Locked macOS GPU proof"
-runner_group_id = 8
-
+# No vellum-build-macos-merge-group tier on m1 (2026-11-30). A merge-group
+# proof blocks every queue entry behind it, and m1 runs Vellum's GPU proof in
+# about 75 min against 44 on m5studio and 54 on m3 (group #868 held #869,
+# #875, #879 and #881 behind it). m3 and m5studio serve that class; m1 keeps
+# PR proofs and sterile-consumer, like its Pulp lane.
+# Rollback: restore the merge-group tier between the two below and re-render.
 [[lane.tier]]
 label = "vellum-build-macos"
 workflow = "Locked macOS GPU proof"
