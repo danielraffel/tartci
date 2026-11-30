@@ -480,7 +480,9 @@ class ProfileTests(unittest.TestCase):
 
     def with_keys(self, lines: str) -> str:
         body = self.PATH.read_text()
-        anchor = 'priority = "vm"\n'
+        # The vellum lane's own priority line, told from the two other
+        # gate-priority lanes by the comment that follows it.
+        anchor = 'priority = "gate"\n# Count peers\' in-flight boots'
         self.assertEqual(body.count(anchor), 1)
         # The yield needs a tier after merge-group; m5studio serves PR first, so
         # these tests put its two tiers in merge-group-first order (as m3 has).
@@ -490,7 +492,8 @@ class ProfileTests(unittest.TestCase):
               'workflow = "Locked macOS GPU proof"\nrunner_group_id = 8\n')
         self.assertEqual(body.count(pr + mg), 1)
         body = body.replace(pr + mg, mg + "\n" + pr.rstrip("\n") + "\n", 1)
-        return body.replace(anchor, anchor + lines, 1)
+        return body.replace(
+            anchor, 'priority = "gate"\n' + lines + anchor[len('priority = "gate"\n'):], 1)
 
     # Owner decision 2026-11-28: only m3 enables it.
     ENABLED_PROFILES = ("m3-macos-fleet.toml",)
