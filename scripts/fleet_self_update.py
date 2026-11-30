@@ -134,6 +134,9 @@ HOST_CONDITION_CODES = frozenset({"host_idle_sleep_enabled", "power_unverified",
                                   "disk_pressure"})
 VERIFY_SETTLE_SECONDS = 180
 VERIFY_SETTLE_POLL_SECONDS = 10
+# How long verify waits for every installed lane to write a start-up event.
+LANE_START_WAIT_SECONDS = 120
+LANE_START_POLL_SECONDS = 5
 # During a launchd timer stall (stall_since) launchd starts nothing on its own,
 # so after `pool on` the update itself demand-spawns every lane and waits this
 # long for each to run, re-kicking one that is not running on every poll (a lane
@@ -5270,6 +5273,7 @@ class Run:
                 raise Refused(f"sealed-launcher post-pin installer staging refused: {dry.text}")
             self.receipt.step("install-dry-run", "staging checks ok; pin validation runs in install --apply")
         self.phase = "install"
+        self.install_started = sys_.now()
         self._install(self.install_args)
         self.receipt.step("install", f"applied {self.target[:12]}")
         self.phase = "relay"
@@ -5285,7 +5289,8 @@ class Run:
                 raise LauncherConsent(self.pool_on_text)
             raise Failed("pool on failed after install")
         self.phase = "verify"
-        verify(cfg, sys_, self.target, self.receipt)
+        verify(cfg, sys_, self.target, self.receipt,
+               lane_start_since=getattr(self, "install_started", None))
         self._publish_tart()
         self.phase = "support-agents"
         self._support_agents()
@@ -6546,7 +6551,63 @@ def verify_held(cfg: Config, sys_: System, target: str, receipt: Receipt) -> Non
                  "(lanes not started: the operator's pool on proves them)")
 
 
-def verify(cfg: Config, sys_: System, target: str, receipt: Receipt) -> None:
+def lane_start_problems(cfg: Config, sys_: System, since: float) -> tuple[list[str], str]:
+    """(problems, note): each installed lane must write a start-up event to its
+    own events.jsonl at or after `since`, within LANE_START_WAIT_SECONDS.
+
+    A lane that crash-looped (m3 vellum-gate-pr, 2026-11-29: about 1,800 exits
+    in 8 h; 2026-09-13: 3,684 launches) passed every other check here. Only
+    that the loop is alive is proved, not that a job ran. A generation whose
+    runner.sh does not write the event, or a receipt without a support root,
+    is not checked: said in the note, not a failure.
+    """
+    import lane_crash_loop  # noqa: PLC0415 - sibling module
+    receipt = _read_json(cfg.install_receipt) or {}
+    support = receipt.get("support") if isinstance(receipt.get("support"), dict) else {}
+    root = support.get("root")
+    if not isinstance(root, str) or not root:
+        return [], "start-up not checked: the install receipt names no support root"
+    runner = Path(root) / "providers" / "tart-macos" / "runner.sh"
+    try:
+        writes = "supervisor_start" in runner.read_text(errors="replace")
+    except OSError:
+        writes = False
+    if not writes:
+        return [], f"start-up not checked: {runner} writes no supervisor_start event"
+    import plistlib  # noqa: PLC0415
+    python = installed_lane_python(cfg.home) or "python3"
+    rendered = cfg.state_dir / "verify-start-render"
+    shutil.rmtree(rendered, ignore_errors=True)
+    result = _run_twice(sys_, [python, "scripts/macos_fleet_lanes.py", "render",
+                               str(cfg.installed_profile), "--output", str(rendered)], cwd=root,
+                        env={"TARTCI_RENDER_PYTHON": python} if python.startswith("/") else None,
+                        timeout=SCAN_ARGS_TIMEOUT_SECONDS)
+    if result.rc != 0:
+        # scan-args reports an unrenderable profile; this is not a second verdict.
+        return [], f"start-up not checked: the profile render exited {result.rc}"
+    logs: dict[str, str] = {}
+    for plist in sorted(rendered.glob("*.plist")):
+        try:
+            env = plistlib.loads(plist.read_bytes()).get("EnvironmentVariables") or {}
+        except (OSError, plistlib.InvalidFileException, ValueError):
+            continue
+        if env.get("TARTCI_EVENT_LOG"):
+            logs[str(env.get("TARTCI_QUEUE_LANE_ID") or plist.stem)] = str(env["TARTCI_EVENT_LOG"])
+    deadline = sys_.now() + LANE_START_WAIT_SECONDS
+    while True:
+        waiting = {lane: log for lane, log in logs.items()
+                   if not lane_crash_loop.startup_seen(log, since)}
+        if not waiting or sys_.now() >= deadline:
+            break
+        sys_.sleep(LANE_START_POLL_SECONDS)
+    problems = [f"lane {lane} wrote no start-up event to {log} after the install "
+                f"(waited {LANE_START_WAIT_SECONDS} s); it may be crash-looping"
+                for lane, log in sorted(waiting.items())]
+    return problems, f"{len(logs) - len(waiting)} of {len(logs)} lanes logged a start-up event"
+
+
+def verify(cfg: Config, sys_: System, target: str, receipt: Receipt,
+           lane_start_since: float | None = None) -> None:
     """Pool on, fleet ready, executing `target`, guard present, and every
     lane's queue scan accepts its arguments.
 
@@ -6574,6 +6635,12 @@ def verify(cfg: Config, sys_: System, target: str, receipt: Receipt) -> None:
                      + (f"; {scan.note}" if scan.note else ""), ok=False)
     else:
         receipt.step("scan-args", scan.note)
+    if lane_start_since is not None:
+        started, note = lane_start_problems(cfg, sys_, lane_start_since)
+        if started:
+            receipt.step("lane-start", "; ".join(started)[:1500], ok=False)
+            raise Failed(f"verification of {target[:12]}: " + "; ".join(started))
+        receipt.step("lane-start", note)
     receipt.step("verify", f"pool on and ready, executing {target[:12]}, guard present")
 
 
