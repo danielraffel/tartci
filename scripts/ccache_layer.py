@@ -694,7 +694,19 @@ def process(layout: Layout, name: str, is_present: Callable[[str], bool],
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 PEER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
-IDENTITY_FIELDS = ("golden", "golden_config_sha256", "compiler")
+IDENTITY_SCHEMA = 2
+IDENTITY_FIELDS = ("golden", "golden_shape_sha256", "compiler")
+# The ``tart get --format json`` keys that describe the golden's VM shape.
+# An allowlist: Size (the disk's current used bytes), State and Running change
+# with use and between hosts, the key order differs between Tart versions, and
+# a key one Tart version adds must not make two hosts on the same golden differ.
+# Every key here must be present; a missing one refuses rather than hashing less.
+GOLDEN_SHAPE_KEYS = ("CPU", "Memory", "Disk", "DiskFormat", "Display", "OS")
+# The compiler line must carry Apple's clang build number, as
+# ``xcrun clang --version | head -1`` prints it ("Apple clang version 21.0.0
+# (clang-2100.1.1.101)"): the marketing version alone is shared by several
+# Xcode builds, and this field is the only one that tells two toolchains apart.
+COMPILER_BUILD = re.compile(r"\(clang-[0-9]+(\.[0-9]+)*\)")
 DEFAULT_PEER_CACHE_ROOT = "~/.cache/pulp-ci"
 CACHE_ROOT_SHAPE = re.compile(r"^(~/|/)[A-Za-z0-9._/-]*$")
 # The September write-isolation opt-in kept its store at
@@ -713,34 +725,81 @@ class SeedError(Exception):
 
 
 def load_identity(path: Path) -> dict[str, str]:
-    """A lane identity: the gate golden's name, the sha256 of its ``tart get``
-    configuration, and the guest compiler's version line. Strict schema."""
+    """A lane identity: the gate golden's name, the sha256 of its VM shape (see
+    ``golden_shape``), and the guest compiler's version line. Strict schema."""
     try:
         value = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
         raise SeedError(f"unreadable identity {path}: {exc}") from exc
+    if isinstance(value, dict) and value.get("schema") == 1:
+        # Schema 1 hashed the raw ``tart get`` output, Size and key order
+        # included, so it never matched across hosts and must not be compared.
+        raise SeedError(f"identity {path} is schema 1, retired: "
+                        f"regenerate it with `ccache_layer.py identity` (schema {IDENTITY_SCHEMA})")
     if not isinstance(value, dict) or set(value) != {"schema", *IDENTITY_FIELDS} \
-            or value.get("schema") != 1:
-        raise SeedError(f"identity {path} must be schema 1 with exactly {IDENTITY_FIELDS}")
+            or value.get("schema") != IDENTITY_SCHEMA:
+        raise SeedError(f"identity {path} must be schema {IDENTITY_SCHEMA} "
+                        f"with exactly {IDENTITY_FIELDS}")
     for key in IDENTITY_FIELDS:
         if not isinstance(value[key], str) or not value[key].strip():
             raise SeedError(f"identity {path} field {key} must be a non-empty string")
-    if not HEX64.fullmatch(value["golden_config_sha256"]):
-        raise SeedError(f"identity {path} golden_config_sha256 must be lowercase SHA-256")
+    if not HEX64.fullmatch(value["golden_shape_sha256"]):
+        raise SeedError(f"identity {path} golden_shape_sha256 must be lowercase SHA-256")
+    check_compiler(value["compiler"])
     return {key: value[key] for key in IDENTITY_FIELDS}
 
 
+def check_compiler(line: str) -> str:
+    """The guest compiler's version line, which must name a clang build."""
+    if not COMPILER_BUILD.search(line):
+        raise SeedError(f"compiler {line.strip()!r} has no clang build number such as "
+                        "(clang-2100.1.1.101); copy the whole line from this host's gate "
+                        "job log or `xcrun clang --version | head -1` in a booted clone")
+    return line.strip()
+
+
+def golden_shape(tart_get_stdout: bytes) -> str:
+    """The canonical JSON of the golden's VM shape: ``GOLDEN_SHAPE_KEYS`` only,
+    sorted, compact, values as Tart printed them (a type change mismatches)."""
+    try:
+        config = json.loads(tart_get_stdout)
+    except ValueError as exc:
+        raise SeedError(f"tart get output is not JSON: {exc}") from exc
+    if not isinstance(config, dict):
+        raise SeedError("tart get output is not a JSON object")
+    missing = [key for key in GOLDEN_SHAPE_KEYS if key not in config]
+    if missing:
+        raise SeedError(f"tart get output lacks {missing}")
+    return json.dumps({key: config[key] for key in GOLDEN_SHAPE_KEYS},
+                      sort_keys=True, separators=(",", ":"))
+
+
 def identity(golden: str, compiler: str, tart: str = "tart") -> dict[str, object]:
-    """This host's lane identity, from ``tart get <golden> --format json``."""
+    """This host's lane identity, from ``tart get <golden> --format json``.
+
+    It names the same golden, VM shape and compiler line; it does not prove
+    the two disks hold the same bytes. The shape keys say nothing about Xcode,
+    so ``compiler`` is the field that tells two toolchains apart.
+
+    ``CCACHE_COMPILERCHECK=content`` hashes the file ccache is handed. The gate
+    guests compile through ``/usr/bin/cc`` and ``/usr/bin/c++``, the xcrun shim,
+    so it does not hash clang itself. What makes a differing host miss is the
+    content of every header in each translation unit's include closure (SDK,
+    libc++, clang resource headers), plus flags and source, hashed in direct and
+    preprocessor mode. A translation unit whose whole include closure is
+    byte-identical under two Xcodes can still take an object a different clang
+    built; a rebake of the mutable ``:latest`` golden on one host already has
+    that exposure."""
     import hashlib  # noqa: PLC0415
 
     out = subprocess.run([tart, "get", golden, "--format", "json"], capture_output=True,
                          timeout=60, check=False)
     if out.returncode != 0 or not out.stdout.strip():
         raise SeedError(f"tart get {golden} failed (rc={out.returncode})")
-    return {"schema": 1, "golden": golden,
-            "golden_config_sha256": hashlib.sha256(out.stdout).hexdigest(),
-            "compiler": compiler.strip()}
+    shape = golden_shape(out.stdout)
+    return {"schema": IDENTITY_SCHEMA, "golden": golden,
+            "golden_shape_sha256": hashlib.sha256(shape.encode()).hexdigest(),
+            "compiler": check_compiler(compiler)}
 
 
 def check_peer_cache_root(root: str) -> str:

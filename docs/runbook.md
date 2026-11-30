@@ -1118,15 +1118,51 @@ used them; removing an entry only causes a miss):
     while IFS= read -r k; do rm -f -- "${k%"${k#??}"}/${k#??}"; done \
       < "$CACHE_ROOT/ccache-layer-state/promotions/seed-<peer>-<ts>-<id>.keys"
 
-Both lanes must run the same golden and compiler, or the seed only costs disk
-(`CCACHE_COMPILERCHECK=content` keys each entry on the compiler, so a mismatch
-misses rather than links the wrong object). On each host, write the identity
-with the gate golden and the guest compiler's version line (from a gate job log,
-or `xcrun clang --version | head -1` in a booted clone):
+Both lanes must run the same golden and compiler. The identity (schema 2) is
+the golden's name, the guest compiler's version line, and `golden_shape_sha256`:
+the SHA-256 of the golden's `tart get --format json` reduced to `CPU`, `Memory`,
+`Disk`, `DiskFormat`, `Display` and `OS`, with sorted keys. `Size` (the disk's
+used bytes), `State` and `Running` change with use and between hosts, and the key
+order differs between Tart versions, so they are left out; a missing key refuses.
+Hosts on the same golden and compiler match even when their Tart versions differ.
 
+The shape keys say nothing about Xcode, the SDK or macOS: they catch a golden
+name that points at a differently shaped VM and nothing else. The `compiler`
+line is the only field that tells two toolchains apart, so it must carry the
+clang build number, for example `Apple clang version 21.0.0
+(clang-2100.1.1.101)`; a line without `(clang-<build>)` is refused. Read each
+host's line from that host's own gate job log (the Pulp job's toolchain check
+prints `clang++: Apple clang version ...`) or `xcrun clang --version | head -1` in a booted clone
+of that host's golden. Never paste one host's line into both files.
+
+The identity is a guard against an operator mistake, not a proof that the two
+disks hold the same bytes: tartci records no content digest for a macOS golden.
+`CCACHE_COMPILERCHECK=content`, which the gate guests set
+(`providers/tart-macos/runner.sh`), hashes the file ccache is handed. The Pulp
+gate builds through `/usr/bin/cc` and `/usr/bin/c++` (CMake's `Check for working
+CXX compiler: /usr/bin/c++`), which is the xcrun shim, one file shared by many
+`/usr/bin` tools, so it does not hash clang itself. What makes a differing host
+miss is the content of every header in each translation unit's include closure
+(SDK, libc++, clang resource headers), plus flags and source, hashed in direct
+and preprocessor mode. The residual risk: a translation unit whose whole include
+closure is byte-identical under two Xcodes can take an object a different clang
+built. A rebake of the mutable `:latest` golden on one host already carries the
+same exposure; the build-number check on `compiler` keeps a seed from adding a
+new one.
+
+A schema-1 identity (the SHA-256 of the raw `tart get` output, which never
+matched across hosts) is refused as retired; regenerate both files.
+
+On each host, write the identity with the gate golden and that host's compiler
+line. Point Tart at the host's fleet store (`host.tart_home` in
+`~/.config/tartci/macos-fleet-profile.toml`), or `tart get` reads the default
+store, which may hold another copy of the golden or none:
+
+    TART_HOME=<host.tart_home> \
     python3 scripts/ccache_layer.py --root "$CACHE_ROOT/ccache-layers-v1" \
       --state "$CACHE_ROOT/ccache-layer-state" identity \
-      --golden pulp-build-runner:latest --compiler "Apple clang version ..." \
+      --golden pulp-build-runner:latest \
+      --compiler "Apple clang version 21.0.0 (clang-2100.1.1.101)" \
       > /tmp/lane.identity.json
 
 Copy the peer's file to the cold host, then run on the cold host:
