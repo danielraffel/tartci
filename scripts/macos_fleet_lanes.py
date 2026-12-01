@@ -178,6 +178,12 @@ LINUX_LANE_GOLDEN = re.compile(r"^[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?$")
 # tartci_linux_softnet_preflight): a copy outside Homebrew, so a pin upgrade
 # cannot replace it and no sudoers rule names a user-writable binary.
 LINUX_LANE_SOFTNET_DIR = "/usr/local/libexec/tartci-softnet"
+# The Softnet release that copy must be: 0.23.0, the binary in the official
+# release archive (sha256 b5daa4e5...56f3e, the Homebrew formula's), which m5s
+# runs with Tart 2.38.0. When the Tart/Softnet pin moves (2.42.0 / 0.26.0),
+# the owner re-copies Softnet and this hash moves in the same change; until
+# then the lane refuses to start rather than run an unexpected binary as root.
+LINUX_LANE_SOFTNET_SHA256 = "5982c8cde55cd039d4aa71add54356224b8b8a040df1a8786f16327b421f701d"
 # The listener output kept on the host per job (the job can write to it).
 LINUX_LANE_MAX_LOG_MB = 16
 VERSION_XYZ = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
@@ -1777,9 +1783,9 @@ def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,
         "TARTCI_LINUX_MIN_RUNNER_VERSION": lane["min_runner_version"],
         "TARTCI_LINUX_MAX_JOB_SECS": str(lane["max_job_seconds"]),
         "TARTCI_LINUX_MAX_LOG_MB": str(LINUX_LANE_MAX_LOG_MB),
-        "TARTCI_LINUX_KNOWN_HOSTS": f"{host['home']}/.config/tartci/linux-lanes/{lane_id}.known_hosts",
-        "TARTCI_LINUX_HOST_KEY_ALIAS": f"tartci-golden-{lane_id}",
+        "TARTCI_LINUX_HOST_KEY_SOURCE": "virtio",
         "TARTCI_SOFTNET_BIN": f"{LINUX_LANE_SOFTNET_DIR}/softnet",
+        "TARTCI_SOFTNET_SHA256": LINUX_LANE_SOFTNET_SHA256,
     }
     pinned_python = os.environ.get("TARTCI_RENDER_PYTHON")
     if pinned_python:

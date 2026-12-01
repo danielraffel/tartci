@@ -18,8 +18,9 @@
 #     never configured (no .runner or .credentials left from a registration);
 #   * no credential in the account's home: no git, gh, netrc or docker
 #     credentials and no SSH private key;
-#   * ~/.ssh/authorized_keys holds exactly one key, the supervisor's
-#     (SUPERVISOR_KEY_BLOB, the base64 field of its public key).
+#   * across every AuthorizedKeysFile sshd reads (sshd -T), exactly one key,
+#     the supervisor's (SUPERVISOR_KEY_BLOB, the base64 field of its public
+#     key).
 #
 # Prints TARTCI_GOLDEN_CHECK lines; exits 1 when any check fails and 2 on bad
 # arguments. The supervisor discards the VM without registering a runner.
@@ -102,12 +103,31 @@ for key in "$HOME"/.ssh/id_*; do
 done
 [ "$credentials" = 1 ] || ok "no credentials in $HOME"
 
-keys="$(grep -Ev '^[[:space:]]*(#|$)' "$HOME/.ssh/authorized_keys" 2>/dev/null || true)"
-key_count="$(printf '%s\n' "$keys" | grep -c . || true)"
-if [ "$key_count" = 1 ] && printf '%s\n' "$keys" | awk -v k="$supervisor_key" '{ for (i = 1; i <= NF; i++) if ($i == k) found = 1 } END { exit !found }'; then
-  ok "authorized_keys holds only the supervisor's key"
+# Every file sshd reads authorized keys from (AuthorizedKeysFile may name
+# several, e.g. authorized_keys2), with %h, %u and %% expanded and relative
+# paths taken from the home directory, as sshd does.
+user="$(id -un)"
+key_files="$(sudo -n sshd -T 2>/dev/null | awk '$1 == "authorizedkeysfile" { for (i = 2; i <= NF; i++) print $i }')"
+if [ -z "$key_files" ]; then
+  bad "sshd -T did not report AuthorizedKeysFile"
 else
-  bad "authorized_keys must hold exactly the supervisor's key (found $key_count key(s))"
+  keys=""
+  while IFS= read -r spec; do
+    [ "$spec" = none ] && continue
+    path="$(printf '%s' "$spec" | sed -e "s|%h|$HOME|g" -e "s|%u|$user|g" -e 's|%%|%|g')"
+    case "$path" in /*) ;; *) path="$HOME/$path" ;; esac
+    [ -f "$path" ] || continue
+    keys="$keys$(grep -Ev '^[[:space:]]*(#|$)' "$path" 2>/dev/null || true)
+"
+  done <<EOF_FILES
+$key_files
+EOF_FILES
+  key_count="$(printf '%s' "$keys" | grep -c . || true)"
+  if [ "$key_count" = 1 ] && printf '%s' "$keys" | awk -v k="$supervisor_key" '{ for (i = 1; i <= NF; i++) if ($i == k) found = 1 } END { exit !found }'; then
+    ok "authorized keys (all AuthorizedKeysFile paths) hold only the supervisor's key"
+  else
+    bad "authorized keys must be exactly the supervisor's key across $(printf '%s' "$key_files" | tr '\n' ' ')(found $key_count key(s))"
+  fi
 fi
 
 exit "$failed"

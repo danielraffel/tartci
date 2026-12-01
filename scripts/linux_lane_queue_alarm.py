@@ -14,7 +14,7 @@ and in-progress runs of the lane's workflow and their jobs. A job still
 `queued`, requesting exactly the lane's labels (case-insensitively):
 
   * while no job of the lane runs, past `queued_alarm_seconds`: "unserved";
-  * while the lane is busy with others, past BACKLOG_FACTOR times that:
+  * while the lane is busy with others, past BACKLOG_MIN_SECS (8 h):
     "backlog" (an ordinary burst stays quiet).
 
 The owner is told once per episode (owner_notify.notify_once, keyed by lane,
@@ -39,9 +39,14 @@ GH_TIMEOUT_SECS = 30
 PAGE = 100
 # Failed reads in a row (one per READ_SECS) before the owner is told.
 FAIL_PASSES = 3
-# Queued behind running jobs of the same lane: a burst, not an outage.
+# Queued behind running jobs of the same lane: a burst, not an outage. With one
+# supervisor a `tests` job holds the lane 30 to 45 minutes, so a wave of ten
+# pushes (fleet-handbook had 38 open PRs on 2026-12-01) leaves the last one
+# queued five to seven hours while the lane is healthy. The backlog alarm fires
+# only past 8 h, a third of GitHub's 24 h queue limit, so it means "this will
+# not drain before GitHub fails it", not "busy".
 BACKLOG_FACTOR = 3
-BACKLOG_MIN_SECS = 5400
+BACKLOG_MIN_SECS = 8 * 3600
 STATE_NAME = "linux-lane-queue-alarm.json"
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -130,7 +135,7 @@ def classify(jobs: list, lane: dict, now: float) -> dict:
     unserved: queued past the lane's alarm while no job of the lane runs, so
     nothing is serving it (lane down, disabled, golden refused). backlog:
     queued while the lane is busy with other jobs; an ordinary burst, alarmed
-    only past BACKLOG_FACTOR times the alarm (at least BACKLOG_MIN_SECS).
+    only past BACKLOG_FACTOR times the alarm, and at least BACKLOG_MIN_SECS.
     """
     labels = lane["labels"]
     running = any(job.get("status") == "in_progress" and _labels_match(job, labels)

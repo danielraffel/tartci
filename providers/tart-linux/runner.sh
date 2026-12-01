@@ -107,16 +107,41 @@ if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then
   # Nothing from the host's SSH setup reaches an isolated guest: no user or
   # system ssh config, no agent, no forwarding. The host key is used as the
   # client key only and is never copied in. ssh takes the first value of an
-  # option, so the list is rebuilt rather than appended to: the guest must
-  # present the golden's pinned host key, or nothing is sent to it.
-  SSH_OPTS=(-F /dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o BatchMode=yes
+  # option, so the list is rebuilt rather than appended to. Host keys are
+  # added per VM in run_one (isolated_pin_guest_host_key): until then every
+  # ssh refuses, because no key is trusted.
+  SSH_BASE_OPTS=(-F /dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o BatchMode=yes
     -o IdentitiesOnly=yes -o IdentityAgent=none -o ForwardAgent=no
     -o ClearAllForwardings=yes)
-  while IFS= read -r pinned_option; do
-    SSH_OPTS+=("$pinned_option")
-  done < <(tartci_linux_pinned_ssh_options)
+  SSH_OPTS=(${SSH_BASE_OPTS[@]+"${SSH_BASE_OPTS[@]}"} -o StrictHostKeyChecking=yes
+    -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no)
+  SSH_DENY_OPTS=(${SSH_OPTS[@]+"${SSH_OPTS[@]}"})
   unset SSH_AUTH_SOCK SSH_AGENT_PID
 fi
+
+# Isolated lane: make this clone generate fresh SSH host keys and read the new
+# public key through the Tart guest agent (virtio, not the network), into a
+# per-VM known_hosts file that every later ssh to this VM requires. A guest
+# answering for this address on the bridge cannot present that key, and no two
+# clones share one (the golden's own keys, possibly public, are never trusted).
+isolated_pin_guest_host_key(){
+  local vm="$1" logdir="$2" key="" ready=0 option
+  for _ in $(seq 1 90); do
+    tart exec "$vm" true >/dev/null 2>&1 && { ready=1; break; }
+    sleep 2
+  done
+  [ "$ready" = 1 ] || { note "guest agent did not answer on $vm"; return 1; }
+  tart exec "$vm" sudo -n sh -c \
+    'rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub && ssh-keygen -A >/dev/null && { systemctl try-reload-or-restart ssh.service || true; }' \
+    >"$logdir/host-key.log" 2>&1 || { note "host key regeneration failed on $vm"; return 1; }
+  key="$(tart exec "$vm" cat /etc/ssh/ssh_host_ed25519_key.pub 2>>"$logdir/host-key.log" || true)"
+  tartci_linux_write_vm_known_hosts "$logdir/known_hosts" "$key" 2>>"$logdir/host-key.log" || return 1
+  SSH_OPTS=(${SSH_BASE_OPTS[@]+"${SSH_BASE_OPTS[@]}"})
+  while IFS= read -r option; do
+    SSH_OPTS+=("$option")
+  done < <(tartci_linux_pinned_ssh_options "$logdir/known_hosts")
+  printf 'TARTCI_DIAG guest_host_key=%s\n' "$(ssh-keygen -lf "$logdir/known_hosts" 2>/dev/null | awk '{print $2}')" >&2
+}
 SMOKE=0
 
 discard_current_linux_vm(){
@@ -363,6 +388,16 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     return 1
   fi
   write_state booted
+  if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then
+    SSH_OPTS=(${SSH_DENY_OPTS[@]+"${SSH_DENY_OPTS[@]}"})
+    if ! isolated_pin_guest_host_key "$vm" "$logdir"; then
+      note "[$i] could not pin $vm's host key through the guest agent — discarding VM before any SSH"
+      prefix_guest_log "$logdir/host-key.log"
+      discard_current_linux_vm
+      runtime_emit_complete fail host_key_failed 1 "$vm" "$vm" "" "$logdir"
+      return 1
+    fi
+  fi
   local sshok=0
   for _ in $(seq 1 90); do ssh -n ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" true 2>/dev/null && { sshok=1; break; }; sleep 2; done
   if [ "$sshok" != 1 ]; then
@@ -588,6 +623,9 @@ if ! lane_problems="$(tartci_linux_lane_config_problems "$LABELS" \
     "${TARTCI_RUNNER_WORKFLOW_NAME:-}" "$(tartci_vm_lease_priority "$LABELS")")"; then
   printf '%s\n' "$lane_problems" >&2
   die "invalid Linux lane isolation configuration"
+fi
+if [ "$SMOKE" = 1 ] && [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" != 1 ]; then
+  die "--smoke proves an isolated lane's checks; it needs the lane's environment (TARTCI_LINUX_ISOLATED_LANE=1)"
 fi
 if tartci_linux_guest_softnet; then
   softnet_problem="$(tartci_linux_softnet_preflight)" \

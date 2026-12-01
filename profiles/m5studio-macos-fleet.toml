@@ -394,8 +394,9 @@ runner_group_id = 8
 # private, so hosted minutes are billed: about 8,800 a month). One job per fresh
 # clone of the Linux golden, discarded after the job. Isolation is fixed by the
 # renderer (validate_linux_lanes, providers/tart-linux/lane-isolation.lib.sh):
-# no host mount, Softnet (no guest-to-guest or LAN reach), a pinned golden host
-# key, password login off and proved from the host before registration, golden
+# no host mount, Softnet (no guest-to-guest or LAN reach), fresh per-VM host
+# keys read through the guest agent, password login off and proved from the
+# host before registration, golden
 # checks, a capped job log, a maximum job time, a non-gate lease. Never a macOS
 # slot and never gate cores.
 # Only `ci` lands here: the exact label below is requested by fleet-handbook's
@@ -404,7 +405,7 @@ runner_group_id = 8
 # cores from 2026-12-01); a second slot only after the stop rule holds.
 # enabled = false until the owner steps in tartci#1438 are done: the
 # root-owned setuid Softnet copy, the bootpd lease backup, the re-baked golden
-# and its pinned host key. Then set true, and self-update installs it.
+# and a passing `--smoke`. Then set true, and self-update installs it.
 # Rollback: revert fleet-handbook's ci.yml change FIRST, then enabled = false
 # (self-update retires the plists) and restore the bootpd lease.
 [[linux_lane]]

@@ -32,9 +32,6 @@ HARDEN = ROOT / "providers/tart-linux/guest-harden.sh"
 CHECKS = ROOT / "providers/tart-linux/golden-checks.sh"
 PROFILE = ROOT / "profiles/m5studio-macos-fleet.toml"
 LANE_LABELS = "self-hosted,Linux,ARM64,fleet-handbook-ci"
-_PIN_DIR = tempfile.TemporaryDirectory()
-KNOWN_HOSTS = Path(_PIN_DIR.name) / "lane.known_hosts"
-KNOWN_HOSTS.write_text("tartci-golden-fleet-handbook-ci ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPinnedKey\n")
 STRICT_ENV = {
     "TARTCI_LINUX_ISOLATED_LANE": "1",
     "TARTCI_LINUX_HOST_CACHE": "0",
@@ -44,15 +41,9 @@ STRICT_ENV = {
     "TARTCI_LINUX_MIN_RUNNER_VERSION": "2.333.0",
     "TARTCI_LINUX_MAX_JOB_SECS": "3600",
     "TARTCI_LINUX_MAX_LOG_MB": "16",
-    "TARTCI_LINUX_KNOWN_HOSTS": str(KNOWN_HOSTS),
-    "TARTCI_LINUX_HOST_KEY_ALIAS": "tartci-golden-fleet-handbook-ci",
+    "TARTCI_LINUX_HOST_KEY_SOURCE": "virtio",
 }
-# Values the renderer writes that differ per host (paths), checked by shape.
-RENDERED_FIXED = {k: v for k, v in STRICT_ENV.items() if k != "TARTCI_LINUX_KNOWN_HOSTS"}
-
-
-def tearDownModule() -> None:
-    _PIN_DIR.cleanup()
+SOFTNET_SHA256 = "5982c8cde55cd039d4aa71add54356224b8b8a040df1a8786f16327b421f701d"
 
 
 def write_exe(path: Path, body: str) -> None:
@@ -127,8 +118,7 @@ class IsolationConfigTests(unittest.TestCase):
             "TARTCI_LINUX_GOLDEN_CHECKS": "",
             "TARTCI_LINUX_MAX_JOB_SECS": "",
             "TARTCI_LINUX_MAX_LOG_MB": "",
-            "TARTCI_LINUX_KNOWN_HOSTS": "",
-            "TARTCI_LINUX_HOST_KEY_ALIAS": "",
+            "TARTCI_LINUX_HOST_KEY_SOURCE": "",
         }
         for key, value in weakenings.items():
             with self.subTest(key=key):
@@ -146,18 +136,11 @@ class IsolationConfigTests(unittest.TestCase):
         self.assertEqual(self.problems(
             STRICT_ENV, labels="self-hosted,Linux,ARM64,Pulp-Build-Linux").returncode, 1)
 
-    def test_isolated_lane_requires_a_pinned_key_for_its_alias(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            other = Path(temp) / "other"
-            other.write_text("someone-else ssh-ed25519 AAAA\n")
-            empty = Path(temp) / "empty"
-            empty.write_text("")
-            link = Path(temp) / "link"
-            link.symlink_to(KNOWN_HOSTS)
-            for value in (str(other), str(empty), str(link), str(Path(temp) / "missing")):
-                with self.subTest(value=value):
-                    proc = self.problems({**STRICT_ENV, "TARTCI_LINUX_KNOWN_HOSTS": value})
-                    self.assertEqual(proc.returncode, 1, proc.stdout)
+    def test_isolated_lane_requires_virtio_host_keys(self) -> None:
+        for value in ("", "network", "pinned"):
+            with self.subTest(value=value):
+                proc = self.problems({**STRICT_ENV, "TARTCI_LINUX_HOST_KEY_SOURCE": value})
+                self.assertEqual(proc.returncode, 1, proc.stdout)
 
     def test_malformed_values_fail_closed(self) -> None:
         for key, value in (("TARTCI_LINUX_HOST_CACHE", "no"), ("TARTCI_LINUX_GUEST_NET", "bridged"),
@@ -166,7 +149,7 @@ class IsolationConfigTests(unittest.TestCase):
                            ("TARTCI_LINUX_MAX_JOB_SECS", "soon"),
                            ("TARTCI_LINUX_MAX_LOG_MB", "0"),
                            ("TARTCI_LINUX_MAX_LOG_MB", "big"),
-                           ("TARTCI_LINUX_HOST_KEY_ALIAS", "a b"),
+                           ("TARTCI_LINUX_HOST_KEY_SOURCE", "network"),
                            ("TARTCI_LINUX_ISOLATED_LANE", "yes")):
             with self.subTest(key=key):
                 self.assertEqual(self.problems({**STRICT_ENV, key: value}).returncode, 1)
@@ -182,6 +165,20 @@ class IsolationConfigTests(unittest.TestCase):
         """C1/C2: no --dir at all; Softnet blocks guest-to-guest and LAN."""
         self.assertEqual(self.run_options(STRICT_ENV), ["--net-softnet"])
         self.assertEqual(self.run_options({}), ["--dir=ccache:/cache/ccache-linux"])
+
+    def test_smoke_requires_the_isolated_lane(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bin").mkdir()
+            for tool in ("tart", "ghapp", "ssh"):
+                write_exe(root / "bin" / tool, f'echo "{tool} $*" >> "{root}/calls.log"\n')
+            env = {"HOME": str(root), "PATH": f"{root}/bin:/usr/bin:/bin",
+                   "TART_HOME": str(root / "vms"), "TARTCI_GH_CLI": "ghapp"}
+            proc = subprocess.run(["bash", str(RUNNER), "--smoke"], env=env, cwd=root,
+                                  capture_output=True, text=True, timeout=60, check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("--smoke proves an isolated lane", proc.stderr)
+            self.assertFalse((root / "calls.log").exists())
 
     def test_supervisor_refuses_to_start_without_the_contract(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -219,6 +216,31 @@ class ListenerLogCapTests(unittest.TestCase):
             self.assertIn("rc=0,0", proc.stdout, proc.stderr)
             self.assertEqual(out.stat().st_size, 1048576)
 
+    def test_assignment_is_seen_through_the_writer_while_the_job_runs(self) -> None:
+        """R1: the monitor must see "Running job:" promptly, not at job end."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            script = root / "harness.sh"
+            script.write_text(textwrap.dedent(f"""\
+                #!/usr/bin/env bash
+                set -u
+                source {MONITOR}; source {ISOLATION}
+                cleanup() {{ :; }}
+                assigned() {{ date +%s > "$TEST_ROOT/assigned_at"; }}
+                ( echo 'Running job: tests'; sleep 4; date +%s > "$TEST_ROOT/finished_at" ) \
+                  > >(tartci_linux_capped_writer "$TEST_ROOT/runner.log" 16777216) 2>&1 &
+                pid=$!
+                tartci_monitor_runner_assignment "$pid" "$TEST_ROOT/runner.log" 60 cleanup 0.2 assigned
+                """))
+            proc = subprocess.run(["bash", str(script)], env={**os.environ, "TEST_ROOT": str(root)},
+                                  capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((root / "assigned_at").exists(), proc.stderr)
+            assigned = int((root / "assigned_at").read_text())
+            finished = int((root / "finished_at").read_text())
+            self.assertLessEqual(assigned, finished - 2,
+                                 "assignment was only seen when the job ended")
+
     def test_runner_caps_the_listener_log_and_its_copy(self) -> None:
         text = RUNNER.read_text()
         self.assertIn('tartci_linux_capped_writer "$logdir/runner-output.log" "$MAX_LOG_BYTES"', text)
@@ -226,23 +248,79 @@ class ListenerLogCapTests(unittest.TestCase):
         self.assertNotIn('>"$logdir/runner-output.log" 2>&1 &', text)
 
 
-class PinnedHostKeyTests(unittest.TestCase):
-    """T4: the JIT config goes only to a guest presenting the pinned key."""
+class GuestHostKeyTests(unittest.TestCase):
+    """T4/R2: the guest's fresh host key comes through the guest agent, and ssh
+    refuses any other key."""
 
-    def test_pinned_options_require_the_lane_key(self) -> None:
-        proc = lib_call("tartci_linux_pinned_ssh_options", STRICT_ENV)
-        options = proc.stdout.split("\n")
-        self.assertIn("StrictHostKeyChecking=yes", options)
-        self.assertIn(f"UserKnownHostsFile={KNOWN_HOSTS}", options)
-        self.assertIn("HostKeyAlias=tartci-golden-fleet-handbook-ci", options)
+    def write(self, line: str) -> tuple[subprocess.CompletedProcess, Path]:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        out = Path(temp.name) / "known_hosts"
+        return lib_call(f"tartci_linux_write_vm_known_hosts {out} \"$KEY\"", {"KEY": line}), out
 
-    def test_isolated_ssh_options_are_rebuilt_without_the_unpinned_defaults(self) -> None:
+    def test_one_ed25519_key_is_written_under_the_alias(self) -> None:
+        proc, out = self.write("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGuestKey root@guest")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out.read_text(),
+                         "tartci-linux-guest ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGuestKey\n")
+        self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+
+    def test_anything_else_is_refused(self) -> None:
+        for line in ("", "ssh-rsa AAAAB3NzaC1yc2E x", "ssh-ed25519 not-base64!",
+                     "@cert-authority * ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIx"):
+            with self.subTest(line=line):
+                proc, out = self.write(line)
+                self.assertEqual(proc.returncode, 1)
+                self.assertFalse(out.exists())
+
+    def test_pinned_options(self) -> None:
+        options = lib_call("tartci_linux_pinned_ssh_options /x/known_hosts").stdout.split("\n")
+        for option in ("StrictHostKeyChecking=yes", "UserKnownHostsFile=/x/known_hosts",
+                       "HostKeyAlias=tartci-linux-guest", "UpdateHostKeys=no",
+                       "GlobalKnownHostsFile=/dev/null"):
+            self.assertIn(option, options)
+
+    @unittest.skipUnless(Path("/etc/ssh/ssh_host_ed25519_key.pub").exists(), "needs a local sshd key")
+    def test_a_server_presenting_another_key_is_refused(self) -> None:
+        """The mismatch path, against this host's own sshd on 127.0.0.1."""
+        import socket
+        try:
+            socket.create_connection(("127.0.0.1", 22), timeout=2).close()
+        except OSError:
+            self.skipTest("no local sshd")
+        real = Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().strip()
+        with tempfile.TemporaryDirectory() as temp:
+            other = Path(temp) / "other"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
+            results = {}
+            for name, line in (("real", real), ("other", (Path(f"{other}.pub")).read_text().strip())):
+                kh = Path(temp) / f"{name}.known_hosts"
+                self.assertEqual(lib_call(f"tartci_linux_write_vm_known_hosts {kh} \"$KEY\"",
+                                          {"KEY": line}).returncode, 0)
+                options = lib_call(f"tartci_linux_pinned_ssh_options {kh}").stdout.split()
+                results[name] = subprocess.run(
+                    ["ssh", "-v", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                     *options, "-o", "PreferredAuthentications=none", "-o", "PubkeyAuthentication=no",
+                     "127.0.0.1", "true"], capture_output=True, text=True, timeout=30, check=False,
+                    stdin=subprocess.DEVNULL)
+            self.assertIn("Authentications that can continue", results["real"].stderr)
+            self.assertIn("Host key verification failed", results["other"].stderr)
+            self.assertNotIn("Authentications that can continue", results["other"].stderr)
+
+    def test_the_key_is_pinned_through_the_guest_agent_before_any_ssh(self) -> None:
         text = RUNNER.read_text()
-        start = text.index('if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then\n  # Nothing')
-        block = text[start:text.index("\nfi\n", start)]
-        self.assertIn("SSH_OPTS=(-F /dev/null", block)
-        self.assertNotIn("StrictHostKeyChecking=no", block)
-        self.assertIn("tartci_linux_pinned_ssh_options", block)
+        self.assertIn('tart exec "$vm" cat /etc/ssh/ssh_host_ed25519_key.pub', text)
+        self.assertIn("ssh-keygen -A", text)
+        start = text.index("run_one(){")
+        body = text[start:text.index("\ni=0\n", start)]
+        self.assertLess(body.index("isolated_pin_guest_host_key"), body.index("ssh -n"))
+        self.assertIn('SSH_OPTS=(${SSH_DENY_OPTS[@]+"${SSH_DENY_OPTS[@]}"})', body)
+        self.assertIn("UserKnownHostsFile=/dev/null", text)
+
+    def test_the_golden_gets_its_own_host_keys_at_bake(self) -> None:
+        text = (ROOT / "providers/tart-linux/provision.sh").read_text()
+        self.assertIn("sudo rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub", text)
+        self.assertIn("sudo ssh-keygen -A", text)
 
 
 class LiveSshdProofTests(unittest.TestCase):
@@ -266,7 +344,8 @@ class SoftnetPreflightTests(unittest.TestCase):
     """T6: Softnet must be a root-owned setuid copy outside Homebrew."""
 
     def preflight(self, env: dict) -> subprocess.CompletedProcess:
-        return lib_call("tartci_linux_softnet_preflight", env)
+        return lib_call("tartci_linux_softnet_preflight",
+                        {"TARTCI_SOFTNET_SHA256": SOFTNET_SHA256, **env})
 
     def test_refuses_unset_homebrew_and_user_owned(self) -> None:
         self.assertEqual(self.preflight({}).returncode, 1)
@@ -289,6 +368,27 @@ class SoftnetPreflightTests(unittest.TestCase):
             self.skipTest("uses macOS's setuid /usr/bin/sudo")
         self.assertEqual(lib_call("_tartci_linux_root_setuid_file /usr/bin/sudo").returncode, 0)
         self.assertEqual(lib_call("_tartci_linux_root_setuid_file /usr/bin/true").returncode, 1)
+
+    def test_refuses_without_an_expected_hash(self) -> None:
+        proc = lib_call("tartci_linux_softnet_preflight",
+                        {"TARTCI_SOFTNET_BIN": "/usr/local/libexec/tartci-softnet/softnet"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("TARTCI_SOFTNET_SHA256", proc.stdout)
+
+    def test_hash_comparison(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            f = Path(temp) / "bin"
+            f.write_bytes(b"softnet 0.23.0\n")
+            import hashlib
+            good = hashlib.sha256(f.read_bytes()).hexdigest()
+            self.assertEqual(lib_call(f"_tartci_linux_sha256_is {f} {good}").returncode, 0)
+            self.assertEqual(lib_call(f"_tartci_linux_sha256_is {f} {SOFTNET_SHA256}").returncode, 1)
+
+    def test_preflight_checks_the_hash_after_ownership(self) -> None:
+        text = ISOLATION.read_text()
+        start = text.index("tartci_linux_softnet_preflight() {")
+        body = text[start:text.index("\n}\n", start)]
+        self.assertLess(body.index("_tartci_linux_root_setuid_file"), body.index("_tartci_linux_sha256_is"))
 
     def test_supervisor_runs_the_preflight_at_start(self) -> None:
         text = RUNNER.read_text()
@@ -399,12 +499,14 @@ class GuestScriptTests(unittest.TestCase):
         bin_dir = root / "bin"
         bin_dir.mkdir()
         # PATH is this directory alone, so a host jq or gh cannot pass a check.
-        for tool in ("awk", "tr", "bash", "grep"):
+        for tool in ("awk", "tr", "bash", "grep", "sed"):
             (bin_dir / tool).symlink_to(next(
                 str(Path(d) / tool) for d in ("/usr/bin", "/bin") if (Path(d) / tool).exists()))
         for tool in ("jq", "gh", "git", "usermod"):
             write_exe(bin_dir / tool, "exit 0\n")
-        write_exe(bin_dir / "sudo", "exit 0\n")
+        write_exe(bin_dir / "sudo", '[ "$1" = -n ] && shift\n[ "$#" -eq 1 ] && [ "$1" = true ] && exit 0\nexec "$@"\n')
+        write_exe(bin_dir / "sshd", "echo 'authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2'\n")
+        write_exe(bin_dir / "id", "echo admin\n")
         write_exe(bin_dir / "python3", "echo 3.12.3\n")
         write_exe(bin_dir / "uname", "echo aarch64\n")
         write_exe(home / "actions-runner/bin/Runner.Listener", "echo 2.338.2\n")
@@ -440,6 +542,9 @@ class GuestScriptTests(unittest.TestCase):
                 "ssh-ed25519 AAAAsupervisor host\nssh-ed25519 AAAAintruder x\n"),
             "other authorized key": lambda r, h, b, o: (h / ".ssh/authorized_keys").write_text(
                 "ssh-ed25519 AAAAintruder x\n"),
+            "key in authorized_keys2": lambda r, h, b, o: (h / ".ssh/authorized_keys2").write_text(
+                "ssh-ed25519 AAAAintruder x\n"),
+            "sshd -T unreadable": lambda r, h, b, o: write_exe(b / "sshd", "exit 1\n"),
         }
         for name, mutate in cases.items():
             with self.subTest(name=name):
@@ -487,10 +592,9 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(len(plists), 1)
         for value in plists.values():
             env = value["EnvironmentVariables"]
-            for key, expected in RENDERED_FIXED.items():
+            for key, expected in STRICT_ENV.items():
                 self.assertEqual(env[key], expected, key)
-            self.assertTrue(env["TARTCI_LINUX_KNOWN_HOSTS"].endswith(
-                "/.config/tartci/linux-lanes/fleet-handbook-ci.known_hosts"))
+            self.assertEqual(env["TARTCI_SOFTNET_SHA256"], SOFTNET_SHA256)
             self.assertEqual(env["TARTCI_SOFTNET_BIN"], "/usr/local/libexec/tartci-softnet/softnet")
             self.assertTrue(env["PATH"].startswith("/usr/local/libexec/tartci-softnet:"))
             self.assertEqual(env["TARTCI_LAUNCH_PROVIDER"], "linux")
@@ -592,6 +696,8 @@ class QueueAlarmTests(unittest.TestCase):
         self.alarm([self.job(2400), running])
         self.assertEqual(self.sent, [])
         self.alarm([self.job(6000), running], now=self.NOW + 400)
+        self.assertEqual(self.sent, [], "a one-supervisor lane is busy for hours on a burst")
+        self.alarm([self.job(30000), running], now=self.NOW + 800)
         self.assertEqual(len(self.sent), 1)
         self.assertIn(":backlog:", self.sent[0][0])
 

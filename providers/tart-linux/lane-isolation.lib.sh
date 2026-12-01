@@ -24,14 +24,17 @@
 #                                  output (which the job can write to) on the
 #                                  host, still draining the rest, so a job
 #                                  cannot fill the host's disk.
-#   TARTCI_LINUX_KNOWN_HOSTS       a lane-owned known_hosts file holding the
-#                                  golden's pinned SSH host key under
-#                                  TARTCI_LINUX_HOST_KEY_ALIAS; ssh refuses any
+#   TARTCI_LINUX_HOST_KEY_SOURCE   virtio: on every boot the supervisor makes
+#                                  the clone generate fresh SSH host keys and
+#                                  reads the new public key through the Tart
+#                                  guest agent (virtio, not the network) into a
+#                                  per-VM known_hosts file. ssh then refuses any
 #                                  other key, so a guest that answers for this
-#                                  VM's address never receives the JIT config
-#                                  (pin-golden-hostkey.sh writes it).
+#                                  VM's address never receives the JIT config,
+#                                  and no two clones share a host key.
 #   TARTCI_SOFTNET_BIN             the root-owned, setuid Softnet the lane
-#                                  requires (softnet_preflight below).
+#                                  requires (softnet_preflight below), whose
+#                                  sha256 must equal TARTCI_SOFTNET_SHA256.
 #
 # TARTCI_LINUX_ISOLATED_LANE=1 is the lane contract for repositories whose PR
 # code is untrusted and which must not share anything with the Pulp lanes: it
@@ -76,8 +79,7 @@ tartci_linux_lane_config_problems() {
   local max_job="${TARTCI_LINUX_MAX_JOB_SECS:-}"
   local isolated="${TARTCI_LINUX_ISOLATED_LANE:-0}"
   local max_log="${TARTCI_LINUX_MAX_LOG_MB:-}"
-  local known_hosts="${TARTCI_LINUX_KNOWN_HOSTS:-}"
-  local key_alias="${TARTCI_LINUX_HOST_KEY_ALIAS:-}"
+  local key_source="${TARTCI_LINUX_HOST_KEY_SOURCE:-}"
   # GitHub matches runner labels case-insensitively; so does this check.
   local labels_lc
   labels_lc="$(printf '%s' "$labels" | tr '[:upper:]' '[:lower:]')"
@@ -111,14 +113,7 @@ tartci_linux_lane_config_problems() {
       [ -n "$max_job" ] || problem "isolated lane: TARTCI_LINUX_MAX_JOB_SECS must be set"
       [ -n "$workflow" ] || problem "isolated lane: TARTCI_RUNNER_WORKFLOW_NAME must be set"
       [ -n "$max_log" ] || problem "isolated lane: TARTCI_LINUX_MAX_LOG_MB must be set"
-      if [ -z "$key_alias" ] || ! printf '%s' "$key_alias" | grep -Eq '^[A-Za-z0-9._-]+$'; then
-        problem "isolated lane: TARTCI_LINUX_HOST_KEY_ALIAS must be a plain name, got: ${key_alias:-<empty>}"
-      fi
-      if [ -z "$known_hosts" ] || [ -L "$known_hosts" ] || [ ! -s "$known_hosts" ]; then
-        problem "isolated lane: TARTCI_LINUX_KNOWN_HOSTS must be a non-empty regular file with the golden's pinned host key (providers/tart-linux/pin-golden-hostkey.sh), got: ${known_hosts:-<empty>}"
-      elif [ -n "$key_alias" ] && ! awk -v a="$key_alias" '$1 == a { found = 1 } END { exit !found }' "$known_hosts"; then
-        problem "isolated lane: $known_hosts holds no key for $key_alias"
-      fi
+      [ "$key_source" = virtio ] || problem "isolated lane: TARTCI_LINUX_HOST_KEY_SOURCE must be virtio, got: ${key_source:-<empty>}"
       case ",$labels_lc," in
         *,pulp-*) problem "isolated lane: labels must not carry a pulp-* label: $labels" ;;
       esac
@@ -154,11 +149,28 @@ tartci_linux_softnet_preflight() {
     /*) ;;
     *) printf '%s\n' "softnet: $bin is not an absolute path"; return 1 ;;
   esac
+  case "${TARTCI_SOFTNET_SHA256:-}" in
+    [0-9a-f]*) [ "${#TARTCI_SOFTNET_SHA256}" = 64 ] || { printf '%s\n' "softnet: TARTCI_SOFTNET_SHA256 must be 64 hex digits"; return 1; } ;;
+    *) printf '%s\n' "softnet: TARTCI_SOFTNET_SHA256 is not set"; return 1 ;;
+  esac
   first="$(command -v softnet 2>/dev/null || true)"
   if [ "$first" != "$bin" ]; then
     printf '%s\n' "softnet: the first softnet on PATH is ${first:-<none>}, not $bin"; return 1
   fi
-  _tartci_linux_root_setuid_file "$bin"
+  _tartci_linux_root_setuid_file "$bin" || return 1
+  # The copy is of one Softnet release. When the Tart/Softnet pin moves, the
+  # owner re-copies it and the profile's expected hash moves with it.
+  if ! _tartci_linux_sha256_is "$bin" "$TARTCI_SOFTNET_SHA256"; then
+    printf '%s\n' "softnet: $bin is not the expected Softnet (sha256 $TARTCI_SOFTNET_SHA256); re-copy the pinned release"
+    return 1
+  fi
+}
+
+# Return 0 when file $1's sha256 is $2.
+_tartci_linux_sha256_is() {
+  local got
+  got="$( { shasum -a 256 "$1" 2>/dev/null || sha256sum "$1" 2>/dev/null; } | awk 'NR == 1 { print $1 }')"
+  [ -n "$got" ] && [ "$got" = "$2" ]
 }
 
 # Print a problem and return 1 unless $1 is a regular root-owned setuid file,
@@ -195,20 +207,51 @@ _tartci_linux_root_setuid_file() {
   return 0
 }
 
-# The SSH options that pin the golden's host key, one per line (isolated lane).
+TARTCI_LINUX_HOST_KEY_ALIAS_NAME="tartci-linux-guest"
+
+# Write the per-VM known_hosts file $1 from the ed25519 public key line $2
+# (read through the guest agent). Refuses anything that is not one ed25519
+# public key.
+tartci_linux_write_vm_known_hosts() {
+  local file="$1" line="$2" type blob
+  read -r type blob _ <<<"$line"
+  if [ "$type" != ssh-ed25519 ] || ! printf '%s' "$blob" | grep -Eq '^AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]+={0,3}$'; then
+    printf '%s\n' "guest host key is not one ed25519 public key" >&2
+    return 1
+  fi
+  ( umask 077; printf '%s %s %s\n' "$TARTCI_LINUX_HOST_KEY_ALIAS_NAME" "$type" "$blob" >"$file" )
+}
+
+# The SSH options that require the guest's key in known_hosts file $1, one per
+# line. UpdateHostKeys=no: the guest cannot add keys of its own.
 tartci_linux_pinned_ssh_options() {
   printf '%s\n' -o StrictHostKeyChecking=yes \
-    -o "UserKnownHostsFile=$TARTCI_LINUX_KNOWN_HOSTS" \
-    -o "HostKeyAlias=$TARTCI_LINUX_HOST_KEY_ALIAS" \
-    -o GlobalKnownHostsFile=/dev/null
+    -o "UserKnownHostsFile=$1" \
+    -o "HostKeyAlias=$TARTCI_LINUX_HOST_KEY_ALIAS_NAME" \
+    -o GlobalKnownHostsFile=/dev/null \
+    -o UpdateHostKeys=no
 }
 
 # Copy stdin to $1, keeping at most $2 bytes, and keep reading (discarding)
 # until EOF, so the writer never closes the pipe and the sender never gets
-# SIGPIPE. Used for the listener's output, which the job can write to.
+# SIGPIPE. Used for the listener's output, which the job can write to. Every
+# read is written at once, unbuffered: the monitor greps this file for
+# "Running job:" while the job runs (head -c buffers 4 KB on macOS, which hid
+# it until the job ended).
 tartci_linux_capped_writer() {
-  local file="$1" max_bytes="$2"
-  { head -c "$max_bytes" >"$file"; cat >/dev/null; }
+  perl -e '
+    my ($file, $max) = @ARGV;
+    open(my $out, ">", $file) or die "cannot write $file: $!\n";
+    my $n = 0;
+    while (1) {
+      my $got = sysread(STDIN, my $buf, 65536);
+      last unless $got;
+      next if $n >= $max;
+      my $part = substr($buf, 0, $max - $n);
+      syswrite($out, $part) // die "write $file: $!\n";
+      $n += length($part);
+    }
+  ' "$1" "$2"
 }
 
 # Return 0 when an `ssh -v` attempt's output shows the server offers exactly

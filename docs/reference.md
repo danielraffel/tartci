@@ -327,18 +327,18 @@ and `providers/tart-linux/runner.sh` refuses to start unless all of it holds
 |---|---|---|
 | `TARTCI_LINUX_HOST_CACHE` | `0` | no `--dir` mount, no virtio-fs or ccache step |
 | `TARTCI_LINUX_GUEST_NET` | `softnet` | `tart run --net-softnet`: globally routable addresses and the vmnet gateway only, never another guest or the LAN |
-| `TARTCI_SOFTNET_BIN` | `/usr/local/libexec/tartci-softnet/softnet` | must be the first `softnet` on PATH, root-owned, setuid, writable only by root, in root-owned directories, outside Homebrew; checked at start |
-| `TARTCI_LINUX_KNOWN_HOSTS`, `TARTCI_LINUX_HOST_KEY_ALIAS` | `~/.config/tartci/linux-lanes/<id>.known_hosts`, `tartci-golden-<id>` | ssh requires the golden's pinned host key (`pin-golden-hostkey.sh`), so no other guest answering for the VM's address receives the JIT config |
+| `TARTCI_SOFTNET_BIN`, `TARTCI_SOFTNET_SHA256` | `/usr/local/libexec/tartci-softnet/softnet`, Softnet 0.23.0's hash | must be the first `softnet` on PATH, root-owned, setuid, writable only by root, in root-owned directories, outside Homebrew, and that exact release; checked at start. When the Tart/Softnet pin moves (2.42.0 / 0.26.0), re-copy it and move the hash in the same change |
+| `TARTCI_LINUX_HOST_KEY_SOURCE` | `virtio` | after boot and before any ssh, the clone regenerates its SSH host keys and the supervisor reads the new public key with `tart exec` (the guest agent, not the network) into a per-VM known_hosts; every ssh requires it (`StrictHostKeyChecking=yes`, `UpdateHostKeys=no`), so no other guest answering for the address receives the JIT config, and no two clones share a key. `provision.sh` also gives each golden its own keys at bake |
 | `TARTCI_LINUX_GUEST_HARDEN` | `1` | `guest-harden.sh` locks the password, turns sshd password and keyboard-interactive login off and reloads sshd (a failed reload fails); then the host proves with an `ssh -v` no-method attempt that the running sshd offers `publickey` only |
-| `TARTCI_LINUX_GOLDEN_CHECKS` | `fleet-ci` | `golden-checks.sh`: jq, gh, git, sudo, Python 3.11+, Ubuntu 24.04 aarch64, runner at `TARTCI_LINUX_MIN_RUNNER_VERSION`, no credentials, and only the supervisor's key in `authorized_keys` |
+| `TARTCI_LINUX_GOLDEN_CHECKS` | `fleet-ci` | `golden-checks.sh`: jq, gh, git, sudo, Python 3.11+, Ubuntu 24.04 aarch64, runner at `TARTCI_LINUX_MIN_RUNNER_VERSION`, no credentials, and only the supervisor's key across every `AuthorizedKeysFile` sshd reads (`sshd -T`) |
 | `TARTCI_LINUX_MAX_JOB_SECS` | the profile's `max_job_seconds` | the job is killed and the VM discarded this long after assignment (monitor exit 125) |
 | `TARTCI_LINUX_MAX_LOG_MB` | `16` | the listener's output, which the job can write, is kept to 16 MB on the host (the rest is drained and dropped), and only its last 256 KB is copied into the lane log |
 | `TARTCI_VM_LEASE_PRIORITY` | `vm` | the lease stays in the host's non-gate budget |
 
 The isolated lane runs `ssh` with `-F /dev/null`, no agent and no forwarding.
 A failed proof or check discards the VM before any runner is registered.
-`runner.sh --smoke` boots one VM, runs every proof and check, and discards it
-without registering a runner. Each knob left unset keeps the Pulp Linux lane's
+`runner.sh --smoke` (isolated lanes only) boots one VM, runs every proof and
+check, and discards it without registering a runner. Each knob left unset keeps the Pulp Linux lane's
 behavior. The launcher starts a lane's provider from its signed
 `TARTCI_LAUNCH_PROVIDER` (`macos` or `linux`; anything else exits 77), and
 `tartci serve` refuses a mismatch (exit 78). A lane renders only with
@@ -346,14 +346,45 @@ behavior. The launcher starts a lane's provider from its signed
 longer renders. The launchd watchdog on every host checks every declared lane,
 enabled or not, and tells the owner once per episode when a job has been queued
 past `queued_alarm_seconds` with no job of the lane running ("unserved"), or
-past three times that behind running jobs ("backlog"); three failed reads in a
+past 8 hours behind running jobs ("backlog": a one-VM lane is busy for hours
+on an ordinary burst); three failed reads in a
 row are an owner message too (`scripts/linux_lane_queue_alarm.py`).
 
 Softnet sets the host's bootpd DHCP lease to 600 s
 (`/Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist`,
 `DHCPLeaseTimeSecs`) for every guest on the bridge, gate VMs included, and
-nothing restores it: back the file up before a lane is first enabled, and
-restore it on rollback.
+nothing restores it. The file may not exist before Softnet first runs. Before a
+lane is first enabled, record its state:
+
+```sh
+P=/Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist
+if [ -e "$P" ]; then sudo cp -p "$P" "$P.pre-softnet"; else sudo touch "$P.absent-pre-softnet"; fi
+```
+
+and on rollback put it back (restoring the copy, or removing the file Softnet
+created), then remove the Softnet copy:
+
+```sh
+P=/Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist
+if [ -e "$P.pre-softnet" ]; then sudo cp -p "$P.pre-softnet" "$P"; elif [ -e "$P.absent-pre-softnet" ]; then sudo rm -f "$P" "$P.absent-pre-softnet"; fi
+sudo rm /usr/local/libexec/tartci-softnet/softnet
+sudo rmdir /usr/local/libexec/tartci-softnet
+```
+
+Install the Softnet copy without the setuid bit, check its hash, and only then
+set the bit, so a binary swapped in the fleet user's Homebrew directory never
+becomes setuid root:
+
+```sh
+sudo install -d -o root -g wheel -m 0755 /usr/local/libexec
+sudo install -d -o root -g wheel -m 0755 /usr/local/libexec/tartci-softnet
+sudo install -o root -g wheel -m 0555 /opt/homebrew/Cellar/softnet/0.23.0/bin/softnet /usr/local/libexec/tartci-softnet/softnet
+shasum -a 256 /usr/local/libexec/tartci-softnet/softnet
+# must print 5982c8cde55cd039d4aa71add54356224b8b8a040df1a8786f16327b421f701d;
+# otherwise: sudo rm /usr/local/libexec/tartci-softnet/softnet, and stop.
+sudo chmod 4555 /usr/local/libexec/tartci-softnet/softnet
+stat -f '%Su:%Sg %p' /usr/local/libexec/tartci-softnet/softnet   # root:wheel 104555
+```
 The macOS JIT runner also enforces a bounded warm-cache capacity through
 `TARTCI_CCACHE_MAX_SIZE` (default `40G`) in the Actions runner environment, so
 each disposable VM shares compiler objects without falling back to ccache's
