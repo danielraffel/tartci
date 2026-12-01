@@ -9,7 +9,7 @@
       "profiles/m5-macos-fleet.toml",
       "profiles/m5studio-macos-fleet.toml"
     ],
-    "profiles_sha256": "0c70329511baf6136a3969918cd8f171f118b7b492520afbbdd06cc70135ea44"
+    "profiles_sha256": "ebbc8265e9b28d8408e0c03d183bbdb55b07cc3eee020c73498d0f275feab694"
   },
   "registrations": [
     {
@@ -674,7 +674,8 @@
       ],
       "workflows": [
         "Spectr M5 Product Acceptance",
-        "Spectr Release"
+        "Spectr Release",
+        "Spectr Intel installer backfill"
       ]
     },
     {
