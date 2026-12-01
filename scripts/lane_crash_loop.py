@@ -12,14 +12,16 @@ Two readers share this module:
   start-up event after the install (fleet_self_update.lane_start_problems).
 * the launchd watchdog calls `alert_pass` every pass. A lane whose launchd
   `runs` count rose by more than N (TARTCI_LANE_CRASH_LOOP_RUNS, 10) within M
-  minutes (TARTCI_LANE_CRASH_LOOP_MINUTES, 10) with no start-up event in its
-  own events.jsonl over that span is a crash loop. It writes a `lane_crash_loop`
+  minutes (TARTCI_LANE_CRASH_LOOP_MINUTES, 10) while the lane served no job
+  (no `job_assigned` in its own events.jsonl over that span) is a crash loop.
+  A start-up event does not count: a loop that logs `supervisor_start` and
+  then dies in the claim, the scan or a later `set -e` path must still flag. It writes a `lane_crash_loop`
   event (lane, runs delta, last exit code) to the lane's events.jsonl and the
   host's lane-crash-loop log, and opens one issue per episode through
   host_off's path. REPORT ONLY: it never stops or quarantines a lane.
 
-A lane that restarts by design (EX_TEMPFAIL for App-auth refresh) writes a
-start-up event on every start, so it is never flagged. TARTCI_LANE_CRASH_LOOP=0
+Healthy lanes restart at most once per 10 minutes and twice per 30 (m3 and
+m5s, 7 days of events), so N=10 is five times the worst healthy window. TARTCI_LANE_CRASH_LOOP=0
 turns the watchdog signature off.
 """
 from __future__ import annotations
@@ -46,6 +48,8 @@ DEFAULT_MINUTES = 10
 SLACK_SECONDS = 150
 TAIL_BYTES = 512 * 1024
 LABEL_PREFIX = "com.danielraffel.tartci."
+#: The event runner.sh writes when a job is actually assigned to the lane.
+JOB_EVENTS = ("job_assigned",)
 
 
 def _iso(ts: float) -> str:
@@ -60,11 +64,12 @@ def _epoch(text: Any) -> float | None:
         return None
 
 
-def startup_events_since(path: str | os.PathLike, since: float) -> int:
-    """Start-up events in the tail of `path` stamped at or after `since`.
+def events_since(path: str | os.PathLike, since: float,
+                 names: tuple[str, ...] = STARTUP_EVENTS) -> int:
+    """Events named `names` in the tail of `path` stamped at or after `since`.
 
     An unreadable or missing log counts none: a lane that cannot write its
-    event log has not started up. Event stamps have one-second resolution, so
+    event log has not started up or served. Event stamps have one-second resolution, so
     `since` is floored to the second.
     """
     floor = int(since)
@@ -84,12 +89,20 @@ def startup_events_since(path: str | os.PathLike, since: float) -> int:
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict) or row.get("event") not in STARTUP_EVENTS:
+        if not isinstance(row, dict) or row.get("event") not in names:
             continue
         stamp = _epoch(row.get("ts"))
         if stamp is not None and stamp >= floor:
             count += 1
     return count
+
+
+def startup_events_since(path: str | os.PathLike, since: float) -> int:
+    return events_since(path, since, STARTUP_EVENTS)
+
+
+def jobs_since(path: str | os.PathLike, since: float) -> int:
+    return events_since(path, since, JOB_EVENTS)
 
 
 def startup_seen(path: str | os.PathLike, since: float) -> bool:
@@ -166,7 +179,7 @@ def detect(lanes: list[dict[str, str]], samples: dict[str, list[list[float]]], n
         if history:
             base_ts, base_runs = history[0]
             delta = runs - int(base_runs)
-            if delta > max_runs and startup_events_since(lane["event_log"], base_ts) == 0:
+            if delta > max_runs and jobs_since(lane["event_log"], base_ts) == 0:
                 found.append({"lane": label, "runs_delta": delta,
                               "window_s": int(now - base_ts), "runs": runs,
                               "last_exit_code": reading["last_exit_code"],
@@ -177,15 +190,15 @@ def detect(lanes: list[dict[str, str]], samples: dict[str, list[list[float]]], n
 
 def alert_text(found: list[dict[str, Any]], host: str, since: str) -> tuple[str, str]:
     title = f"[tartci] {host}: lane crash loop since {since}"
-    lines = [f"On {host}, {len(found)} lane(s) restarted repeatedly without writing a start-up "
-             "event, so they serve nothing while jobs may queue. Report only: nothing was "
+    lines = [f"On {host}, {len(found)} lane(s) restarted repeatedly while serving no job, "
+             "so they serve nothing while jobs may queue. Report only: nothing was "
              f"stopped. Run: ssh {host} 'tartci pool status'", ""]
     for item in found:
         lines.append(f"- `{item['lane']}`: {item['runs_delta']} launches in "
                      f"{item['window_s'] // 60} min, last exit code {item['last_exit_code']}. "
                      f"Read its stderr log and `{item['event_log']}` (a lane that cannot write "
                      "its events.jsonl dies at start under `set -euo pipefail`).")
-    lines += ["", "Verify: the lane writes `supervisor_start` to its events.jsonl. This issue "
+    lines += ["", "Verify: the lane writes `job_assigned` to its events.jsonl. This issue "
               "closes itself when no lane on the host is looping."]
     return title, "\n".join(lines)
 
@@ -197,8 +210,8 @@ def _scratch(directory: Path) -> bool:
 
 def _append_lane_event(found: dict[str, Any], now: float) -> None:
     row = {"ts": _iso(now), "event": "lane_crash_loop", "runner": found["lane"], "vm": "",
-           "detail": (f"{found['runs_delta']} launches in {found['window_s'] // 60} min with no "
-                      f"start-up event; last exit code {found['last_exit_code']}"),
+           "detail": (f"{found['runs_delta']} launches in {found['window_s'] // 60} min while "
+                      f"serving no job; last exit code {found['last_exit_code']}"),
            "fields": {"runs_delta": found["runs_delta"], "window_s": found["window_s"],
                       "last_exit_code": found["last_exit_code"]}}
     try:
