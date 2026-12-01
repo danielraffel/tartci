@@ -795,5 +795,21 @@ class ShellQueueHeadHoldTests(unittest.TestCase):
         self.assertIn("fair_share_yield_skipped reason=merge_group_demand", proc.stdout)
 
 
+
+class LinuxVmIsNotASlotTests(unittest.TestCase):
+    """A Linux VM takes cores, not one of the two macOS slots."""
+
+    def test_linux_vms_do_not_fill_the_slot_cap(self) -> None:
+        linux = [{"command_kind": "tart-linux-vm", "repo": "o/linux"}] * 2
+        self.assertFalse(fair_share.vm_slot_taken(linux, 1, 2))
+        macos = [{"command_kind": VM_KIND, "repo": PULP}] * 2
+        self.assertTrue(fair_share.vm_slot_taken(macos, 1, 2))
+
+    def test_a_linux_vm_of_another_repo_is_not_contention(self) -> None:
+        linux = [{"command_kind": "tart-linux-vm", "repo": "o/linux"}]
+        self.assertFalse(fair_share.contended(PULP, linux, []))
+        self.assertFalse(fair_share.contended(PULP, [], linux))
+        self.assertTrue(fair_share.contended(PULP, [{"command_kind": VM_KIND, "repo": VELLUM}], []))
+
 if __name__ == "__main__":
     unittest.main()

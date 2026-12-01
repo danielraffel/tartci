@@ -856,6 +856,17 @@ class InstallMacosFleetTests(unittest.TestCase):
         self.assertIn("could not authenticate", result.stderr)
         self.assertNotIn("action=dry-run", result.stdout)
 
+    def test_apply_retires_a_linux_lane_plist_the_profile_no_longer_renders(self) -> None:
+        """A disabled or removed [[linux_lane]] leaves no agent behind (rollback)."""
+        stale = self.agents / "com.danielraffel.tartci.tart-runner-linux-fleet.m1.fleet-handbook-ci.plist"
+        stale.write_text("linux stale\n")
+        result = self.run_installer("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(stale.exists())
+        backups = list((self.agents / ".tartci-retired").rglob("*linux-fleet*.stale"))
+        self.assertEqual(1, len(backups))
+        self.assertEqual("linux stale\n", backups[0].read_text())
+
     def test_apply_installs_exact_rendered_profile_and_retires_declared_legacy(self) -> None:
         stale = self.agents / "com.danielraffel.tartci.tart-runner-macos-fleet.m1.removed.plist"
         stale.write_text("stale\n")

@@ -312,6 +312,14 @@ python3 "$HOME/.local/lib/tartci/pulp-render-generation.py" \
   --parent-digest "$parent_digest" \
   --output "$HOME/.config/tartci/pulp-render-generation.json"
 test -s "$HOME/.config/tartci/pulp-render-generation.json"
+
+# The public base image ships SSH host keys every user of it shares. Give this
+# golden its own, so no clone ever presents the base image's keys. Isolated
+# Linux lanes go further and regenerate them in every clone at boot
+# (providers/tart-linux/runner.sh, isolated_pin_guest_host_key).
+sudo rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+sudo ssh-keygen -A
+test -s /etc/ssh/ssh_host_ed25519_key.pub
 GUEST
 
 # Record the runner agent version the golden carries, so `tartci doctor

@@ -1799,6 +1799,34 @@ def debug_hold_pass() -> str | None:
         return (f"{_iso(utcnow())} launchd-watchdog: debug-hold: deleted "
                 f"{[d['name'] + ' (' + d['reason'] + ')' for d in out['deleted']]}, "
                 f"stopped {out['stopped']}")
+def linux_lane_queue_pass(now: float | None = None) -> str | None:
+    """Report jobs queued too long for a Linux fleet lane
+    (scripts/linux_lane_queue_alarm.py), on every host, so a lane whose own
+    host is down is still reported. A failed read is a WARN, never silence.
+    Never raises.
+    """
+    try:
+        import linux_lane_queue_alarm  # noqa: PLC0415 - sibling module
+        out = linux_lane_queue_alarm.alert_pass(now=now)
+    except Exception as exc:  # noqa: BLE001 - the heal pass must go on
+        return (f"{_iso(utcnow())} launchd-watchdog: WARN linux-lane queue check FAILED "
+                f"({type(exc).__name__}: {exc}); a stuck Linux lane would not be reported")
+    if out.get("skipped"):
+        return None
+    if out.get("warn"):
+        return f"{_iso(utcnow())} launchd-watchdog: WARN linux-lane queue: {out['warn']}"
+    lines = [f"{lane}: {len(jobs)} job(s) queued past the alarm"
+             for lane, jobs in sorted(out.get("overdue", {}).items())]
+    lines += [f"{lane}: check FAILED ({why}; {out.get('consecutive_failures', 0)} pass(es) in a row)"
+              for lane, why in sorted(out.get("failed", {}).items())]
+    lines += [f"{label}: owner message NOT sent ({why})"
+              for label, why in sorted(out.get("notify_failed", {}).items())]
+    if lines:
+        return (f"{_iso(utcnow())} launchd-watchdog: WARN linux-lane queue: "
+                + "; ".join(lines))
+    return None
+
+
 def peer_stall_pass(now: float | None = None) -> str | None:
     """Tell someone when a PEER's launchd has stalled (scripts/peer_stall_alert.py).
 
@@ -2498,6 +2526,9 @@ def main(argv: list[str] | None = None) -> int:
         peer_stall_line = peer_stall_pass()
         if peer_stall_line:
             print(peer_stall_line)
+        linux_queue_line = linux_lane_queue_pass()
+        if linux_queue_line:
+            print(linux_queue_line)
         tailnet_line = tailnet_pass()
         if tailnet_line:
             print(tailnet_line)

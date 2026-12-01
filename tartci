@@ -701,6 +701,13 @@ cmd_up() {
 # provider runner.sh headers and launchd/ templates.
 cmd_serve() {
   local os="${1:-}"; shift || true
+  # A rendered lane names its provider. A launcher that predates a provider
+  # still asks for `serve macos`; refuse rather than run another provider's
+  # lane with this one (scripts/macos_fleet_lanes.py, [[linux_lane]]).
+  if [ -n "${TARTCI_LAUNCH_PROVIDER:-}" ] && [ "$TARTCI_LAUNCH_PROVIDER" != "$os" ]; then
+    echo "tartci serve: this lane is a '$TARTCI_LAUNCH_PROVIDER' lane, refusing 'serve $os' (update the launcher)" >&2
+    return 78
+  fi
   case "$os" in
     linux)   exec "$HERE/providers/tart-linux/runner.sh" "$@" ;;
     windows) exec "$HERE/providers/qemu-windows/runner.sh" "$@" ;;

@@ -449,7 +449,14 @@ for number in [SIGTERM, SIGINT, SIGHUP] { signal(number, signalHandler) }
 if let launchDigest, sha256Hex(readTrusted(launch)) != launchDigest {
     fail("entrypoint changed after verification", code: 77)
 }
-let child = spawn(launch, ["serve", "macos", "--loop"], environment)
+// The provider a lane serves is part of its signed environment. Only the two
+// Tart providers are allowed; an absent value is the macOS lane every launch
+// set held before Linux lanes existed.
+let provider = environment["TARTCI_LAUNCH_PROVIDER"] ?? "macos"
+guard provider == "macos" || provider == "linux" else {
+    fail("signed lane names an unsupported provider: \(provider)", code: 77)
+}
+let child = spawn(launch, ["serve", provider, "--loop"], environment)
 var status: Int32 = 0
 while true {
     let result = waitpid(child, &status, WNOHANG)

@@ -390,6 +390,47 @@ label = "vellum-build-macos-merge-group"
 workflow = "Locked macOS GPU proof"
 runner_group_id = 8
 
+# fleet-handbook `ci` on ephemeral Linux VMs (danielraffel/fleet-handbook is
+# private, so hosted minutes are billed: about 8,800 a month). One job per fresh
+# clone of the Linux golden, discarded after the job. Isolation is fixed by the
+# renderer (validate_linux_lanes, providers/tart-linux/lane-isolation.lib.sh):
+# no host mount, Softnet (no guest-to-guest or LAN reach), fresh per-VM host
+# keys read through the guest agent, password login off and proved from the
+# host before registration, golden
+# checks, a capped job log, a maximum job time, a non-gate lease. Never a macOS
+# slot and never gate cores.
+# Only `ci` lands here: the exact label below is requested by fleet-handbook's
+# ci.yml and by nothing else. review-verdict stays GitHub-hosted.
+# One supervisor for the first week (agent builds share this host's 6 non-gate
+# cores from 2026-12-01); a second slot only after the stop rule holds.
+# enabled = false until the owner steps in tartci#1438 are done: the
+# root-owned setuid Softnet copy, the bootpd lease backup, the re-baked golden
+# and a passing `--smoke`. Then set true, and self-update installs it.
+# Rollback: revert fleet-handbook's ci.yml change FIRST, then enabled = false
+# (self-update retires the plists) and restore the bootpd lease.
+[[linux_lane]]
+id = "fleet-handbook-ci"
+enabled = false
+repo = "danielraffel/fleet-handbook"
+workflow = "ci"
+labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
+golden = "pulp-linux-build:latest"
+runner_group_id = 1
+vm_cores = 2
+supervisors = 1
+# `tartci leases status` on m5s, 2026-12-01: non-gate limit 6 of 26 cores.
+host_non_gate_cores = 6
+# Above ci.yml's longest timeout-minutes (tests: 45), so GitHub's own timeout
+# fires first; this catches a PR that raised its own limit.
+max_job_seconds = 3600
+min_runner_version = "2.333.0"
+golden_checks = "fleet-ci"
+# A fleet-handbook `ci` job queued this long with nothing serving it alarms
+# (launchd watchdog, scripts/linux_lane_queue_alarm.py); behind running jobs,
+# three times this.
+queued_alarm_seconds = 1800
+runner_idle_timeout_seconds = 300
+
 # The support LaunchAgents this host carries (scripts/support_agents.py).
 # Self-update renders and compares them after every update; with bootstrap =
 # false it only reports, and installs or changes nothing.
