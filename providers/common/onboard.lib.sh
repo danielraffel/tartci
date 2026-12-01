@@ -64,6 +64,22 @@ tartci_onboard_join_paused() {
     printf 'pool: existing state kept (not changed by setup)\n'
     return 0
   fi
+  # A host that already has runner LaunchAgents has served: it is not a first
+  # install even if its pool files were lost, so setup must not drain it.
+  # (The fleet receipt does not count: the fleet installer runs before setup.)
+  local agents_dir="${TARTCI_ONBOARD_AGENTS_DIR:-$HOME/Library/LaunchAgents}" plist base
+  for plist in "$agents_dir"/*.plist; do
+    [ -e "$plist" ] || continue
+    base="$(basename "$plist" .plist)"
+    case "$base" in
+      com.danielraffel.pulp.tart-runner|com.danielraffel.pulp.tart-runner-*|\
+      com.danielraffel.pulp.qemu-runner|com.danielraffel.pulp.qemu-runner-*|\
+      com.danielraffel.forge.tart-runner-*|com.danielraffel.vellum.tart-runner-*|\
+      com.danielraffel.tartci.tart-runner-*|actions.runner.*)
+        printf 'pool: runner agents already installed (%s); existing host kept as is\n' "$base"
+        return 0 ;;
+    esac
+  done
   mkdir -p "$(dirname "$state_f")" "$(dirname "$part_f")" || return 1
   # Participation first, like drain: native leases close before admission does.
   printf '0\n' > "$part_f.tmp.$$" && mv -f "$part_f.tmp.$$" "$part_f" || return 1
