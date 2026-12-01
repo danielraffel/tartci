@@ -27,9 +27,15 @@ printf '%s\n' \
   | sudo -n tee "$dropin" >/dev/null
 sudo -n chmod 0644 "$dropin"
 sudo -n passwd -l "$account" >/dev/null
-# Ubuntu 24.04 starts sshd per connection from ssh.socket, which reads the new
-# file on the next login; a running ssh.service must be told.
-sudo -n systemctl try-reload-or-restart ssh.service >/dev/null 2>&1 || true
+# The supervisor's first SSH login already started ssh.service (from
+# ssh.socket), and that daemon keeps its old configuration until reloaded. A
+# failed reload fails the proof; `sshd -T` below reads only the files, so the
+# supervisor also proves from the host that the running daemon offers
+# publickey only.
+if ! sudo -n systemctl try-reload-or-restart ssh.service; then
+  printf 'TARTCI_GUEST_HARDEN FAIL sshd reload failed\n'
+  exit 1
+fi
 
 failed=0
 effective="$(sudo -n sshd -T 2>/dev/null || true)"

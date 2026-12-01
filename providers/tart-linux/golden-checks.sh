@@ -2,7 +2,7 @@
 # Run inside a fresh Linux guest, before its runner is registered
 # (providers/tart-linux/runner.sh, TARTCI_LINUX_GOLDEN_CHECKS=fleet-ci).
 #
-# Usage: golden-checks.sh fleet-ci MIN_RUNNER_VERSION
+# Usage: golden-checks.sh fleet-ci MIN_RUNNER_VERSION SUPERVISOR_KEY_BLOB
 #
 # fleet-ci is what a small Python and shell repository's `ci` workflow needs
 # from the golden, checked on every boot so a re-baked or drifted golden is
@@ -17,7 +17,9 @@
 #   * the Actions runner at ~/actions-runner, at MIN_RUNNER_VERSION or newer,
 #     never configured (no .runner or .credentials left from a registration);
 #   * no credential in the account's home: no git, gh, netrc or docker
-#     credentials and no SSH private key.
+#     credentials and no SSH private key;
+#   * ~/.ssh/authorized_keys holds exactly one key, the supervisor's
+#     (SUPERVISOR_KEY_BLOB, the base64 field of its public key).
 #
 # Prints TARTCI_GOLDEN_CHECK lines; exits 1 when any check fails and 2 on bad
 # arguments. The supervisor discards the VM without registering a runner.
@@ -25,10 +27,15 @@ set -uo pipefail
 
 set_name="${1:-}"
 min_runner="${2:-}"
+supervisor_key="${3:-}"
 [ "$set_name" = fleet-ci ] || { echo "TARTCI_GOLDEN_CHECK FAIL unknown check set: ${set_name:-<empty>}"; exit 2; }
 case "$min_runner" in
   [0-9]*.[0-9]*.[0-9]*) ;;
   *) echo "TARTCI_GOLDEN_CHECK FAIL minimum runner version must be X.Y.Z: ${min_runner:-<empty>}"; exit 2 ;;
+esac
+
+case "$supervisor_key" in
+  ''|*[!A-Za-z0-9+/=]*) echo "TARTCI_GOLDEN_CHECK FAIL supervisor key must be a base64 public key blob"; exit 2 ;;
 esac
 
 failed=0
@@ -94,5 +101,13 @@ for key in "$HOME"/.ssh/id_*; do
   bad "SSH private key in the golden: $key"; credentials=1
 done
 [ "$credentials" = 1 ] || ok "no credentials in $HOME"
+
+keys="$(grep -Ev '^[[:space:]]*(#|$)' "$HOME/.ssh/authorized_keys" 2>/dev/null || true)"
+key_count="$(printf '%s\n' "$keys" | grep -c . || true)"
+if [ "$key_count" = 1 ] && printf '%s\n' "$keys" | awk -v k="$supervisor_key" '{ for (i = 1; i <= NF; i++) if ($i == k) found = 1 } END { exit !found }'; then
+  ok "authorized_keys holds only the supervisor's key"
+else
+  bad "authorized_keys must hold exactly the supervisor's key (found $key_count key(s))"
+fi
 
 exit "$failed"

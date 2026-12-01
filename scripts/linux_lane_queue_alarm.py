@@ -9,14 +9,20 @@ pending with nothing reporting it. This is that report.
 
 The launchd watchdog calls `alert_pass` on every pass, on every fleet host, so
 a lane whose own host is down is still reported by its peers. At most every
-READ_SECS this host lists each enabled Linux lane's queued and in-progress
-runs of the lane's workflow and their jobs. A job still `queued`, requesting
-exactly the lane's labels, created more than the lane's
-`queued_alarm_seconds` ago, is overdue. The owner is told once per episode
-(owner_notify.notify_once, keyed by lane and the oldest overdue job), through
-the fleet's existing owner channel.
+READ_SECS this host lists each declared Linux lane's (enabled or not) queued
+and in-progress runs of the lane's workflow and their jobs. A job still
+`queued`, requesting exactly the lane's labels (case-insensitively):
 
-A read that fails is reported as a failed check, never as "nothing queued".
+  * while no job of the lane runs, past `queued_alarm_seconds`: "unserved";
+  * while the lane is busy with others, past BACKLOG_FACTOR times that:
+    "backlog" (an ordinary burst stays quiet).
+
+The owner is told once per episode (owner_notify.notify_once, keyed by lane,
+kind and the oldest overdue job), through the fleet's owner channel.
+
+A read that fails, or a page that does not hold every run or job, is a failed
+check, never "nothing queued". FAIL_PASSES failed passes in a row tell the
+owner once per failure episode. Without tomllib the pass returns a WARN.
 """
 from __future__ import annotations
 
@@ -30,6 +36,12 @@ from typing import Callable, Iterable, Optional
 
 READ_SECS = 300
 GH_TIMEOUT_SECS = 30
+PAGE = 100
+# Failed reads in a row (one per READ_SECS) before the owner is told.
+FAIL_PASSES = 3
+# Queued behind running jobs of the same lane: a burst, not an outage.
+BACKLOG_FACTOR = 3
+BACKLOG_MIN_SECS = 5400
 STATE_NAME = "linux-lane-queue-alarm.json"
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -57,12 +69,11 @@ def overdue_jobs(jobs: Iterable[dict], labels: list[str], now: float,
     time is unreadable counts as overdue: it is queued and nobody can say for
     how long, which is what the alarm is for.
     """
-    want = sorted(label.lower() for label in labels)
     out = []
     for job in jobs:
         if job.get("status") != "queued":
             continue
-        if sorted(str(label).lower() for label in job.get("labels") or []) != want:
+        if not _labels_match(job, labels):
             continue
         created = _parse_time(job.get("created_at"))
         age = None if created is None else now - created
@@ -82,18 +93,53 @@ def _gh_json(path: str, run: Runner) -> dict:
     return json.loads(proc.stdout)
 
 
-def lane_overdue(lane: dict, now: float, run: Runner) -> list[dict]:
-    """Overdue jobs of one lane. Raises when GitHub cannot be read."""
+def _labels_match(job: dict, labels: list) -> bool:
+    return sorted(str(label).lower() for label in job.get("labels") or []) == \
+        sorted(label.lower() for label in labels)
+
+
+def lane_jobs(lane: dict, run: Runner) -> list:
+    """Every job of the lane's workflow in queued or in-progress runs.
+
+    Raises when GitHub cannot be read completely: a page that does not hold
+    every run or job (total_count above what came back) is a failed read, never
+    a shorter list.
+    """
     repo, workflow = lane["repo"], lane["workflow"]
-    jobs: list[dict] = []
+    jobs: list = []
     for status in ("queued", "in_progress"):
-        runs = _gh_json(f"repos/{repo}/actions/runs?status={status}&per_page=50", run)
-        for row in runs.get("workflow_runs") or []:
+        runs = _gh_json(f"repos/{repo}/actions/runs?status={status}&per_page={PAGE}", run)
+        rows = runs.get("workflow_runs") or []
+        if int(runs.get("total_count", len(rows))) > len(rows):
+            raise RuntimeError(f"{status} runs: total_count {runs.get('total_count')} "
+                               f"exceeds one page of {PAGE}")
+        for row in rows:
             if row.get("name") != workflow:
                 continue
-            page = _gh_json(f"repos/{repo}/actions/runs/{row['id']}/jobs?per_page=100", run)
-            jobs.extend(page.get("jobs") or [])
-    return overdue_jobs(jobs, lane["labels"], now, lane["queued_alarm_seconds"])
+            page = _gh_json(f"repos/{repo}/actions/runs/{row['id']}/jobs?per_page={PAGE}", run)
+            found = page.get("jobs") or []
+            if int(page.get("total_count", len(found))) > len(found):
+                raise RuntimeError(f"run {row['id']}: more than {PAGE} jobs")
+            jobs.extend(found)
+    return jobs
+
+
+def classify(jobs: list, lane: dict, now: float) -> dict:
+    """{"unserved": [...], "backlog": [...]} of a lane's overdue jobs.
+
+    unserved: queued past the lane's alarm while no job of the lane runs, so
+    nothing is serving it (lane down, disabled, golden refused). backlog:
+    queued while the lane is busy with other jobs; an ordinary burst, alarmed
+    only past BACKLOG_FACTOR times the alarm (at least BACKLOG_MIN_SECS).
+    """
+    labels = lane["labels"]
+    running = any(job.get("status") == "in_progress" and _labels_match(job, labels)
+                  for job in jobs)
+    threshold = lane["queued_alarm_seconds"]
+    if running:
+        return {"unserved": [], "backlog": overdue_jobs(
+            jobs, labels, now, max(BACKLOG_FACTOR * threshold, BACKLOG_MIN_SECS))}
+    return {"unserved": overdue_jobs(jobs, labels, now, threshold), "backlog": []}
 
 
 def _valid_lane(lane: object) -> bool:
@@ -101,9 +147,11 @@ def _valid_lane(lane: object) -> bool:
 
     The renderer (macos_fleet_lanes, 3.11+) is the authority; this runs under
     the watchdog's interpreter too, so it reads the table itself and skips a
-    lane it cannot read rather than importing the renderer.
+    lane it cannot read rather than importing the renderer. A DISABLED lane is
+    still checked: once a workflow names its label, a disabled lane means its
+    jobs queue unserved, which is exactly what this alarm reports.
     """
-    return (isinstance(lane, dict) and lane.get("enabled") is True
+    return (isinstance(lane, dict) and type(lane.get("enabled")) is bool
             and isinstance(lane.get("id"), str) and isinstance(lane.get("repo"), str)
             and isinstance(lane.get("workflow"), str)
             and isinstance(lane.get("labels"), list)
@@ -111,10 +159,10 @@ def _valid_lane(lane: object) -> bool:
             and type(lane.get("queued_alarm_seconds")) is int)
 
 
-def enabled_lanes(profiles: Optional[list] = None) -> list:
-    """Every enabled [[linux_lane]] in the published fleet profiles.
+def declared_lanes(profiles: Optional[list] = None) -> list:
+    """Every [[linux_lane]], enabled or not, in the published fleet profiles.
 
-    Needs tomllib (3.11+); the caller skips the check without it.
+    Needs tomllib (3.11+); the caller reports a WARN without it.
     """
     import tomllib  # noqa: PLC0415
     if profiles is None:
@@ -131,55 +179,95 @@ def enabled_lanes(profiles: Optional[list] = None) -> list:
     return lanes
 
 
-def alert_pass(now: Optional[float] = None, *, lanes: Optional[list[dict]] = None,
+def _read_stamp(stamp: Path) -> dict:
+    try:
+        value = json.loads(stamp.read_text())
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _message(lane: dict, kind: str, jobs: list) -> str:
+    oldest = jobs[0]
+    minutes = "unknown" if oldest["age_seconds"] is None else int(oldest["age_seconds"] // 60)
+    state = "enabled" if lane.get("enabled") else "DISABLED"
+    why = ("no job of this lane is running, so nothing is serving it"
+           if kind == "unserved" else "queued behind running jobs well past the alarm")
+    return (f"[tartci] {lane['repo']} `{lane['workflow']}`: {len(jobs)} job(s) queued for "
+            f"the {lane['host']} Linux lane {lane['id']} ({state}; labels "
+            f"{','.join(lane['labels'])}); {why}. Oldest {oldest['name']} queued "
+            f"{minutes} min. Check the lane on {lane['host']} (`tartci status`, the lane "
+            f"log, golden checks). {oldest.get('html_url') or ''}")
+
+
+def alert_pass(now: Optional[float] = None, *, lanes: Optional[list] = None,
                run: Runner = subprocess.run, notify=None,
                state_dir: Optional[Path] = None) -> dict:
-    """One check. Returns {"skipped": reason} or {"overdue": {...}, "failed": {...}}."""
+    """One check.
+
+    Returns {"skipped": reason}, {"warn": reason}, or {"overdue": {...},
+    "failed": {...}, ...}. After FAIL_PASSES consecutive passes with a failed
+    read, the owner is told once per failure episode.
+    """
     import owner_notify  # noqa: PLC0415
     now = time.time() if now is None else now
     state_dir = state_dir or _state_dir()
     stamp = state_dir / STATE_NAME
-    try:
-        last = json.loads(stamp.read_text()).get("read_at", 0)
-    except (OSError, ValueError, AttributeError):
-        last = 0
+    saved = _read_stamp(stamp)
+    last = saved.get("read_at", 0)
     if isinstance(last, (int, float)) and 0 <= now - last < READ_SECS:
         return {"skipped": "read recently"}
     if lanes is None:
         try:
             import tomllib  # noqa: F401,PLC0415
         except ModuleNotFoundError:
-            # The system python3 (3.9) cannot read profiles; the hosts whose
-            # watchdog runs the pinned interpreter do this check.
-            return {"skipped": "no tomllib"}
-        lanes = enabled_lanes()
+            return {"warn": "this interpreter has no tomllib, so Linux lane queues "
+                            "were NOT checked on this host"}
+        lanes = declared_lanes()
     if not lanes:
-        return {"skipped": "no enabled Linux lane"}
+        return {"skipped": "no Linux lane declared"}
     notify = notify or owner_notify.notify_once
-    result: dict = {"overdue": {}, "failed": {}}
+    result: dict = {"overdue": {}, "failed": {}, "notify_failed": {}}
+
+    def tell(state: Path, key: str, text: str, label: str) -> None:
+        sent = notify(state, key, text)
+        result.setdefault("notified", {})[label] = sent
+        if isinstance(sent, dict) and not sent.get("sent") and not sent.get("skipped"):
+            result["notify_failed"][label] = sent.get("detail", "")
+
     for lane in lanes:
         key = f"{lane['host']}/{lane['id']}"
         try:
-            overdue = lane_overdue(lane, now, run)
+            found = classify(lane_jobs(lane, run), lane, now)
         except Exception as exc:  # noqa: BLE001 - one lane must not hide another
             result["failed"][key] = f"{type(exc).__name__}: {exc}"
             continue
-        if not overdue:
-            continue
-        result["overdue"][key] = overdue
-        oldest = overdue[0]
-        minutes = "unknown" if oldest["age_seconds"] is None else int(oldest["age_seconds"] // 60)
-        text = (f"[tartci] {lane['repo']} `{lane['workflow']}`: {len(overdue)} job(s) "
-                f"queued for the {lane['host']} Linux lane {lane['id']} "
-                f"(labels {','.join(lane['labels'])}); oldest {oldest['name']} "
-                f"queued {minutes} min. Check the lane on {lane['host']} "
-                f"(`tartci status`, the lane log, golden checks). {oldest.get('html_url') or ''}")
-        result.setdefault("notified", {})[key] = notify(
-            state_dir / f"linux-lane-queue-alarm-{lane['host']}-{lane['id']}.json",
-            f"{key}:{oldest['id']}", text)
+        for kind in ("unserved", "backlog"):
+            jobs = found[kind]
+            if not jobs:
+                continue
+            result["overdue"][f"{key} {kind}"] = jobs
+            tell(state_dir / f"linux-lane-queue-alarm-{lane['host']}-{lane['id']}-{kind}.json",
+                 f"{key}:{kind}:{jobs[0]['id']}", _message(lane, kind, jobs), f"{key} {kind}")
+
+    failures = int(saved.get("failures", 0) or 0)
+    since = saved.get("failing_since")
+    if result["failed"]:
+        failures += 1
+        since = since or now
+        if failures >= FAIL_PASSES:
+            detail = "; ".join(f"{k}: {v}" for k, v in sorted(result["failed"].items()))
+            tell(state_dir / "linux-lane-queue-alarm-readfail.json", f"readfail:{since}",
+                 f"[tartci] Linux lane queue check has failed {failures} passes in a row "
+                 f"since {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(since))}, so a "
+                 f"stuck lane would go unreported: {detail}"[:480], "readfail")
+    else:
+        failures, since = 0, None
+    result["consecutive_failures"] = failures
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(json.dumps({"read_at": now}))
+        stamp.write_text(json.dumps({"read_at": now, "failures": failures,
+                                     "failing_since": since}))
     except OSError:
         pass
     return result

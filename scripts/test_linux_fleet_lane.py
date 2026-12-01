@@ -32,6 +32,9 @@ HARDEN = ROOT / "providers/tart-linux/guest-harden.sh"
 CHECKS = ROOT / "providers/tart-linux/golden-checks.sh"
 PROFILE = ROOT / "profiles/m5studio-macos-fleet.toml"
 LANE_LABELS = "self-hosted,Linux,ARM64,fleet-handbook-ci"
+_PIN_DIR = tempfile.TemporaryDirectory()
+KNOWN_HOSTS = Path(_PIN_DIR.name) / "lane.known_hosts"
+KNOWN_HOSTS.write_text("tartci-golden-fleet-handbook-ci ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPinnedKey\n")
 STRICT_ENV = {
     "TARTCI_LINUX_ISOLATED_LANE": "1",
     "TARTCI_LINUX_HOST_CACHE": "0",
@@ -40,7 +43,16 @@ STRICT_ENV = {
     "TARTCI_LINUX_GOLDEN_CHECKS": "fleet-ci",
     "TARTCI_LINUX_MIN_RUNNER_VERSION": "2.333.0",
     "TARTCI_LINUX_MAX_JOB_SECS": "3600",
+    "TARTCI_LINUX_MAX_LOG_MB": "16",
+    "TARTCI_LINUX_KNOWN_HOSTS": str(KNOWN_HOSTS),
+    "TARTCI_LINUX_HOST_KEY_ALIAS": "tartci-golden-fleet-handbook-ci",
 }
+# Values the renderer writes that differ per host (paths), checked by shape.
+RENDERED_FIXED = {k: v for k, v in STRICT_ENV.items() if k != "TARTCI_LINUX_KNOWN_HOSTS"}
+
+
+def tearDownModule() -> None:
+    _PIN_DIR.cleanup()
 
 
 def write_exe(path: Path, body: str) -> None:
@@ -114,6 +126,9 @@ class IsolationConfigTests(unittest.TestCase):
             "TARTCI_LINUX_GUEST_HARDEN": "0",
             "TARTCI_LINUX_GOLDEN_CHECKS": "",
             "TARTCI_LINUX_MAX_JOB_SECS": "",
+            "TARTCI_LINUX_MAX_LOG_MB": "",
+            "TARTCI_LINUX_KNOWN_HOSTS": "",
+            "TARTCI_LINUX_HOST_KEY_ALIAS": "",
         }
         for key, value in weakenings.items():
             with self.subTest(key=key):
@@ -127,12 +142,31 @@ class IsolationConfigTests(unittest.TestCase):
         self.assertEqual(self.problems(
             STRICT_ENV, labels="self-hosted,Linux,ARM64,pulp-build-linux").returncode, 1)
         self.assertEqual(self.problems(STRICT_ENV, workflow="").returncode, 1)
+        # GitHub matches labels case-insensitively.
+        self.assertEqual(self.problems(
+            STRICT_ENV, labels="self-hosted,Linux,ARM64,Pulp-Build-Linux").returncode, 1)
+
+    def test_isolated_lane_requires_a_pinned_key_for_its_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            other = Path(temp) / "other"
+            other.write_text("someone-else ssh-ed25519 AAAA\n")
+            empty = Path(temp) / "empty"
+            empty.write_text("")
+            link = Path(temp) / "link"
+            link.symlink_to(KNOWN_HOSTS)
+            for value in (str(other), str(empty), str(link), str(Path(temp) / "missing")):
+                with self.subTest(value=value):
+                    proc = self.problems({**STRICT_ENV, "TARTCI_LINUX_KNOWN_HOSTS": value})
+                    self.assertEqual(proc.returncode, 1, proc.stdout)
 
     def test_malformed_values_fail_closed(self) -> None:
         for key, value in (("TARTCI_LINUX_HOST_CACHE", "no"), ("TARTCI_LINUX_GUEST_NET", "bridged"),
                            ("TARTCI_LINUX_GOLDEN_CHECKS", "../x"),
                            ("TARTCI_LINUX_MIN_RUNNER_VERSION", "latest"),
                            ("TARTCI_LINUX_MAX_JOB_SECS", "soon"),
+                           ("TARTCI_LINUX_MAX_LOG_MB", "0"),
+                           ("TARTCI_LINUX_MAX_LOG_MB", "big"),
+                           ("TARTCI_LINUX_HOST_KEY_ALIAS", "a b"),
                            ("TARTCI_LINUX_ISOLATED_LANE", "yes")):
             with self.subTest(key=key):
                 self.assertEqual(self.problems({**STRICT_ENV, key: value}).returncode, 1)
@@ -166,6 +200,101 @@ class IsolationConfigTests(unittest.TestCase):
             self.assertFalse((root / "calls.log").exists(), "nothing may run before the check")
 
 
+def lib_call(script: str, env: dict | None = None, stdin: str | None = None) -> subprocess.CompletedProcess:
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("TARTCI_LINUX_", "TARTCI_SOFTNET"))}
+    return subprocess.run(["bash", "-c", f"source {MONITOR}; source {ISOLATION}; {script}"],
+                          env={**clean, **(env or {})}, input=stdin, capture_output=True,
+                          text=True, timeout=120, check=False)
+
+
+class ListenerLogCapTests(unittest.TestCase):
+    """T1: a job writing endlessly to the listener cannot fill the host disk."""
+
+    def test_capped_writer_keeps_the_cap_and_drains_without_sigpipe(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "runner-output.log"
+            proc = lib_call(
+                f"head -c 104857600 /dev/zero | tartci_linux_capped_writer {out} 1048576; "
+                'echo "rc=${PIPESTATUS[0]},${PIPESTATUS[1]}"')
+            self.assertIn("rc=0,0", proc.stdout, proc.stderr)
+            self.assertEqual(out.stat().st_size, 1048576)
+
+    def test_runner_caps_the_listener_log_and_its_copy(self) -> None:
+        text = RUNNER.read_text()
+        self.assertIn('tartci_linux_capped_writer "$logdir/runner-output.log" "$MAX_LOG_BYTES"', text)
+        self.assertIn('tail -c 262144 "$logdir/runner-output.log"', text)
+        self.assertNotIn('>"$logdir/runner-output.log" 2>&1 &', text)
+
+
+class PinnedHostKeyTests(unittest.TestCase):
+    """T4: the JIT config goes only to a guest presenting the pinned key."""
+
+    def test_pinned_options_require_the_lane_key(self) -> None:
+        proc = lib_call("tartci_linux_pinned_ssh_options", STRICT_ENV)
+        options = proc.stdout.split("\n")
+        self.assertIn("StrictHostKeyChecking=yes", options)
+        self.assertIn(f"UserKnownHostsFile={KNOWN_HOSTS}", options)
+        self.assertIn("HostKeyAlias=tartci-golden-fleet-handbook-ci", options)
+
+    def test_isolated_ssh_options_are_rebuilt_without_the_unpinned_defaults(self) -> None:
+        text = RUNNER.read_text()
+        start = text.index('if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then\n  # Nothing')
+        block = text[start:text.index("\nfi\n", start)]
+        self.assertIn("SSH_OPTS=(-F /dev/null", block)
+        self.assertNotIn("StrictHostKeyChecking=no", block)
+        self.assertIn("tartci_linux_pinned_ssh_options", block)
+
+
+class LiveSshdProofTests(unittest.TestCase):
+    """T5: the running sshd must offer publickey only, proved from the host."""
+
+    def offers(self, text: str) -> int:
+        return lib_call("tartci_linux_offers_publickey_only", stdin=text).returncode
+
+    def test_publickey_only_passes(self) -> None:
+        self.assertEqual(self.offers("debug1: Authentications that can continue: publickey\n"), 0)
+
+    def test_password_or_silence_fails(self) -> None:
+        self.assertEqual(self.offers(
+            "debug1: Authentications that can continue: publickey,password\n"), 1)
+        self.assertEqual(self.offers(
+            "debug1: Authentications that can continue: publickey,keyboard-interactive\n"), 1)
+        self.assertEqual(self.offers("Host key verification failed.\n"), 1)
+
+
+class SoftnetPreflightTests(unittest.TestCase):
+    """T6: Softnet must be a root-owned setuid copy outside Homebrew."""
+
+    def preflight(self, env: dict) -> subprocess.CompletedProcess:
+        return lib_call("tartci_linux_softnet_preflight", env)
+
+    def test_refuses_unset_homebrew_and_user_owned(self) -> None:
+        self.assertEqual(self.preflight({}).returncode, 1)
+        self.assertEqual(self.preflight({"TARTCI_SOFTNET_BIN": "/opt/homebrew/bin/softnet"}).returncode, 1)
+        with tempfile.TemporaryDirectory() as temp:
+            fake = Path(temp) / "softnet"
+            write_exe(fake, "exit 0\n")
+            proc = self.preflight({"TARTCI_SOFTNET_BIN": str(fake), "PATH": f"{temp}:/usr/bin:/bin"})
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("not root", proc.stdout)
+
+    def test_refuses_a_softnet_that_is_not_first_on_path(self) -> None:
+        proc = self.preflight({"TARTCI_SOFTNET_BIN": "/usr/local/libexec/tartci-softnet/softnet",
+                               "PATH": "/usr/bin:/bin"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("first softnet on PATH", proc.stdout)
+
+    def test_root_setuid_check(self) -> None:
+        if os.uname().sysname != "Darwin":
+            self.skipTest("uses macOS's setuid /usr/bin/sudo")
+        self.assertEqual(lib_call("_tartci_linux_root_setuid_file /usr/bin/sudo").returncode, 0)
+        self.assertEqual(lib_call("_tartci_linux_root_setuid_file /usr/bin/true").returncode, 1)
+
+    def test_supervisor_runs_the_preflight_at_start(self) -> None:
+        text = RUNNER.read_text()
+        self.assertIn('die "Softnet cannot run as root for this lane: $softnet_problem"', text)
+
+
 class ServeProviderGuardTests(unittest.TestCase):
     def test_serve_refuses_a_lane_of_another_provider(self) -> None:
         """An older launcher asks for `serve macos`; a Linux lane must not run
@@ -190,6 +319,8 @@ class RunnerOrderingTests(unittest.TestCase):
 
     def test_guest_checks_precede_registration(self) -> None:
         mint = self.body.index("generate-jitconfig")
+        self.assertLess(self.body.index("tartci_linux_offers_publickey_only"), mint)
+        self.assertLess(self.body.index('if [ "$SMOKE" = 1 ]'), mint)
         self.assertLess(self.body.index("guest-harden.sh"), mint)
         self.assertLess(self.body.index("golden-checks.sh"), mint)
         self.assertLess(self.body.index("guest_harden_failed"), mint)
@@ -215,13 +346,13 @@ class RunnerOrderingTests(unittest.TestCase):
 
 
 class GuestScriptTests(unittest.TestCase):
-    def fake_guest(self, root: Path, *, sshd_t: str, passwd_status: str) -> dict:
+    def fake_guest(self, root: Path, *, sshd_t: str, passwd_status: str, reload_rc: int = 0) -> dict:
         bin_dir = root / "bin"
         bin_dir.mkdir(exist_ok=True)
         write_exe(bin_dir / "sudo", '[ "$1" = -n ] && shift\nexec "$@"\n')
         write_exe(bin_dir / "install", "exit 0\n")
         write_exe(bin_dir / "chmod", "exit 0\n")
-        write_exe(bin_dir / "systemctl", "exit 0\n")
+        write_exe(bin_dir / "systemctl", f"exit {reload_rc}\n")
         write_exe(bin_dir / "tee", f'cat > "{root}/dropin"\n')
         write_exe(bin_dir / "sshd", f"printf '%s\\n' {' '.join(repr(x) for x in sshd_t.splitlines())}\n")
         write_exe(bin_dir / "passwd",
@@ -242,6 +373,11 @@ class GuestScriptTests(unittest.TestCase):
         proc = self.harden(sshd_t=self.GOOD_SSHD, passwd_status="L")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_harden_fails_when_the_sshd_reload_fails(self) -> None:
+        proc = self.harden(sshd_t=self.GOOD_SSHD, passwd_status="L", reload_rc=1)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("reload failed", proc.stdout)
+
     def test_harden_fails_when_password_login_survives(self) -> None:
         proc = self.harden(sshd_t=self.GOOD_SSHD.replace("passwordauthentication no",
                                                          "passwordauthentication yes"),
@@ -259,11 +395,11 @@ class GuestScriptTests(unittest.TestCase):
         home = root / "home"
         (home / "actions-runner/bin").mkdir(parents=True)
         (home / ".ssh").mkdir()
-        (home / ".ssh/authorized_keys").write_text("ssh-ed25519 AAAA host\n")
+        (home / ".ssh/authorized_keys").write_text("# baked\nssh-ed25519 AAAAsupervisor host\n")
         bin_dir = root / "bin"
         bin_dir.mkdir()
         # PATH is this directory alone, so a host jq or gh cannot pass a check.
-        for tool in ("awk", "tr", "bash"):
+        for tool in ("awk", "tr", "bash", "grep"):
             (bin_dir / tool).symlink_to(next(
                 str(Path(d) / tool) for d in ("/usr/bin", "/bin") if (Path(d) / tool).exists()))
         for tool in ("jq", "gh", "git", "usermod"):
@@ -278,7 +414,7 @@ class GuestScriptTests(unittest.TestCase):
             mutate(root, home, bin_dir, os_release)
         env = {"PATH": str(bin_dir), "HOME": str(home),
                "TARTCI_GOLDEN_OS_RELEASE": str(os_release)}
-        return subprocess.run(["/bin/bash", str(CHECKS), "fleet-ci", "2.333.0"], env=env,
+        return subprocess.run(["/bin/bash", str(CHECKS), "fleet-ci", "2.333.0", "AAAAsupervisor"], env=env,
                               capture_output=True, text=True, timeout=30, check=False)
 
     def test_golden_checks_pass_on_a_complete_golden(self) -> None:
@@ -300,6 +436,10 @@ class GuestScriptTests(unittest.TestCase):
             "ssh key": lambda r, h, b, o: (h / ".ssh/id_ed25519").write_text("KEY"),
             "gh token": lambda r, h, b, o: ((h / ".config/gh").mkdir(parents=True),
                                             (h / ".config/gh/hosts.yml").write_text("x")),
+            "extra authorized key": lambda r, h, b, o: (h / ".ssh/authorized_keys").write_text(
+                "ssh-ed25519 AAAAsupervisor host\nssh-ed25519 AAAAintruder x\n"),
+            "other authorized key": lambda r, h, b, o: (h / ".ssh/authorized_keys").write_text(
+                "ssh-ed25519 AAAAintruder x\n"),
         }
         for name, mutate in cases.items():
             with self.subTest(name=name):
@@ -324,6 +464,12 @@ class ProfileTests(unittest.TestCase):
     def check(self, data: dict) -> None:
         self.m.validate_linux_lanes(data)
 
+    def test_repo_with_a_macos_lane_is_refused_even_when_allowlisted(self) -> None:
+        data = copy.deepcopy(self.data())
+        data["lane"][0]["repo"] = "danielraffel/fleet-handbook"
+        with self.assertRaises(ValueError):
+            self.check(data)
+
     def test_m5studio_lane_is_declared_disabled_and_not_rendered(self) -> None:
         data = self.data()
         lane = data["linux_lane"][0]
@@ -338,11 +484,15 @@ class ProfileTests(unittest.TestCase):
         data["linux_lane"][0]["enabled"] = True
         plists = {k: plistlib.loads(v) for k, v in self.m.rendered_plists(data).items()
                   if "linux-fleet" in k}
-        self.assertEqual(len(plists), 2)
+        self.assertEqual(len(plists), 1)
         for value in plists.values():
             env = value["EnvironmentVariables"]
-            for key, expected in STRICT_ENV.items():
+            for key, expected in RENDERED_FIXED.items():
                 self.assertEqual(env[key], expected, key)
+            self.assertTrue(env["TARTCI_LINUX_KNOWN_HOSTS"].endswith(
+                "/.config/tartci/linux-lanes/fleet-handbook-ci.known_hosts"))
+            self.assertEqual(env["TARTCI_SOFTNET_BIN"], "/usr/local/libexec/tartci-softnet/softnet")
+            self.assertTrue(env["PATH"].startswith("/usr/local/libexec/tartci-softnet:"))
             self.assertEqual(env["TARTCI_LAUNCH_PROVIDER"], "linux")
             self.assertEqual(env["TARTCI_VM_LEASE_PRIORITY"], "vm")
             self.assertEqual(env["TARTCI_RUNNER_LABELS"], LANE_LABELS)
@@ -375,6 +525,13 @@ class ProfileTests(unittest.TestCase):
             "priority key": mutated(priority="gate"),
             "bad checks": mutated(golden_checks="none"),
             "enabled string": mutated(enabled="yes"),
+            "pulp label, other case": mutated(labels=["self-hosted", "Linux", "ARM64", "Pulp-Build"]),
+            "macos label, other case": mutated(labels=["self-hosted", "Linux", "ARM64", "Spectr-Build"]),
+            "repo not allowlisted": mutated(repo="danielraffel/other"),
+            "repo with a macos lane": mutated(repo="Generous-Corp/pulp"),
+            "registry golden": mutated(golden="ghcr.io/x/linux:latest"),
+            "no budget": mutated(host_non_gate_cores=KeyError),
+            "over budget": mutated(vm_cores=2, supervisors=2, host_non_gate_cores=3),
         }
         for name, data in cases.items():
             with self.subTest(name=name):
@@ -384,69 +541,103 @@ class ProfileTests(unittest.TestCase):
 
 class QueueAlarmTests(unittest.TestCase):
     LANE = {"host": "m5studio", "id": "fleet-handbook-ci", "repo": "o/r", "workflow": "ci",
-            "labels": LANE_LABELS.split(","), "queued_alarm_seconds": 1800}
+            "enabled": True, "labels": LANE_LABELS.split(","), "queued_alarm_seconds": 1800}
     NOW = 1_800_000_000.0
+
+    def setUp(self) -> None:
+        self.alarm_mod = __import__("linux_lane_queue_alarm")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name)
+        self.sent: list = []
 
     def stamp(self, age: float) -> str:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.NOW - age))
 
-    def fake_run(self, jobs: list[dict], fail: bool = False):
+    def fake_run(self, jobs: list, fail: bool = False, total: int | None = None):
         def run(argv, **kwargs):
             if fail:
                 return subprocess.CompletedProcess(argv, 1, "", "boom")
             path = argv[2]
             if "/jobs" in path:
-                out = {"jobs": jobs}
+                out = {"total_count": len(jobs), "jobs": jobs}
             elif "status=queued" in path:
-                out = {"workflow_runs": [{"id": 7, "name": "ci"}, {"id": 8, "name": "other"}]}
+                rows = [{"id": 7, "name": "ci"}, {"id": 8, "name": "other"}]
+                out = {"total_count": total if total is not None else len(rows), "workflow_runs": rows}
             else:
-                out = {"workflow_runs": []}
+                out = {"total_count": 0, "workflow_runs": []}
             return subprocess.CompletedProcess(argv, 0, json.dumps(out), "")
         return run
 
-    def alarm(self, jobs, fail=False):
-        sent = []
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        out = __import__("linux_lane_queue_alarm").alert_pass(
-            now=self.NOW, lanes=[self.LANE], run=self.fake_run(jobs, fail),
-            notify=lambda state, key, text: sent.append((key, text)) or {"sent": True},
-            state_dir=Path(temp.name))
-        return out, sent
+    def alarm(self, jobs, *, fail=False, total=None, now=None, lane=None):
+        return self.alarm_mod.alert_pass(
+            now=self.NOW if now is None else now, lanes=[lane or self.LANE],
+            run=self.fake_run(jobs, fail, total),
+            notify=lambda state, key, text: self.sent.append((key, text)) or {"sent": True},
+            state_dir=self.state)
 
     def job(self, age, labels=LANE_LABELS, status="queued", job_id=1):
         return {"id": job_id, "name": "tests", "status": status, "run_id": 7,
                 "labels": labels.split(","), "created_at": self.stamp(age)}
 
-    def test_job_queued_past_the_threshold_alarms_once(self) -> None:
-        out, sent = self.alarm([self.job(2400), self.job(60, job_id=2)])
-        self.assertEqual(len(sent), 1)
-        self.assertIn("m5studio/fleet-handbook-ci:1", sent[0][0])
-        self.assertEqual(len(out["overdue"]["m5studio/fleet-handbook-ci"]), 1)
+    def test_unserved_job_past_the_threshold_alarms(self) -> None:
+        out = self.alarm([self.job(2400), self.job(60, job_id=2)])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("m5studio/fleet-handbook-ci:unserved:1", self.sent[0][0])
+        self.assertIn("nothing is serving it", self.sent[0][1])
+        self.assertEqual(len(out["overdue"]["m5studio/fleet-handbook-ci unserved"]), 1)
+
+    def test_a_burst_behind_running_jobs_waits_for_the_backlog_threshold(self) -> None:
+        running = self.job(600, status="in_progress", job_id=9)
+        self.alarm([self.job(2400), running])
+        self.assertEqual(self.sent, [])
+        self.alarm([self.job(6000), running], now=self.NOW + 400)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn(":backlog:", self.sent[0][0])
+
+    def test_labels_match_case_insensitively(self) -> None:
+        self.alarm([self.job(2400, labels="self-hosted,linux,arm64,FLEET-HANDBOOK-CI")])
+        self.assertEqual(len(self.sent), 1)
 
     def test_young_running_or_foreign_jobs_do_not_alarm(self) -> None:
-        _, sent = self.alarm([self.job(600), self.job(4000, status="in_progress"),
-                              self.job(4000, labels="ubuntu-latest")])
-        self.assertEqual(sent, [])
+        self.alarm([self.job(600), self.job(4000, labels="ubuntu-latest")])
+        self.assertEqual(self.sent, [])
 
-    def test_reads_only_enabled_lanes_from_the_profiles(self) -> None:
+    def test_a_disabled_lane_is_still_checked(self) -> None:
+        self.alarm([self.job(2400)], lane=dict(self.LANE, enabled=False))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("DISABLED", self.sent[0][1])
+
+    def test_a_truncated_page_is_a_failed_read(self) -> None:
+        out = self.alarm([self.job(2400)], total=500)
+        self.assertIn("m5studio/fleet-handbook-ci", out["failed"])
+        self.assertEqual(self.sent, [])
+
+    def test_three_failed_passes_tell_the_owner_once(self) -> None:
+        for n in range(5):
+            out = self.alarm([], fail=True, now=self.NOW + n * 400)
+        self.assertEqual(out["consecutive_failures"], 5)
+        readfail = [key for key, _ in self.sent if key.startswith("readfail:")]
+        # notify_once dedups by key; the key is stable for the episode.
+        self.assertEqual(len(set(readfail)), 1)
+        self.assertGreaterEqual(len(readfail), 1)
+        self.alarm([], now=self.NOW + 5 * 400)
+        self.assertEqual(json.loads((self.state / self.alarm_mod.STATE_NAME).read_text())["failures"], 0)
+
+    def test_no_tomllib_is_a_warning(self) -> None:
+        from unittest import mock
+        with mock.patch.dict(sys.modules, {"tomllib": None}):
+            out = self.alarm_mod.alert_pass(now=self.NOW, state_dir=self.state)
+        self.assertIn("NOT checked", out["warn"])
+
+    def test_reads_every_declared_lane_from_the_profiles(self) -> None:
         try:
             import tomllib  # noqa: F401
         except ModuleNotFoundError:
             self.skipTest("3.11-only: the alarm reads profiles with tomllib")
-        alarm = __import__("linux_lane_queue_alarm")
-        self.assertEqual(alarm.enabled_lanes([PROFILE]), [])
-        with tempfile.TemporaryDirectory() as temp:
-            enabled = Path(temp) / "x-macos-fleet.toml"
-            enabled.write_text(PROFILE.read_text().replace("enabled = false", "enabled = true"))
-            lanes = alarm.enabled_lanes([enabled])
-        self.assertEqual([(lane["host"], lane["id"], lane["queued_alarm_seconds"]) for lane in lanes],
-                         [("m5studio", "fleet-handbook-ci", 1800)])
-
-    def test_failed_read_is_reported_not_silent(self) -> None:
-        out, sent = self.alarm([], fail=True)
-        self.assertEqual(sent, [])
-        self.assertIn("m5studio/fleet-handbook-ci", out["failed"])
+        lanes = self.alarm_mod.declared_lanes([PROFILE])
+        self.assertEqual([(lane["host"], lane["id"], lane["enabled"]) for lane in lanes],
+                         [("m5studio", "fleet-handbook-ci", False)])
 
 
 if __name__ == "__main__":

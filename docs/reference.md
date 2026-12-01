@@ -314,33 +314,46 @@ Repo / golden / labels are env-driven (`TARTCI_RUNNER_REPO`,
 
 A host profile's `[[linux_lane]]` table renders an ephemeral Linux lane for one
 workflow of a repository whose PR code is untrusted (validated by
-`validate_linux_lanes` in `scripts/macos_fleet_lanes.py`). The profile picks the
-repository, the one workflow, one exclusive label after
-`self-hosted, Linux, ARM64`, the golden, 1 or 2 VMs of 1 or 2 cores, the
-maximum job time, the minimum runner version and the queued-job alarm. The
-renderer fixes the rest, and `providers/tart-linux/runner.sh` refuses to start
-unless all of it holds (`TARTCI_LINUX_ISOLATED_LANE=1`,
-`providers/tart-linux/lane-isolation.lib.sh`):
+`validate_linux_lanes` in `scripts/macos_fleet_lanes.py`). The repository must
+be in `LINUX_LANE_REPOS` and have no macOS lane. The profile picks the one
+workflow, one exclusive label after `self-hosted, Linux, ARM64` (compared
+case-insensitively, as GitHub does), a local golden name, 1 or 2 VMs of 1 or 2
+cores within the declared `host_non_gate_cores`, the maximum job time, the
+minimum runner version and the queued-job alarm. The renderer fixes the rest,
+and `providers/tart-linux/runner.sh` refuses to start unless all of it holds
+(`TARTCI_LINUX_ISOLATED_LANE=1`, `providers/tart-linux/lane-isolation.lib.sh`):
 
 | Variable | Isolated value | Effect |
 |---|---|---|
 | `TARTCI_LINUX_HOST_CACHE` | `0` | no `--dir` mount, no virtio-fs or ccache step |
 | `TARTCI_LINUX_GUEST_NET` | `softnet` | `tart run --net-softnet`: globally routable addresses and the vmnet gateway only, never another guest or the LAN |
-| `TARTCI_LINUX_GUEST_HARDEN` | `1` | `guest-harden.sh` locks the account password and turns sshd password and keyboard-interactive login off, and proves both, before the JIT mint |
-| `TARTCI_LINUX_GOLDEN_CHECKS` | `fleet-ci` | `golden-checks.sh` before the JIT mint: jq, gh, git, sudo, Python 3.11+, Ubuntu 24.04 aarch64, runner at `TARTCI_LINUX_MIN_RUNNER_VERSION`, no credentials in the home |
+| `TARTCI_SOFTNET_BIN` | `/usr/local/libexec/tartci-softnet/softnet` | must be the first `softnet` on PATH, root-owned, setuid, writable only by root, in root-owned directories, outside Homebrew; checked at start |
+| `TARTCI_LINUX_KNOWN_HOSTS`, `TARTCI_LINUX_HOST_KEY_ALIAS` | `~/.config/tartci/linux-lanes/<id>.known_hosts`, `tartci-golden-<id>` | ssh requires the golden's pinned host key (`pin-golden-hostkey.sh`), so no other guest answering for the VM's address receives the JIT config |
+| `TARTCI_LINUX_GUEST_HARDEN` | `1` | `guest-harden.sh` locks the password, turns sshd password and keyboard-interactive login off and reloads sshd (a failed reload fails); then the host proves with an `ssh -v` no-method attempt that the running sshd offers `publickey` only |
+| `TARTCI_LINUX_GOLDEN_CHECKS` | `fleet-ci` | `golden-checks.sh`: jq, gh, git, sudo, Python 3.11+, Ubuntu 24.04 aarch64, runner at `TARTCI_LINUX_MIN_RUNNER_VERSION`, no credentials, and only the supervisor's key in `authorized_keys` |
 | `TARTCI_LINUX_MAX_JOB_SECS` | the profile's `max_job_seconds` | the job is killed and the VM discarded this long after assignment (monitor exit 125) |
+| `TARTCI_LINUX_MAX_LOG_MB` | `16` | the listener's output, which the job can write, is kept to 16 MB on the host (the rest is drained and dropped), and only its last 256 KB is copied into the lane log |
 | `TARTCI_VM_LEASE_PRIORITY` | `vm` | the lease stays in the host's non-gate budget |
 
-The isolated lane also runs `ssh` with `-F /dev/null`, no agent and no
-forwarding. A failed hardening or golden check discards the VM before any
-runner is registered. Each knob left unset keeps the Pulp Linux lane's
+The isolated lane runs `ssh` with `-F /dev/null`, no agent and no forwarding.
+A failed proof or check discards the VM before any runner is registered.
+`runner.sh --smoke` boots one VM, runs every proof and check, and discards it
+without registering a runner. Each knob left unset keeps the Pulp Linux lane's
 behavior. The launcher starts a lane's provider from its signed
 `TARTCI_LAUNCH_PROVIDER` (`macos` or `linux`; anything else exits 77), and
-`tartci serve` refuses a lane whose provider is not the one asked for (exit
-78), so a launcher without Linux support cannot run a Linux lane as macOS. A
-lane renders only with `enabled = true`. The launchd watchdog on every host
-reports a job of an enabled lane queued longer than `queued_alarm_seconds`
-to the owner channel once per episode (`scripts/linux_lane_queue_alarm.py`).
+`tartci serve` refuses a mismatch (exit 78). A lane renders only with
+`enabled = true`; the installer retires a Linux lane plist the profile no
+longer renders. The launchd watchdog on every host checks every declared lane,
+enabled or not, and tells the owner once per episode when a job has been queued
+past `queued_alarm_seconds` with no job of the lane running ("unserved"), or
+past three times that behind running jobs ("backlog"); three failed reads in a
+row are an owner message too (`scripts/linux_lane_queue_alarm.py`).
+
+Softnet sets the host's bootpd DHCP lease to 600 s
+(`/Library/Preferences/SystemConfiguration/com.apple.InternetSharing.default.plist`,
+`DHCPLeaseTimeSecs`) for every guest on the bridge, gate VMs included, and
+nothing restores it: back the file up before a lane is first enabled, and
+restore it on rollback.
 The macOS JIT runner also enforces a bounded warm-cache capacity through
 `TARTCI_CCACHE_MAX_SIZE` (default `40G`) in the Actions runner environment, so
 each disposable VM shares compiler objects without falling back to ccache's

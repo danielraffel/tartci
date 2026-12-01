@@ -328,7 +328,9 @@ is_expected_name() {
   return 1
 }
 stale_targets=()
-for target in "$AGENTS_DIR"/com.danielraffel.tartci.tart-runner-macos-fleet.*.plist; do
+# Linux fleet lanes too: a disabled or removed [[linux_lane]] leaves no agent.
+for target in "$AGENTS_DIR"/com.danielraffel.tartci.tart-runner-macos-fleet.*.plist \
+    "$AGENTS_DIR"/com.danielraffel.tartci.tart-runner-linux-fleet.*.plist; do
   [ -e "$target" ] || [ -L "$target" ] || continue
   is_expected_name "$(basename "$target")" || stale_targets+=("$target")
 done
@@ -869,7 +871,9 @@ done <<<"$persistent_output"
 candidates=()
 while IFS= read -r candidate; do candidates+=("$candidate"); done < <(find "$render_dir" -maxdepth 1 -type f -name '*.plist' -print | sort)
 stale_targets=()
-for target in "$AGENTS_DIR"/com.danielraffel.tartci.tart-runner-macos-fleet.*.plist; do
+# Linux fleet lanes too: a disabled or removed [[linux_lane]] leaves no agent.
+for target in "$AGENTS_DIR"/com.danielraffel.tartci.tart-runner-macos-fleet.*.plist \
+    "$AGENTS_DIR"/com.danielraffel.tartci.tart-runner-linux-fleet.*.plist; do
   [ -e "$target" ] || [ -L "$target" ] || continue
   is_expected_name "$(basename "$target")" || stale_targets+=("$target")
 done

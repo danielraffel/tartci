@@ -98,14 +98,26 @@ source "$TARTCI_ROOT/providers/common/runner-assignment.lib.sh"
 # shellcheck source=providers/tart-linux/lane-isolation.lib.sh
 source "$TARTCI_ROOT/providers/tart-linux/lane-isolation.lib.sh"
 MAX_JOB_SECS="${TARTCI_LINUX_MAX_JOB_SECS:-}"
+MAX_LOG_BYTES=""
+case "${TARTCI_LINUX_MAX_LOG_MB:-}" in
+  ''|*[!0-9]*) ;;  # validated (and required for an isolated lane) below
+  *) MAX_LOG_BYTES=$((TARTCI_LINUX_MAX_LOG_MB * 1048576)) ;;
+esac
 if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then
   # Nothing from the host's SSH setup reaches an isolated guest: no user or
   # system ssh config, no agent, no forwarding. The host key is used as the
-  # client key only and is never copied in.
-  SSH_OPTS+=(-F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none
-    -o ForwardAgent=no -o ClearAllForwardings=yes)
+  # client key only and is never copied in. ssh takes the first value of an
+  # option, so the list is rebuilt rather than appended to: the guest must
+  # present the golden's pinned host key, or nothing is sent to it.
+  SSH_OPTS=(-F /dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o BatchMode=yes
+    -o IdentitiesOnly=yes -o IdentityAgent=none -o ForwardAgent=no
+    -o ClearAllForwardings=yes)
+  while IFS= read -r pinned_option; do
+    SSH_OPTS+=("$pinned_option")
+  done < <(tartci_linux_pinned_ssh_options)
   unset SSH_AUTH_SOCK SSH_AGENT_PID
 fi
+SMOKE=0
 
 discard_current_linux_vm(){
   tartci_pool_lock_release
@@ -232,6 +244,7 @@ PRINT_HOST_HEALTH=0
 while [ $# -gt 0 ]; do case "$1" in
   --loop) LOOP=1; shift;;
   --once) LOOP=0; shift;;
+  --smoke) LOOP=0; SMOKE=1; shift;;
   --golden) GOLDEN="$2"; shift 2;;
   --labels) LABELS="$2"; shift 2;;
   --repo) REPO="$2"; shift 2;;
@@ -307,7 +320,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   fi
   write_state preparing
 
-  note "[$i] clone $GOLDEN → $vm (CoW) + boot with host ccache mounted"
+  note "[$i] clone $GOLDEN → $vm (CoW) + boot ($(tartci_linux_host_cache_enabled && printf 'host ccache mounted' || printf 'no host mount'))"
   # The name is unique to this supervisor/iteration. Claim it before the
   # foreground clone so a TERM delivered at clone completion cannot strand it.
   CURRENT_VM_OWNED=1
@@ -336,6 +349,8 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   while IFS= read -r run_option; do
     [ -n "$run_option" ] && run_options+=("$run_option")
   done < <(tartci_linux_tart_run_options "$CACHE_ROOT/ccache-linux")
+  # Logged so the lane's own log proves how each VM was booted.
+  note "[$i] tart run options: ${run_options[*]:-<none>}"
   tartci_vm_lease_guard_exec tart run --no-graphics ${run_options[@]+"${run_options[@]}"} "$vm" >"$boot_log" 2>&1 & rpid=$!
   CURRENT_RPID="$rpid"
   write_state booting
@@ -369,11 +384,26 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
       return 1
     fi
     prefix_guest_log "$logdir/guest-harden.log"
+    # Prove from the host that the RUNNING sshd offers publickey only: an
+    # attempt with no method makes the server list what it would accept.
+    local auth_probe
+    auth_probe="$(ssh -v ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o PreferredAuthentications=none \
+      -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=0 \
+      "$VM_USER@$ip" true 2>&1 </dev/null || true)"
+    printf '%s\n' "$auth_probe" | grep 'Authentications that can continue' >"$logdir/auth-probe.log" || true
+    if ! printf '%s\n' "$auth_probe" | tartci_linux_offers_publickey_only; then
+      note "[$i] guest sshd offers more than publickey (or did not answer) — discarding VM before any runner is registered"
+      prefix_guest_log "$logdir/auth-probe.log"
+      discard_current_linux_vm
+      runtime_emit_complete fail guest_harden_failed 1 "$vm" "$vm" "" "$logdir"
+      return 1
+    fi
+    note "[$i] guest sshd offers publickey only"
   fi
   if [ -n "${TARTCI_LINUX_GOLDEN_CHECKS:-}" ]; then
     write_state golden-checks
     if ! ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
-      "bash -s -- '$TARTCI_LINUX_GOLDEN_CHECKS' '$TARTCI_LINUX_MIN_RUNNER_VERSION'" \
+      "bash -s -- '$TARTCI_LINUX_GOLDEN_CHECKS' '$TARTCI_LINUX_MIN_RUNNER_VERSION' '$SUPERVISOR_KEY_BLOB'" \
       <"$TARTCI_ROOT/providers/tart-linux/golden-checks.sh" \
       >"$logdir/golden-checks.log" 2>&1; then
       note "[$i] golden checks failed — discarding VM before any runner is registered"
@@ -383,6 +413,11 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
       return 1
     fi
     prefix_guest_log "$logdir/golden-checks.log"
+  fi
+  if [ "$SMOKE" = 1 ]; then
+    note "[$i] smoke: boot, hardening and golden checks passed; discarding VM without registering a runner"
+    discard_current_linux_vm
+    return 0
   fi
   if tartci_linux_host_cache_enabled; then
     write_state cache-setup
@@ -477,7 +512,11 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
      printf 'TARTCI_DIAG cmake_build_parallel_level=%s\n' \"\$CMAKE_BUILD_PARALLEL_LEVEL\" && \
      umask 0022 && runner_umask=\"\$(umask)\" && printf 'TARTCI_DIAG runner_umask=%s\n' \"\$runner_umask\" && \
      [ \"\$runner_umask\" = 0022 ] && ./run.sh --jitconfig \"\$(cat ~/jit.cfg)\"" \
-    >"$logdir/runner-output.log" 2>&1 &
+    > >(if [ -n "$MAX_LOG_BYTES" ]; then
+          tartci_linux_capped_writer "$logdir/runner-output.log" "$MAX_LOG_BYTES"
+        else
+          cat >"$logdir/runner-output.log"
+        fi) 2>&1 &
   CURRENT_RUNNER_PID=$!
   if ! tartci_pool_lock_handoff_to_listener "$CURRENT_RUNNER_PID"; then
     note "[$i] listener exited before pool transition handoff"
@@ -494,7 +533,12 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   fi
   tartci_pool_lock_release
   t_runner_done="$(now_epoch)"
-  prefix_guest_log "$logdir/runner-output.log"
+  if [ -n "$MAX_LOG_BYTES" ]; then
+    # The job writes this file; copy only a bounded tail into the lane log.
+    tail -c 262144 "$logdir/runner-output.log" 2>/dev/null | LC_ALL=C sed 's/^/[guest] /' >&2 || true
+  else
+    prefix_guest_log "$logdir/runner-output.log"
+  fi
 
   if [ "$run_status" -eq 124 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 0 ]; then
     note "[$i] runner assignment timeout — unassigned JIT runner and VM discarded"
@@ -545,6 +589,18 @@ if ! lane_problems="$(tartci_linux_lane_config_problems "$LABELS" \
   printf '%s\n' "$lane_problems" >&2
   die "invalid Linux lane isolation configuration"
 fi
+if tartci_linux_guest_softnet; then
+  softnet_problem="$(tartci_linux_softnet_preflight)" \
+    || die "Softnet cannot run as root for this lane: $softnet_problem"
+fi
+# The supervisor's public key: golden checks require it to be the guest's
+# only authorized key.
+SUPERVISOR_KEY_BLOB=""
+if [ -n "${TARTCI_LINUX_GOLDEN_CHECKS:-}" ]; then
+  SUPERVISOR_KEY_BLOB="$(awk 'NR == 1 { print $2 }' "$SSH_KEY_PRIV.pub" 2>/dev/null || true)"
+  printf '%s' "$SUPERVISOR_KEY_BLOB" | grep -Eq '^[A-Za-z0-9+/]+={0,2}$' \
+    || die "golden checks need the supervisor public key at $SSH_KEY_PRIV.pub"
+fi
 
 if [ "$LOOP" = 1 ]; then
   note "ephemeral Linux runner LOOP (Ctrl-C to stop); golden=$GOLDEN labels=$LABELS assignmentTimeout=${IDLE_TIMEOUT}s buildParallel=${BUILD_PARALLEL_LEVEL} maxQueuedAge=${MAX_QUEUED_AGE_SECONDS}s queueMatchLabels=$QUEUE_MATCH_LABELS host_vitals_yield=${TARTCI_HOST_VITALS_YIELD:-<off>}"
@@ -585,6 +641,10 @@ if [ "$LOOP" = 1 ]; then
   done
 else
   tartci_pool_admission_open || die "pool $(tartci_pool_read_state): refusing one-shot admission"
-  note "ephemeral Linux runner ONCE; golden=$GOLDEN labels=$LABELS"
+  if [ "$SMOKE" = 1 ]; then
+    note "ephemeral Linux runner SMOKE (boot and checks only, no registration); golden=$GOLDEN labels=$LABELS"
+  else
+    note "ephemeral Linux runner ONCE; golden=$GOLDEN labels=$LABELS"
+  fi
   run_one 1
 fi

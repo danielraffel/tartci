@@ -66,6 +66,16 @@ def is_vm_kind(value: Any) -> bool:
     return str(value or "").endswith("-vm")
 
 
+# Only a macOS guest holds one of Apple's two VM slots (leases.py
+# MACOS_GUEST_KIND). A Linux or Windows VM takes cores, not a slot, so it never
+# counts toward slot contention or the slot cap.
+MACOS_SLOT_KIND = "tart-macos-vm"
+
+
+def holds_macos_slot(value: Any) -> bool:
+    return str(value or "") == MACOS_SLOT_KIND
+
+
 def enabled(cfg: Dict[str, Any]) -> bool:
     return int(cfg.get("fair_share_after_secs", 0) or 0) > 0
 
@@ -97,8 +107,8 @@ def contended(
     repo: str, active: List[Dict[str, Any]], waiters: List[Dict[str, Any]]
 ) -> bool:
     """Another repository holds a VM lease or waits for one on this host."""
-    rows = [row for row in active if is_vm_kind(row.get("command_kind"))]
-    rows += [row for row in waiters if is_vm_kind(row.get("command_kind"))]
+    rows = [row for row in active if holds_macos_slot(row.get("command_kind"))]
+    rows += [row for row in waiters if holds_macos_slot(row.get("command_kind"))]
     return any(other_repo(row.get("repo"), repo) for row in rows)
 
 
@@ -189,7 +199,7 @@ def vm_slot_taken(
     """This request would take a VM slot one of `rivals_ahead` needs."""
     if vm_slot_cap <= 0 or rivals_ahead <= 0:
         return False
-    running = sum(1 for row in active if is_vm_kind(row.get("command_kind")))
+    running = sum(1 for row in active if holds_macos_slot(row.get("command_kind")))
     return vm_slot_cap - running <= rivals_ahead
 
 

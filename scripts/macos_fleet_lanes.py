@@ -162,13 +162,24 @@ LINUX_LANE_KEYS = {
     "id", "enabled", "repo", "workflow", "labels", "golden", "runner_group_id",
     "vm_cores", "vm_mem_mb", "supervisors", "max_job_seconds",
     "min_runner_version", "golden_checks", "queued_alarm_seconds",
-    "runner_idle_timeout_seconds",
+    "runner_idle_timeout_seconds", "host_non_gate_cores",
 }
 LINUX_LANE_REQUIRED = LINUX_LANE_KEYS - {"runner_idle_timeout_seconds"}
 LINUX_LANE_BASE_LABELS = ["self-hosted", "Linux", "ARM64"]
 LINUX_LANE_GOLDEN_CHECKS = ("fleet-ci",)
 # 1 or 2 VMs of at most 2 cores: the lane lives in the host's non-gate budget.
 LINUX_LANE_MAX_CORES = 4
+# Repositories a Linux lane may serve. A lane for untrusted PR code is added
+# here by a reviewed change, never by a profile alone.
+LINUX_LANE_REPOS = frozenset({"danielraffel/fleet-handbook"})
+# A local Tart image name: never a registry path, which `tart clone` would pull.
+LINUX_LANE_GOLDEN = re.compile(r"^[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+)?$")
+# The root-owned, setuid Softnet the lane requires (lane-isolation.lib.sh,
+# tartci_linux_softnet_preflight): a copy outside Homebrew, so a pin upgrade
+# cannot replace it and no sudoers rule names a user-writable binary.
+LINUX_LANE_SOFTNET_DIR = "/usr/local/libexec/tartci-softnet"
+# The listener output kept on the host per job (the job can write to it).
+LINUX_LANE_MAX_LOG_MB = 16
 VERSION_XYZ = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 # A short job is named, never guessed: `job` is the job's name, `workflow` (when
 # given) its workflow's. Neither may hold the `|` or newline of the rendered
@@ -1640,10 +1651,12 @@ def validate_linux_lanes(data: dict) -> None:
     if not isinstance(lanes, list):
         fail("linux_lane must be an array of tables")
     taken_ids = {lane.get("id") for lane in data.get("lane") or []}
-    taken_labels = {label for lane in data.get("lane") or []
+    # GitHub matches labels case-insensitively, so exclusivity is case-folded.
+    taken_labels = {str(label).lower() for lane in data.get("lane") or []
                     for label in lane.get("labels") or []}
-    taken_labels |= {tier.get("label") for lane in data.get("lane") or []
+    taken_labels |= {str(tier.get("label")).lower() for lane in data.get("lane") or []
                      for tier in lane.get("tier") or []}
+    macos_repos = {lane.get("repo") for lane in data.get("lane") or []}
     seen_labels: set[str] = set()
     for lane in lanes:
         if not isinstance(lane, dict):
@@ -1664,6 +1677,10 @@ def validate_linux_lanes(data: dict) -> None:
             fail(f"linux_lane {lane_id}: enabled must be a boolean")
         if not isinstance(lane["repo"], str) or not REPO.fullmatch(lane["repo"]):
             fail(f"linux_lane {lane_id}: repo must be owner/name")
+        if lane["repo"] not in LINUX_LANE_REPOS:
+            fail(f"linux_lane {lane_id}: repo {lane['repo']} is not in LINUX_LANE_REPOS")
+        if lane["repo"] in macos_repos:
+            fail(f"linux_lane {lane_id}: repo {lane['repo']} already has a macOS lane")
         workflow = lane["workflow"]
         if not isinstance(workflow, str) or not workflow.strip() or "\n" in workflow or "," in workflow:
             fail(f"linux_lane {lane_id}: workflow must be one workflow name")
@@ -1673,13 +1690,13 @@ def validate_linux_lanes(data: dict) -> None:
                 or not isinstance(labels[3], str) or not LABEL.fullmatch(labels[3])):
             fail(f"linux_lane {lane_id}: labels must be exactly "
                  f"{LINUX_LANE_BASE_LABELS} plus one lane label")
-        own = labels[3]
+        own = labels[3].lower()
         if own.startswith("pulp-") or own in taken_labels or own in seen_labels \
-                or own.lower() in {"self-hosted", "linux", "arm64", "x64", "macos"}:
-            fail(f"linux_lane {lane_id}: label {own} is not exclusive to this lane")
+                or own in {"self-hosted", "linux", "arm64", "x64", "macos"}:
+            fail(f"linux_lane {lane_id}: label {labels[3]} is not exclusive to this lane")
         seen_labels.add(own)
-        if not isinstance(lane["golden"], str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", lane["golden"]):
-            fail(f"linux_lane {lane_id}: golden must be a Tart image name")
+        if not isinstance(lane["golden"], str) or not LINUX_LANE_GOLDEN.fullmatch(lane["golden"]):
+            fail(f"linux_lane {lane_id}: golden must be a local Tart image name, not a registry path")
         if not _int_in(lane["runner_group_id"], 1, 1_000_000):
             fail(f"linux_lane {lane_id}: runner_group_id must be a positive integer")
         if not _int_in(lane["vm_cores"], 1, 2):
@@ -1690,6 +1707,13 @@ def validate_linux_lanes(data: dict) -> None:
             fail(f"linux_lane {lane_id}: supervisors must be 1 or 2")
         if lane["vm_cores"] * lane["supervisors"] > LINUX_LANE_MAX_CORES:
             fail(f"linux_lane {lane_id}: vm_cores x supervisors exceeds {LINUX_LANE_MAX_CORES}")
+        # The host's non-gate core budget (`tartci leases status`), declared so
+        # an oversized lane is refused here instead of never getting a lease.
+        if not _int_in(lane["host_non_gate_cores"], 1, 256):
+            fail(f"linux_lane {lane_id}: host_non_gate_cores must be a positive integer")
+        if lane["vm_cores"] * lane["supervisors"] > lane["host_non_gate_cores"]:
+            fail(f"linux_lane {lane_id}: vm_cores x supervisors exceeds the host's "
+                 f"{lane['host_non_gate_cores']} non-gate cores")
         if not _int_in(lane["max_job_seconds"], 600, 14400):
             fail(f"linux_lane {lane_id}: max_job_seconds must be from 600 through 14400")
         if not isinstance(lane["min_runner_version"], str) \
@@ -1715,7 +1739,9 @@ def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,
     state = f"{host['home']}/.tartci/state/linux-fleet/{identity}"
     env = {
         "HOME": host["home"],
-        "PATH": f"/opt/homebrew/bin:/usr/local/bin:{host['home']}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        # The root-owned Softnet comes first, so tart runs it and not Homebrew's.
+        "PATH": (f"{LINUX_LANE_SOFTNET_DIR}:/opt/homebrew/bin:/usr/local/bin:"
+                 f"{host['home']}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
         "TART_HOME": host["tart_home"],
         "TARTCI_HOME": f"{host['home']}/.tartci",
         "TARTCI_GH_CLI": "ghapp",
@@ -1750,6 +1776,10 @@ def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,
         "TARTCI_LINUX_GOLDEN_CHECKS": lane["golden_checks"],
         "TARTCI_LINUX_MIN_RUNNER_VERSION": lane["min_runner_version"],
         "TARTCI_LINUX_MAX_JOB_SECS": str(lane["max_job_seconds"]),
+        "TARTCI_LINUX_MAX_LOG_MB": str(LINUX_LANE_MAX_LOG_MB),
+        "TARTCI_LINUX_KNOWN_HOSTS": f"{host['home']}/.config/tartci/linux-lanes/{lane_id}.known_hosts",
+        "TARTCI_LINUX_HOST_KEY_ALIAS": f"tartci-golden-{lane_id}",
+        "TARTCI_SOFTNET_BIN": f"{LINUX_LANE_SOFTNET_DIR}/softnet",
     }
     pinned_python = os.environ.get("TARTCI_RENDER_PYTHON")
     if pinned_python:

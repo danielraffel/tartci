@@ -32,6 +32,11 @@ packages = [
   "cmake",
   "ninja-build",
   "git",
+  # jq and gh: the golden checks of an isolated Linux lane require both
+  # (providers/tart-linux/golden-checks.sh). gh is Ubuntu 24.04's universe
+  # package.
+  "jq",
+  "gh",
   "pkg-config",
   "ccache",
   "python3",

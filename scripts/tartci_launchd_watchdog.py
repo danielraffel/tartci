@@ -1813,10 +1813,14 @@ def linux_lane_queue_pass(now: float | None = None) -> str | None:
                 f"({type(exc).__name__}: {exc}); a stuck Linux lane would not be reported")
     if out.get("skipped"):
         return None
+    if out.get("warn"):
+        return f"{_iso(utcnow())} launchd-watchdog: WARN linux-lane queue: {out['warn']}"
     lines = [f"{lane}: {len(jobs)} job(s) queued past the alarm"
              for lane, jobs in sorted(out.get("overdue", {}).items())]
-    lines += [f"{lane}: check FAILED ({why})"
+    lines += [f"{lane}: check FAILED ({why}; {out.get('consecutive_failures', 0)} pass(es) in a row)"
               for lane, why in sorted(out.get("failed", {}).items())]
+    lines += [f"{label}: owner message NOT sent ({why})"
+              for label, why in sorted(out.get("notify_failed", {}).items())]
     if lines:
         return (f"{_iso(utcnow())} launchd-watchdog: WARN linux-lane queue: "
                 + "; ".join(lines))
