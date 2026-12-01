@@ -160,7 +160,7 @@ LANE_KEYS = {
 # the bounds validate_linux_lanes enforces.
 LINUX_LANE_KEYS = {
     "id", "enabled", "repo", "workflow", "labels", "golden", "runner_group_id",
-    "vm_cores", "vm_mem_mb", "supervisors", "max_job_seconds",
+    "vm_cores", "supervisors", "max_job_seconds",
     "min_runner_version", "golden_checks", "queued_alarm_seconds",
     "runner_idle_timeout_seconds", "host_non_gate_cores",
 }
@@ -1707,8 +1707,6 @@ def validate_linux_lanes(data: dict) -> None:
             fail(f"linux_lane {lane_id}: runner_group_id must be a positive integer")
         if not _int_in(lane["vm_cores"], 1, 2):
             fail(f"linux_lane {lane_id}: vm_cores must be 1 or 2")
-        if not _int_in(lane["vm_mem_mb"], 2048, 16384):
-            fail(f"linux_lane {lane_id}: vm_mem_mb must be from 2048 through 16384")
         if not _int_in(lane["supervisors"], 1, 2):
             fail(f"linux_lane {lane_id}: supervisors must be 1 or 2")
         if lane["vm_cores"] * lane["supervisors"] > LINUX_LANE_MAX_CORES:
@@ -1768,7 +1766,8 @@ def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,
         "TARTCI_LINUX_LOGS": f"{host['log_root']}/linux-fleet-jobs/{identity}",
         "TARTCI_LINUX_GOLDEN": lane["golden"],
         "TARTCI_LINUX_VM_CORES": str(lane["vm_cores"]),
-        "TARTCI_LINUX_VM_MEM_MB": str(lane["vm_mem_mb"]),
+        # No guest memory here: the lease derives it from the granted cores
+        # (vm-lease.lib.sh), as for every lane (test_macos_gate_slot2).
         "TARTCI_LINUX_BUILD_PARALLEL_LEVEL": str(lane["vm_cores"]),
         # Never gate capacity: the lane takes only the host's non-gate budget.
         "TARTCI_VM_LEASE_PRIORITY": "vm",

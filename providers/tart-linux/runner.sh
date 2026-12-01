@@ -422,9 +422,9 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     # Prove from the host that the RUNNING sshd offers publickey only: an
     # attempt with no method makes the server list what it would accept.
     local auth_probe
-    auth_probe="$(ssh -v ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o PreferredAuthentications=none \
+    auth_probe="$(ssh -n -v ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -o PreferredAuthentications=none \
       -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=0 \
-      "$VM_USER@$ip" true 2>&1 </dev/null || true)"
+      "$VM_USER@$ip" true 2>&1 || true)"
     printf '%s\n' "$auth_probe" | grep 'Authentications that can continue' >"$logdir/auth-probe.log" || true
     if ! printf '%s\n' "$auth_probe" | tartci_linux_offers_publickey_only; then
       note "[$i] guest sshd offers more than publickey (or did not answer) — discarding VM before any runner is registered"

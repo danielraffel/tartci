@@ -417,7 +417,6 @@ labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
 golden = "pulp-linux-build:latest"
 runner_group_id = 1
 vm_cores = 2
-vm_mem_mb = 8192
 supervisors = 1
 # `tartci leases status` on m5s, 2026-12-01: non-gate limit 6 of 26 cores.
 host_non_gate_cores = 6
