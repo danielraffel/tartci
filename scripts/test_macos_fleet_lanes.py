@@ -1215,6 +1215,9 @@ class MacosFleetLaneTests(unittest.TestCase):
                 expected_spectr_workflows = [
                     "Spectr M5 Product Acceptance", "Spectr Release",
                 ]
+                if host_id == "m5studio":
+                    # Only the spectr-release lane may scan the backfill.
+                    expected_spectr_workflows.append("Spectr Intel installer backfill")
                 self.assertEqual(spectr_lane["workflows"], expected_spectr_workflows)
                 self.assertEqual(
                     spectr_lane["min_queued_age_seconds"],
