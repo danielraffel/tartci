@@ -309,6 +309,38 @@ same label without repo-scoped runner-name collisions.
 Repo / golden / labels are env-driven (`TARTCI_RUNNER_REPO`,
 `TARTCI_LINUX_GOLDEN` / `TARTCI_MACOS_GOLDEN` / `TARTCI_WIN_GOLDEN`,
 `TARTCI_RUNNER_LABELS`); see each `providers/*/runner.sh` header.
+
+### Isolated Linux lanes (`[[linux_lane]]`)
+
+A host profile's `[[linux_lane]]` table renders an ephemeral Linux lane for one
+workflow of a repository whose PR code is untrusted (validated by
+`validate_linux_lanes` in `scripts/macos_fleet_lanes.py`). The profile picks the
+repository, the one workflow, one exclusive label after
+`self-hosted, Linux, ARM64`, the golden, 1 or 2 VMs of 1 or 2 cores, the
+maximum job time, the minimum runner version and the queued-job alarm. The
+renderer fixes the rest, and `providers/tart-linux/runner.sh` refuses to start
+unless all of it holds (`TARTCI_LINUX_ISOLATED_LANE=1`,
+`providers/tart-linux/lane-isolation.lib.sh`):
+
+| Variable | Isolated value | Effect |
+|---|---|---|
+| `TARTCI_LINUX_HOST_CACHE` | `0` | no `--dir` mount, no virtio-fs or ccache step |
+| `TARTCI_LINUX_GUEST_NET` | `softnet` | `tart run --net-softnet`: globally routable addresses and the vmnet gateway only, never another guest or the LAN |
+| `TARTCI_LINUX_GUEST_HARDEN` | `1` | `guest-harden.sh` locks the account password and turns sshd password and keyboard-interactive login off, and proves both, before the JIT mint |
+| `TARTCI_LINUX_GOLDEN_CHECKS` | `fleet-ci` | `golden-checks.sh` before the JIT mint: jq, gh, git, sudo, Python 3.11+, Ubuntu 24.04 aarch64, runner at `TARTCI_LINUX_MIN_RUNNER_VERSION`, no credentials in the home |
+| `TARTCI_LINUX_MAX_JOB_SECS` | the profile's `max_job_seconds` | the job is killed and the VM discarded this long after assignment (monitor exit 125) |
+| `TARTCI_VM_LEASE_PRIORITY` | `vm` | the lease stays in the host's non-gate budget |
+
+The isolated lane also runs `ssh` with `-F /dev/null`, no agent and no
+forwarding. A failed hardening or golden check discards the VM before any
+runner is registered. Each knob left unset keeps the Pulp Linux lane's
+behavior. The launcher starts a lane's provider from its signed
+`TARTCI_LAUNCH_PROVIDER` (`macos` or `linux`; anything else exits 77), and
+`tartci serve` refuses a lane whose provider is not the one asked for (exit
+78), so a launcher without Linux support cannot run a Linux lane as macOS. A
+lane renders only with `enabled = true`. The launchd watchdog on every host
+reports a job of an enabled lane queued longer than `queued_alarm_seconds`
+to the owner channel once per episode (`scripts/linux_lane_queue_alarm.py`).
 The macOS JIT runner also enforces a bounded warm-cache capacity through
 `TARTCI_CCACHE_MAX_SIZE` (default `40G`) in the Actions runner environment, so
 each disposable VM shares compiler objects without falling back to ccache's

@@ -44,6 +44,19 @@ class LauncherRuntimeTests(unittest.TestCase):
                 "TARTCI_TEST_MODE": mode,
                 "TARTCI_TEST_PID_FILE": str(cls.pid_file),
             }}
+        # The provider a lane serves comes from its signed environment.
+        for lane, provider in (("provider-default", None), ("provider-linux", "linux"),
+                               ("provider-windows", "windows"), ("provider-path", "../macos")):
+            environment = {
+                "HOME": str(cls.root),
+                "PATH": "/usr/bin:/bin",
+                "TART_HOME": "/Volumes/Example/VMs",
+                "TARTCI_TEST_MODE": "args",
+                "TARTCI_TEST_PID_FILE": str(cls.pid_file),
+            }
+            if provider is not None:
+                environment["TARTCI_LAUNCH_PROVIDER"] = provider
+            lanes[lane] = {"environment": environment}
         (cls.app / "Contents/Resources/bundle.json").write_text(
             json.dumps({"tart_home": "/Volumes/Example/VMs"})
         )
@@ -58,6 +71,7 @@ class LauncherRuntimeTests(unittest.TestCase):
             "  exit-one) exit 1 ;;\n"
             "  spawn-and-exit) trap '' TERM; while :; do sleep 1; done & echo $! > \"$TARTCI_TEST_PID_FILE\"; exit 0 ;;\n"
             "  term-group) sh -c 'trap \"\" TERM INT HUP; while :; do sleep 1; done' & echo $! > \"$TARTCI_TEST_PID_FILE\"; trap 'exit 0' TERM INT HUP; while :; do sleep 1; done ;;\n"
+            "  args) echo \"$*\" > \"$TARTCI_TEST_PID_FILE\"; exit 0 ;;\n"
             "  *) exit 99 ;;\n"
             "esac\n"
         )
@@ -98,6 +112,18 @@ class LauncherRuntimeTests(unittest.TestCase):
         self.assertEqual(subprocess.run([
             str(self.launcher), "--probe-store", "/tmp",
         ], check=False).returncode, 64)
+
+    def test_serves_the_signed_lane_provider_and_only_tart_providers(self) -> None:
+        self.assertEqual(self.run_lane("provider-default").returncode, 0)
+        self.assertEqual(self.pid_file.read_text().strip(), "serve macos --loop")
+        self.pid_file.unlink()
+        self.assertEqual(self.run_lane("provider-linux").returncode, 0)
+        self.assertEqual(self.pid_file.read_text().strip(), "serve linux --loop")
+        self.pid_file.unlink()
+        for lane in ("provider-windows", "provider-path"):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.run_lane(lane, capture_output=True).returncode, 77)
+                self.assertFalse(self.pid_file.exists())
 
     def test_kills_descendant_after_direct_child_exits(self) -> None:
         result = self.run_lane("spawn-and-exit", timeout=5)

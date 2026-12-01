@@ -62,6 +62,7 @@ TOP_KEYS = {
     "launch_helper", "worktree_cleanup", "lane", "build_disagreement",
     "reclaim", "leases", "guest_network", "schedule_backstop", "support_agents",
     "reuse_canary", "debug_hold", "launchd_watchdog", "mise", "rustup",
+    "linux_lane",
 }
 # Opt-in lease-store policy read by scripts/leases.py through host_profile.py.
 LEASES_KEYS = {
@@ -151,6 +152,24 @@ LANE_KEYS = {
     # A PR-head claim waits for another repository's merge group (scripts/pr_head_yield.py).
     "yield_pr_head_to",
 }
+# An ephemeral Tart Linux lane for one workflow of one repository whose PR code
+# is untrusted (providers/tart-linux/runner.sh, lane-isolation.lib.sh). Every
+# isolation setting is fixed by the renderer, not chosen per lane: no host
+# mount, Softnet guest network, hardened guest login, golden checks, a maximum
+# job time and a non-gate lease. The profile chooses only what is below, within
+# the bounds validate_linux_lanes enforces.
+LINUX_LANE_KEYS = {
+    "id", "enabled", "repo", "workflow", "labels", "golden", "runner_group_id",
+    "vm_cores", "vm_mem_mb", "supervisors", "max_job_seconds",
+    "min_runner_version", "golden_checks", "queued_alarm_seconds",
+    "runner_idle_timeout_seconds",
+}
+LINUX_LANE_REQUIRED = LINUX_LANE_KEYS - {"runner_idle_timeout_seconds"}
+LINUX_LANE_BASE_LABELS = ["self-hosted", "Linux", "ARM64"]
+LINUX_LANE_GOLDEN_CHECKS = ("fleet-ci",)
+# 1 or 2 VMs of at most 2 cores: the lane lives in the host's non-gate budget.
+LINUX_LANE_MAX_CORES = 4
+VERSION_XYZ = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 # A short job is named, never guessed: `job` is the job's name, `workflow` (when
 # given) its workflow's. Neither may hold the `|` or newline of the rendered
 # TARTCI_SHORT_JOBS lines.
@@ -1602,7 +1621,171 @@ def load(path: Path) -> dict:
                 "pulp release workflow tiers are reserved for lane pulp-release "
                 "or an event-class-v2 lane"
             )
+    validate_linux_lanes(data)
     return data
+
+
+def _int_in(value: object, low: int, high: int) -> bool:
+    return type(value) is int and low <= value <= high
+
+
+def validate_linux_lanes(data: dict) -> None:
+    """Refuse a [[linux_lane]] that could reach beyond its one workflow.
+
+    Fails closed on any unknown or missing key, and on any value that would
+    share a label with another lane, take gate capacity, or leave a job
+    unbounded.
+    """
+    lanes = data.get("linux_lane") or []
+    if not isinstance(lanes, list):
+        fail("linux_lane must be an array of tables")
+    taken_ids = {lane.get("id") for lane in data.get("lane") or []}
+    taken_labels = {label for lane in data.get("lane") or []
+                    for label in lane.get("labels") or []}
+    taken_labels |= {tier.get("label") for lane in data.get("lane") or []
+                     for tier in lane.get("tier") or []}
+    seen_labels: set[str] = set()
+    for lane in lanes:
+        if not isinstance(lane, dict):
+            fail("linux_lane entries must be tables")
+        lane_id = lane.get("id")
+        if not isinstance(lane_id, str) or not SAFE_ID.fullmatch(lane_id):
+            fail("linux_lane.id must be a stable lowercase identifier")
+        unknown = set(lane) - LINUX_LANE_KEYS
+        if unknown:
+            fail(f"linux_lane {lane_id}: unknown keys {sorted(unknown)}")
+        missing = LINUX_LANE_REQUIRED - set(lane)
+        if missing:
+            fail(f"linux_lane {lane_id}: missing keys {sorted(missing)}")
+        if lane_id in taken_ids:
+            fail(f"linux_lane {lane_id}: id is already a lane")
+        taken_ids.add(lane_id)
+        if type(lane["enabled"]) is not bool:
+            fail(f"linux_lane {lane_id}: enabled must be a boolean")
+        if not isinstance(lane["repo"], str) or not REPO.fullmatch(lane["repo"]):
+            fail(f"linux_lane {lane_id}: repo must be owner/name")
+        workflow = lane["workflow"]
+        if not isinstance(workflow, str) or not workflow.strip() or "\n" in workflow or "," in workflow:
+            fail(f"linux_lane {lane_id}: workflow must be one workflow name")
+        labels = lane["labels"]
+        if (not isinstance(labels, list) or len(labels) != 4
+                or labels[:3] != LINUX_LANE_BASE_LABELS
+                or not isinstance(labels[3], str) or not LABEL.fullmatch(labels[3])):
+            fail(f"linux_lane {lane_id}: labels must be exactly "
+                 f"{LINUX_LANE_BASE_LABELS} plus one lane label")
+        own = labels[3]
+        if own.startswith("pulp-") or own in taken_labels or own in seen_labels \
+                or own.lower() in {"self-hosted", "linux", "arm64", "x64", "macos"}:
+            fail(f"linux_lane {lane_id}: label {own} is not exclusive to this lane")
+        seen_labels.add(own)
+        if not isinstance(lane["golden"], str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", lane["golden"]):
+            fail(f"linux_lane {lane_id}: golden must be a Tart image name")
+        if not _int_in(lane["runner_group_id"], 1, 1_000_000):
+            fail(f"linux_lane {lane_id}: runner_group_id must be a positive integer")
+        if not _int_in(lane["vm_cores"], 1, 2):
+            fail(f"linux_lane {lane_id}: vm_cores must be 1 or 2")
+        if not _int_in(lane["vm_mem_mb"], 2048, 16384):
+            fail(f"linux_lane {lane_id}: vm_mem_mb must be from 2048 through 16384")
+        if not _int_in(lane["supervisors"], 1, 2):
+            fail(f"linux_lane {lane_id}: supervisors must be 1 or 2")
+        if lane["vm_cores"] * lane["supervisors"] > LINUX_LANE_MAX_CORES:
+            fail(f"linux_lane {lane_id}: vm_cores x supervisors exceeds {LINUX_LANE_MAX_CORES}")
+        if not _int_in(lane["max_job_seconds"], 600, 14400):
+            fail(f"linux_lane {lane_id}: max_job_seconds must be from 600 through 14400")
+        if not isinstance(lane["min_runner_version"], str) \
+                or not VERSION_XYZ.fullmatch(lane["min_runner_version"]):
+            fail(f"linux_lane {lane_id}: min_runner_version must be X.Y.Z")
+        if lane["golden_checks"] not in LINUX_LANE_GOLDEN_CHECKS:
+            fail(f"linux_lane {lane_id}: golden_checks must be one of {list(LINUX_LANE_GOLDEN_CHECKS)}")
+        if not _int_in(lane["queued_alarm_seconds"], 300, 7200):
+            fail(f"linux_lane {lane_id}: queued_alarm_seconds must be from 300 through 7200")
+        if "runner_idle_timeout_seconds" in lane and not _int_in(
+                lane["runner_idle_timeout_seconds"], 60, 900):
+            fail(f"linux_lane {lane_id}: runner_idle_timeout_seconds must be from 60 through 900")
+
+
+def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,
+                     launch_entrypoint: Path | None = None) -> dict:
+    """The LaunchAgent of one supervisor of a [[linux_lane]]."""
+    host = data["host"]
+    lane_id = lane["id"]
+    suffix = "" if slot == 1 else f".slot{slot}"
+    identity = lane_id if slot == 1 else f"{lane_id}-slot{slot}"
+    label = f"com.danielraffel.tartci.tart-runner-linux-fleet.{host['id']}.{lane_id}{suffix}"
+    state = f"{host['home']}/.tartci/state/linux-fleet/{identity}"
+    env = {
+        "HOME": host["home"],
+        "PATH": f"/opt/homebrew/bin:/usr/local/bin:{host['home']}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "TART_HOME": host["tart_home"],
+        "TARTCI_HOME": f"{host['home']}/.tartci",
+        "TARTCI_GH_CLI": "ghapp",
+        "SHIPYARD_GH_APP_REPO": lane["repo"],
+        "TARTCI_LAUNCHD": "1",
+        "TARTCI_LAUNCHD_LABEL": label,
+        "TARTCI_LAUNCH_PROVIDER": "linux",
+        "TARTCI_RUNNER_REPO": lane["repo"],
+        "TARTCI_RUNNER_GROUP_ID": str(lane["runner_group_id"]),
+        "TARTCI_RUNNER_LABELS": ",".join(lane["labels"]),
+        "TARTCI_RUNNER_WORKFLOW_NAME": lane["workflow"],
+        "TARTCI_RUNNER_QUEUE_MATCH_LABELS": "1",
+        "TARTCI_RUNNER_IDLE_TIMEOUT_SECS": str(lane.get("runner_idle_timeout_seconds", 300)),
+        "TARTCI_RUNNER_SLOT": str(slot),
+        "TARTCI_QUEUE_LANE_ID": f"{host['id']}-{identity}",
+        "TARTCI_SHARED_QUEUE_CACHE": f"{host['home']}/.tartci/state/queue-discovery.json",
+        "TARTCI_STATE_DIR": state,
+        "TARTCI_LINUX_LOGS": f"{host['log_root']}/linux-fleet-jobs/{identity}",
+        "TARTCI_LINUX_GOLDEN": lane["golden"],
+        "TARTCI_LINUX_VM_CORES": str(lane["vm_cores"]),
+        "TARTCI_LINUX_VM_MEM_MB": str(lane["vm_mem_mb"]),
+        "TARTCI_LINUX_BUILD_PARALLEL_LEVEL": str(lane["vm_cores"]),
+        # Never gate capacity: the lane takes only the host's non-gate budget.
+        "TARTCI_VM_LEASE_PRIORITY": "vm",
+        "TARTCI_ADMISSION_CLEAN_MODE": "disabled",
+        # The isolated-lane contract (providers/tart-linux/lane-isolation.lib.sh);
+        # the supervisor refuses to start unless every value below holds.
+        "TARTCI_LINUX_ISOLATED_LANE": "1",
+        "TARTCI_LINUX_HOST_CACHE": "0",
+        "TARTCI_LINUX_GUEST_NET": "softnet",
+        "TARTCI_LINUX_GUEST_HARDEN": "1",
+        "TARTCI_LINUX_GOLDEN_CHECKS": lane["golden_checks"],
+        "TARTCI_LINUX_MIN_RUNNER_VERSION": lane["min_runner_version"],
+        "TARTCI_LINUX_MAX_JOB_SECS": str(lane["max_job_seconds"]),
+    }
+    pinned_python = os.environ.get("TARTCI_RENDER_PYTHON")
+    if pinned_python:
+        env["TARTCI_PYTHON"] = pinned_python
+        env["SHIPYARD_GHAPP_PYTHON_BINARY"] = pinned_python
+        env["PATH"] = f"{Path(pinned_python).parent}:{env['PATH']}"
+    github_app = data.get("github_app")
+    if github_app is not None:
+        env.update({
+            "SHIPYARD_GITHUB_APP_ID": github_app["id"],
+            "SHIPYARD_GITHUB_APP_PRIVATE_KEY_PATH": github_app["private_key_path"],
+            "SHIPYARD_GITHUB_APP_CACHE_DIR": github_app["cache_dir"],
+        })
+    if "github_api_timeout_seconds" in host:
+        env["TARTCI_GH_TIMEOUT_SECS"] = str(host["github_api_timeout_seconds"])
+    launch = str(launch_entrypoint or Path(host["home"]) / ".local/bin/tartci")
+    helper = data.get("launch_helper")
+    program_arguments = (
+        [f"{helper['path']}/Contents/MacOS/tartci-launcher", "--lane",
+         env["TARTCI_QUEUE_LANE_ID"]]
+        if helper is not None else
+        ["/bin/bash", launch, "serve", "linux", "--loop"]
+    )
+    return {
+        "Label": label,
+        "ProgramArguments": program_arguments,
+        "WorkingDirectory": host["home"],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": f"{host['log_root']}/linux-fleet-{identity}.log",
+        "StandardErrorPath": f"{host['log_root']}/linux-fleet-{identity}.log",
+        "ProcessType": DEFAULT_PROCESS_TYPE,
+        "ExitTimeOut": 30,
+        "AbandonProcessGroup": False,
+        "EnvironmentVariables": env,
+    }
 
 
 def v2_gate_classes(lane_id: str, declared: object) -> tuple[str, ...]:
@@ -1682,6 +1865,20 @@ def rendered_plists(
                     data, lane, slot=slot, launch_entrypoint=launch_entrypoint,
                     source=source,
                 ),
+                sort_keys=False,
+            )
+    # A Linux lane is rendered (and so installed) only once enabled: the
+    # launcher must first know the linux provider (`tartci serve` refuses a
+    # provider mismatch, so an older launcher cannot run it as macOS).
+    for lane in data.get("linux_lane") or []:
+        if not lane["enabled"]:
+            continue
+        for slot in range(1, lane["supervisors"] + 1):
+            suffix = "" if slot == 1 else f".slot{slot}"
+            name = (f"com.danielraffel.tartci.tart-runner-linux-fleet."
+                    f"{host_id}.{lane['id']}{suffix}.plist")
+            result[name] = plistlib.dumps(
+                linux_lane_plist(data, lane, slot=slot, launch_entrypoint=launch_entrypoint),
                 sort_keys=False,
             )
     return result

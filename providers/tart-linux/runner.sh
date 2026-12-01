@@ -95,6 +95,17 @@ source "$TARTCI_ROOT/providers/common/host-health.lib.sh"
 source "$TARTCI_ROOT/providers/common/admission-clean.lib.sh"
 # shellcheck source=providers/common/runner-assignment.lib.sh
 source "$TARTCI_ROOT/providers/common/runner-assignment.lib.sh"
+# shellcheck source=providers/tart-linux/lane-isolation.lib.sh
+source "$TARTCI_ROOT/providers/tart-linux/lane-isolation.lib.sh"
+MAX_JOB_SECS="${TARTCI_LINUX_MAX_JOB_SECS:-}"
+if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then
+  # Nothing from the host's SSH setup reaches an isolated guest: no user or
+  # system ssh config, no agent, no forwarding. The host key is used as the
+  # client key only and is never copied in.
+  SSH_OPTS+=(-F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none
+    -o ForwardAgent=no -o ClearAllForwardings=yes)
+  unset SSH_AUTH_SOCK SSH_AGENT_PID
+fi
 
 discard_current_linux_vm(){
   tartci_pool_lock_release
@@ -311,13 +322,21 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     runtime_emit_complete fail boot_failed 1 "$vm" "$vm" "" "$logdir"
     return 1
   fi
-  tartci_prepare_disk_root "$CACHE_ROOT/ccache-linux" || {
-    discard_current_linux_vm
-    runtime_emit_complete fail cache_setup_failed 1 "$vm" "$vm" "" "$logdir"
-    return 1
-  }
+  if tartci_linux_host_cache_enabled; then
+    tartci_prepare_disk_root "$CACHE_ROOT/ccache-linux" || {
+      discard_current_linux_vm
+      runtime_emit_complete fail cache_setup_failed 1 "$vm" "$vm" "" "$logdir"
+      return 1
+    }
+  fi
   local boot_log; boot_log="$logdir/tart-run.log"
-  tartci_vm_lease_guard_exec tart run --no-graphics --dir="ccache:$CACHE_ROOT/ccache-linux" "$vm" >"$boot_log" 2>&1 & rpid=$!
+  # Host cache mount and guest network come from lane-isolation.lib.sh: an
+  # isolated lane mounts nothing from the host and boots under Softnet.
+  local run_options=() run_option
+  while IFS= read -r run_option; do
+    [ -n "$run_option" ] && run_options+=("$run_option")
+  done < <(tartci_linux_tart_run_options "$CACHE_ROOT/ccache-linux")
+  tartci_vm_lease_guard_exec tart run --no-graphics ${run_options[@]+"${run_options[@]}"} "$vm" >"$boot_log" 2>&1 & rpid=$!
   CURRENT_RPID="$rpid"
   write_state booting
 
@@ -338,20 +357,49 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     return 1
   fi
   t_booted="$(now_epoch)"
-  write_state cache-setup
-  if ! ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
-    "sudo mkdir -p /mnt/host && \
-     (sudo mount -t virtiofs com.apple.virtio-fs.automount /mnt/host 2>/dev/null || mountpoint -q /mnt/host) && \
-     bash -s -- /mnt/host/ccache" \
-    <"$TARTCI_ROOT/providers/tart-linux/prepare-ccache.sh" \
-    >"$logdir/ccache-setup.log" 2>&1; then
-    note "[$i] host ccache binding failed — refusing to launch a silently cold JIT runner"
-    prefix_guest_log "$logdir/ccache-setup.log"
-    discard_current_linux_vm
-    runtime_emit_complete fail cache_setup_failed 1 "$vm" "$vm" "" "$logdir"
-    return 1
+  if tartci_linux_guest_harden_enabled; then
+    write_state guest-harden
+    if ! ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" "bash -s" \
+      <"$TARTCI_ROOT/providers/tart-linux/guest-harden.sh" \
+      >"$logdir/guest-harden.log" 2>&1; then
+      note "[$i] guest hardening not proved (password login) — discarding VM before any runner is registered"
+      prefix_guest_log "$logdir/guest-harden.log"
+      discard_current_linux_vm
+      runtime_emit_complete fail guest_harden_failed 1 "$vm" "$vm" "" "$logdir"
+      return 1
+    fi
+    prefix_guest_log "$logdir/guest-harden.log"
   fi
-  prefix_guest_log "$logdir/ccache-setup.log"
+  if [ -n "${TARTCI_LINUX_GOLDEN_CHECKS:-}" ]; then
+    write_state golden-checks
+    if ! ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
+      "bash -s -- '$TARTCI_LINUX_GOLDEN_CHECKS' '$TARTCI_LINUX_MIN_RUNNER_VERSION'" \
+      <"$TARTCI_ROOT/providers/tart-linux/golden-checks.sh" \
+      >"$logdir/golden-checks.log" 2>&1; then
+      note "[$i] golden checks failed — discarding VM before any runner is registered"
+      prefix_guest_log "$logdir/golden-checks.log"
+      discard_current_linux_vm
+      runtime_emit_complete fail golden_check_failed 1 "$vm" "$vm" "" "$logdir"
+      return 1
+    fi
+    prefix_guest_log "$logdir/golden-checks.log"
+  fi
+  if tartci_linux_host_cache_enabled; then
+    write_state cache-setup
+    if ! ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
+      "sudo mkdir -p /mnt/host && \
+       (sudo mount -t virtiofs com.apple.virtio-fs.automount /mnt/host 2>/dev/null || mountpoint -q /mnt/host) && \
+       bash -s -- /mnt/host/ccache" \
+      <"$TARTCI_ROOT/providers/tart-linux/prepare-ccache.sh" \
+      >"$logdir/ccache-setup.log" 2>&1; then
+      note "[$i] host ccache binding failed — refusing to launch a silently cold JIT runner"
+      prefix_guest_log "$logdir/ccache-setup.log"
+      discard_current_linux_vm
+      runtime_emit_complete fail cache_setup_failed 1 "$vm" "$vm" "" "$logdir"
+      return 1
+    fi
+    prefix_guest_log "$logdir/ccache-setup.log"
+  fi
 
   if tartci_admission_clean_enabled; then
     local admission_json="" admission_rc=0
@@ -439,7 +487,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   if tartci_monitor_runner_assignment \
     "$CURRENT_RUNNER_PID" "$logdir/runner-output.log" "$IDLE_TIMEOUT" \
     discard_current_linux_vm 5 mark_runner_assigned \
-    linux_runner_authoritatively_busy; then
+    linux_runner_authoritatively_busy "$MAX_JOB_SECS"; then
     run_status=0
   else
     run_status=$?
@@ -450,6 +498,8 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
 
   if [ "$run_status" -eq 124 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 0 ]; then
     note "[$i] runner assignment timeout — unassigned JIT runner and VM discarded"
+  elif [ "$run_status" -eq 125 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 1 ]; then
+    note "[$i] job ran past TARTCI_LINUX_MAX_JOB_SECS=${MAX_JOB_SECS}s — runner killed and VM discarded"
   elif [ "$run_status" -ne 0 ]; then
     note "[$i] runner exited non-zero (job failure or no job) — VM discarded"
   fi
@@ -469,6 +519,8 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   note "[$i] timing: boot=$(elapsed "$t_start" "$t_booted")s runner=$(elapsed "$t_booted" "$t_runner_done")s total=$(elapsed "$t_start" "$t_done")s diagnostics=$logdir"
   if [ "$run_status" -eq 124 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 0 ]; then
     runtime_emit_complete fail idle_timeout "$run_status" "$vm" "$vm" "$logdir/timing.tsv" "$logdir"
+  elif [ "$run_status" -eq 125 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 1 ]; then
+    runtime_emit_complete fail max_job_time "$run_status" "$vm" "$vm" "$logdir/timing.tsv" "$logdir"
   elif [ "$run_status" -eq 0 ]; then
     runtime_emit_complete pass unknown 0 "$vm" "$vm" "$logdir/timing.tsv" "$logdir"
   else
@@ -486,6 +538,13 @@ tartci_validate_bounded_positive_integer \
   || die "invalid Linux build parallelism configuration"
 tartci_validate_admission_clean_config "$REPO" "$LABELS" \
   || die "invalid required Shipyard admission-clean configuration"
+# Fail closed on any malformed or (for an isolated lane) missing isolation
+# setting, before a VM, a lease or a registration exists.
+if ! lane_problems="$(tartci_linux_lane_config_problems "$LABELS" \
+    "${TARTCI_RUNNER_WORKFLOW_NAME:-}" "$(tartci_vm_lease_priority "$LABELS")")"; then
+  printf '%s\n' "$lane_problems" >&2
+  die "invalid Linux lane isolation configuration"
+fi
 
 if [ "$LOOP" = 1 ]; then
   note "ephemeral Linux runner LOOP (Ctrl-C to stop); golden=$GOLDEN labels=$LABELS assignmentTimeout=${IDLE_TIMEOUT}s buildParallel=${BUILD_PARALLEL_LEVEL} maxQueuedAge=${MAX_QUEUED_AGE_SECONDS}s queueMatchLabels=$QUEUE_MATCH_LABELS host_vitals_yield=${TARTCI_HOST_VITALS_YIELD:-<off>}"

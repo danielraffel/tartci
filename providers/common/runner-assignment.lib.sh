@@ -52,18 +52,27 @@ _tartci_observe_runner_assignment() {
     || printf 'TARTCI_DIAG runner_assignment_state_update=failed\n' >&2
 }
 
-# Usage: tartci_monitor_runner_assignment PID LOG TIMEOUT CLEANUP [POLL] [ASSIGNED] [AUTHORITATIVE]
+# Usage: tartci_monitor_runner_assignment PID LOG TIMEOUT CLEANUP [POLL] [ASSIGNED] [AUTHORITATIVE] [MAX_JOB]
 #
 # Returns the runner's status, or 124 when it remained unassigned for TIMEOUT
 # seconds. Once "Running job:" is observed, the assignment deadline is
-# permanently disabled and the valid job is allowed to finish.
+# permanently disabled and the valid job is allowed to finish, unless MAX_JOB
+# is given: then a job still running MAX_JOB seconds after its assignment was
+# observed is killed, the cleanup runs (the VM is discarded) and the monitor
+# returns 125. A job's own `timeout-minutes` is chosen by the workflow, which a
+# pull request can rewrite, so MAX_JOB is the host's bound on a slot.
 tartci_monitor_runner_assignment() {
   local runner_pid="$1" runner_log="$2" timeout="$3" cleanup_fn="$4"
   local poll="${5:-5}" assigned_fn="${6:-}" authoritative_fn="${7:-}"
+  local max_job="${8:-}" assigned_at="" job_elapsed
   local started now idle_elapsed rc=0 authoritative_rc=1
   local uncertainty_count=0 uncertainty_max="${TARTCI_RUNNER_ASSIGNMENT_VERIFY_ATTEMPTS:-3}"
   TARTCI_RUNNER_WAS_ASSIGNED=0
   tartci_validate_runner_idle_timeout "$timeout" || return $?
+  if [ -n "$max_job" ]; then
+    tartci_validate_bounded_positive_integer \
+      TARTCI_LINUX_MAX_JOB_SECS "$max_job" 86400 || return $?
+  fi
   tartci_validate_bounded_positive_integer \
     TARTCI_RUNNER_ASSIGNMENT_VERIFY_ATTEMPTS "$uncertainty_max" 20 || return $?
   if ! declare -F "$cleanup_fn" >/dev/null 2>&1; then
@@ -75,6 +84,19 @@ tartci_monitor_runner_assignment() {
   started="$(date +%s)"
   while kill -0 "$runner_pid" 2>/dev/null; do
     _tartci_observe_runner_assignment "$runner_log" "$assigned_fn"
+    if [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 1 ] && [ -n "$max_job" ]; then
+      now="$(date +%s)"
+      [ -n "$assigned_at" ] || assigned_at="$now"
+      job_elapsed=$((now - assigned_at))
+      if [ "$job_elapsed" -ge "$max_job" ]; then
+        printf 'TARTCI_DIAG runner_job=max_job_time elapsed=%ss limit=%ss\n' \
+          "$job_elapsed" "$max_job" >&2
+        kill -9 "$runner_pid" 2>/dev/null || true
+        wait "$runner_pid" 2>/dev/null || true
+        "$cleanup_fn"
+        return 125
+      fi
+    fi
     if [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 0 ]; then
       now="$(date +%s)"
       idle_elapsed=$((now - started))
