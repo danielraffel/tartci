@@ -203,10 +203,14 @@ ln -s "$PY39" "$logdir/bin39/python3"
 pids=(); names=(); jobs_ci=(); done_flags=()
 cleanup() {
   local i
-  for i in ${!pids[@]+"${!pids[@]}"}; do
-    [ "${done_flags[$i]:-}" = 1 ] && continue
-    kill -- "-${pids[$i]}" 2>/dev/null || kill "${pids[$i]}" 2>/dev/null || true
-  done
+  # Guard on the count: bash 5.3 misparses ${!pids[@]+...} once the array has
+  # two or more elements, and bash 3.2 rejects "${!pids[@]}" when it is empty.
+  if [ "${#pids[@]}" -gt 0 ]; then
+    for i in "${!pids[@]}"; do
+      [ "${done_flags[$i]:-}" = 1 ] && continue
+      kill -- "-${pids[$i]}" 2>/dev/null || kill "${pids[$i]}" 2>/dev/null || true
+    done
+  fi
   chmod -R u+w "$logdir" 2>/dev/null || true
   rm -rf "$logdir" 2>/dev/null || true
 }
