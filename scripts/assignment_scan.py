@@ -774,16 +774,31 @@ class AssignmentScanner:
                         )
                 return
             if len(page_items) < PER_PAGE:
-                # GitHub ended the listing: a short page is the last one, and
-                # there is no further page to request. Its total_count can still
-                # be higher, because the count includes runs the listing never
-                # returns (the uncancellable zero-job runs of 2026-12-02 read
-                # total_count=2 with no runs at all). Failing closed on that
-                # blinds the lane for as long as those runs exist, so the
-                # listed runs are accepted and the mismatch is reported.
-                # A multi-page walk first re-reads page 1, as the full-count
-                # exit does, so an item that shifted between pages is still a
-                # race and not a silent under-count.
+                if key != "workflow_runs":
+                    # Only run listings are known to count what they never
+                    # list; a short job or workflow listing below its count is
+                    # still a torn read.
+                    raise PaginationRace(
+                        f"GitHub API pagination ended before total_count for {path} "
+                        f"({delivered} < {total})"
+                    )
+                if page * PER_PAGE < total:
+                    # Not the end. GitHub pages over every counted run and then
+                    # drops the ones it will not list, so an unlisted run still
+                    # holds a slot: a short (even empty) page can sit in front
+                    # of a page with real runs. Keep paging until the pages
+                    # cover total_count's slots; the page cap and read errors
+                    # still fail closed.
+                    continue
+                # The pages read cover every slot total_count names, so the
+                # listing has ended. The count can still be higher than what
+                # was listed, because it includes runs the listing never
+                # returns (on 2026-12-02 total_count=2 with no runs at all).
+                # Failing closed on that blinds the lane for as long as those
+                # runs exist, so the listed runs are accepted and the mismatch
+                # is reported. A multi-page walk first re-reads page 1, as the
+                # full-count exit does, so a run that shifted between pages is
+                # still a race and not a silent under-count.
                 if page > 1:
                     verify_path = f"{path_prefix}{separator}per_page={PER_PAGE}&page=1"
                     verify_payload = self._gh(verify_path)

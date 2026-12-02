@@ -2223,6 +2223,24 @@ elif '/actions/workflows/99/runs' in p.path:
     if MODE == 'phantom':
         # The 2026-12-02 reading: total_count counts runs GitHub never lists.
         print(json.dumps({'total_count': 2, 'workflow_runs': []}))
+    elif MODE == 'short_first':
+        # Unlisted runs still hold page slots: page 1 comes back short and the
+        # real runs continue on page 2 (pulp, 2026-12-02, at per_page=1 and 2).
+        if status != 'queued':
+            print(json.dumps({'total_count': 0, 'workflow_runs': []}))
+        elif page == 1:
+            print(json.dumps({'total_count': 150, 'workflow_runs': [
+                {'id': i, 'name': 'Other'} for i in range(1, 99)]}))
+        elif page == 2:
+            print(json.dumps({'total_count': 150, 'workflow_runs': [
+                {'id': i, 'name': 'Build and Test'} for i in range(201, 251)]}))
+        else:
+            print(json.dumps({'total_count': 150, 'workflow_runs': []}))
+    elif MODE == 'short_jobs':
+        if status != 'queued':
+            print(json.dumps({'total_count': 0, 'workflow_runs': []}))
+        else:
+            print(json.dumps({'total_count': 1, 'workflow_runs': [{'id': 7, 'name': 'Build and Test'}]}))
     elif status != 'queued':
         print(json.dumps({'total_count': 0, 'workflow_runs': []}))
     elif page == 1:
@@ -2244,7 +2262,17 @@ elif '/actions/workflows/99/runs' in p.path:
     else:
         raise SystemExit(4)
 elif '/actions/runs/' in p.path and p.path.endswith('/jobs'):
-    print(json.dumps({'total_count': 0, 'jobs': []}))
+    run_id = int(p.path.split('/actions/runs/', 1)[1].split('/', 1)[0])
+    if MODE == 'short_first' and run_id == 230:
+        print(json.dumps({'total_count': 1, 'jobs': [
+            {'id': 1, 'status': 'queued', 'labels': ['pulp-build-merge-group']}]}))
+    elif MODE == 'short_jobs':
+        # A job listing below its count is still a torn read: only run
+        # listings are known to count what they never list.
+        print(json.dumps({'total_count': 2, 'jobs': [
+            {'id': 1, 'status': 'in_progress', 'labels': ['pulp-build-merge-group']}]}))
+    else:
+        print(json.dumps({'total_count': 0, 'jobs': []}))
 else:
     raise SystemExit(4)
 """
@@ -2271,14 +2299,14 @@ else:
             return result, ledger.read_text().splitlines()
 
     def test_a_listing_github_ended_below_its_count_is_accepted_with_one_warning(self) -> None:
-        """A short page is the last page, so its runs are the whole listing.
+        """A page that covers every counted slot ends the listing.
 
         On 2026-12-02 the Pulp gate workflow's in_progress listing read
         total_count=2 with no runs on page 1: GitHub counts runs it never lists
         (the uncancellable zero-job runs). Treating that as a torn read failed
         every poll closed and left the m3, m5s and m1 gate lanes SCAN BLIND.
-        There is no further page to read, so the listed runs (none) are the
-        observation, and the mismatch is named once per scan however many
+        Page 1 covers both counted slots, so there is no further page to read:
+        the listed runs (none) are the observation, and the mismatch is named once per scan however many
         listings show it.
         """
         result, requests = self._ended_scan("phantom")
@@ -2313,6 +2341,37 @@ else:
             r for r in requests if "status=queued" in r and r.endswith("page=1")
         ]
         self.assertEqual(len(queued_page_one), 2, requests)
+
+    def test_a_short_page_before_the_counted_slots_end_is_not_the_end(self) -> None:
+        """An unlisted run holds a page slot, so a short page 1 can precede
+        real runs on page 2.
+
+        GitHub pages over every counted run and then drops the ones it will
+        not list. With total_count=150, a page 1 of 98 runs does not cover the
+        counted slots, so the walk reads page 2, where the matching queued job
+        is. Accepting page 1 would report no demand for real work.
+        """
+        result, requests = self._ended_scan("short_first")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "1")
+        queued = [r for r in requests if "status=queued" in r]
+        self.assertTrue(any(r.endswith("page=2") for r in queued), requests)
+
+    def test_a_short_page_before_the_counted_slots_end_is_read_through_exhaustively(self) -> None:
+        """Exhaustive mode reads both pages, re-reads page 1, and warns."""
+        result, _ = self._ended_scan("short_first", "--exhaustive-count")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "1")
+        self.assertIn("148/150", result.stderr)
+
+    def test_a_job_listing_below_its_count_still_fails_closed(self) -> None:
+        """The acceptance is for run listings only."""
+        result, _ = self._ended_scan(
+            "short_jobs", "--api-retries", "0", "--pagination-retries", "0"
+        )
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("ended before total_count", result.stderr)
+        self.assertNotIn("assignment-scan-count-mismatch", result.stderr)
 
     def test_a_multi_page_short_ending_whose_page_one_moved_fails_closed(self) -> None:
         """A shifted page 1 is a torn read, so the shortfall is not accepted."""
@@ -2854,6 +2913,10 @@ if p.path.endswith("/actions/workflows"):
 elif "/actions/workflows/99/runs" in p.path:
     if status != "queued":
         print(json.dumps({"total_count": 0, "workflow_runs": []}))
+    elif sabotage and MODE == "overcount":
+        # A run entered `queued` between the count and the body: the page
+        # carries more runs than its own total_count, which is a torn read.
+        print(json.dumps({"total_count": 0, "workflow_runs": [{"id": 101, "name": "Build and Test"}]}))
     elif sabotage and MODE == "race":
         # A run left `queued` between the count and the body: total_count says
         # two, the page carries one, and the page is short. Production called
@@ -2950,10 +3013,25 @@ else:
         self.assertEqual(result.stdout.strip(), "1")
         self.assertEqual(len([r for r in requests if "/jobs?" in r]), 2, requests)
 
-    def test_a_short_single_page_below_its_count_is_the_listing(self) -> None:
-        """One short page is the whole listing, whatever total_count says.
+    def test_a_pagination_race_restarts_the_whole_pass(self) -> None:
+        """A torn listing is retried as a pass, never spliced together.
 
-        The body of a single page is one read, so nothing can be spliced into
+        Nothing matches, so the torn page carries no witness and the only
+        route to an answer is a clean re-read of the listing.
+        """
+        result, requests = self._scan(
+            "actions/workflows/99/runs", fail_times=1, mode="overcount", match=0
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "0")
+        queued = [r for r in requests if "status=queued" in r]
+        self.assertEqual(len(queued), 2, requests)
+
+    def test_a_short_single_page_below_its_count_is_the_listing(self) -> None:
+        """A short page 1 that covers every counted slot is the whole listing.
+
+        With total_count at most per_page, page 1 holds every slot, and its
+        body is one read, so nothing can be spliced into
         or skipped out of it; a count above it names runs GitHub did not list
         (one that left `queued`, or a run it never lists at all). Re-reading
         it bought nothing when the shortfall persisted, and on 2026-12-02 that
