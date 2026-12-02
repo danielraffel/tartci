@@ -477,6 +477,9 @@ class AssignmentScanner:
         self.api_calls_lock = threading.Lock()
         self.observation_lock_fd: int | None = None
         self.witness = threading.Event()
+        # Listings that ended on a short page below their total_count, keyed
+        # by listing prefix as (listed, total). Reported once per scan.
+        self.short_ended: dict[str, tuple[int, int]] = {}
         # Event class and age of the jobs this scan counted, for slot priority.
         # Only the witness when the scan stops at one, so its age is a lower
         # bound on the class's oldest queued job.
@@ -771,14 +774,66 @@ class AssignmentScanner:
                         )
                 return
             if len(page_items) < PER_PAGE:
-                if delivered < total:
+                if key != "workflow_runs":
+                    # Only run listings are known to count what they never
+                    # list; a short job or workflow listing below its count is
+                    # still a torn read.
                     raise PaginationRace(
                         f"GitHub API pagination ended before total_count for {path} "
                         f"({delivered} < {total})"
                     )
+                if page * PER_PAGE < total:
+                    # Not the end. GitHub pages over every counted run and then
+                    # drops the ones it will not list, so an unlisted run still
+                    # holds a slot: a short (even empty) page can sit in front
+                    # of a page with real runs. Keep paging until the pages
+                    # cover total_count's slots; the page cap and read errors
+                    # still fail closed.
+                    continue
+                # The pages read cover every slot total_count names, so the
+                # listing has ended. The count can still be higher than what
+                # was listed, because it includes runs the listing never
+                # returns (on 2026-12-02 total_count=2 with no runs at all).
+                # Failing closed on that blinds the lane for as long as those
+                # runs exist, so the listed runs are accepted and the mismatch
+                # is reported. A multi-page walk first re-reads page 1, as the
+                # full-count exit does, so a run that shifted between pages is
+                # still a race and not a silent under-count.
+                if page > 1:
+                    verify_path = f"{path_prefix}{separator}per_page={PER_PAGE}&page=1"
+                    verify_payload = self._gh(verify_path)
+                    verify_items = _object_list(verify_payload, key, verify_path)
+                    verify_total = verify_payload.get("total_count")
+                    verify_ids = tuple(item.get("id") for item in verify_items)
+                    if verify_total != expected_total or verify_ids != first_page_ids:
+                        raise PaginationRace(
+                            f"GitHub API first page changed during pagination for {path_prefix}"
+                        )
+                self.short_ended[path_prefix] = (delivered, total)
                 return
         raise ScanError(
             f"GitHub API pagination truncated at {self.args.max_pages} pages for {path_prefix}"
+        )
+
+    def _warn_short_ended(self) -> None:
+        """Name every listing GitHub ended below its own count, in one line.
+
+        One line per scan, not per page or per listing: the condition persists
+        for as long as the uncounted runs do, and a supervisor that logs every
+        poll would otherwise repeat it without adding anything.
+        """
+        if not self.short_ended:
+            return
+        listings = " ".join(
+            f"{prefix}={listed}/{total}"
+            for prefix, (listed, total) in sorted(self.short_ended.items())
+        )
+        print(
+            "WARN assignment-scan-count-mismatch "
+            f"listings={len(self.short_ended)} {listings} "
+            "(GitHub's total_count includes runs it does not list; "
+            "the listed runs were accepted)",
+            file=sys.stderr,
         )
 
     def _walk_listing(self, path_prefix: str, key: str, visit: Any) -> None:
@@ -1064,6 +1119,7 @@ class AssignmentScanner:
                 # second failure fails closed exactly as before.
                 self._store_workflow_ids(None)
                 self.witness.clear()
+                self.short_ended.clear()
                 self.stale_demand.evidence.clear()
                 return self._walk(self._resolve_and_publish_workflow_ids())
         finally:
@@ -1128,6 +1184,7 @@ class AssignmentScanner:
         # proved stale before the witness landed is still worth remembering.
         self.stale_demand.persist()
         self.stale_demand.emit()
+        self._warn_short_ended()
         if self.job_cache.hits:
             print(f"assignment-scan-job-cache hits={self.job_cache.hits}", file=sys.stderr)
         if self.witness.is_set():
