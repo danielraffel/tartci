@@ -877,6 +877,16 @@ first; list it only when what it asserts really needs tomllib.
   therefore fatal only when nothing matched: a scan holding a witness reports
   it rather than going blind, which on M3 is the `pagination ended before
   total_count` family, 235 of 956 blind polls.
+  A listing that ends on a short page below its `total_count` is not torn
+  at all: a short page is the last page, and GitHub's count includes runs its
+  listing never returns. On 2026-12-02 the Pulp gate workflow's `in_progress`
+  listing read `total_count=2` with no runs, and failing that closed left the
+  m3, m5s and m1 gate lanes SCAN BLIND on every poll. The scan now accepts the
+  listed runs (after re-reading page 1 when the listing spanned pages) and
+  prints one `WARN assignment-scan-count-mismatch` line per scan naming each
+  listing as `listed/total`. A full page whose next page cannot be read, a
+  changed count, a repeated id, a changed first page and the page cap all
+  still fail closed.
   Workflow name to id is the one input that does not change between polls, so
   it is cached in `~/.tartci/state/assignment-workflow-ids.json` for 3600
   seconds and shared by every lane on the host. That call alone was 240 of
