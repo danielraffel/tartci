@@ -11,6 +11,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MANIFEST="$ROOT/manifests/pulp.linux.toml"
 RENDER_VERIFIER="$ROOT/providers/common/pulp-render-generation.py"
+OBJECT_ID_HELPER="$ROOT/scripts/git_object_id.py"
 SOURCE_PIN_RESOLVER="$ROOT/providers/common/pulp-source-pin.py"
 # The resolver imports tomllib; an operator ssh shell may resolve python3 to 3.9.
 # shellcheck source=../common/toml-python.lib.sh
@@ -74,7 +75,7 @@ done
 NAME="${NAME:-pulp-linux-golden-m153-$NEW_VMID}"
 [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || die "--name contains unsupported characters"
 
-for path in "$MANIFEST" "$SOURCE_PIN_RESOLVER" "$BINDING_COMMAND" "$RENDER_VERIFIER"; do
+for path in "$MANIFEST" "$SOURCE_PIN_RESOLVER" "$BINDING_COMMAND" "$RENDER_VERIFIER" "$OBJECT_ID_HELPER"; do
   [ -f "$path" ] || die "required versioned input missing: $path"
 done
 command -v "$QM_BIN" >/dev/null 2>&1 || die "qm not found: $QM_BIN"
@@ -188,6 +189,8 @@ ssh_binding="$(${guest[@]+"${guest[@]}"} cat "$binding_path" 2>/dev/null || true
 
 ${guest[@]+"${guest[@]}"} 'mkdir -p "$HOME/.local/lib/tartci" && cat >"$HOME/.local/lib/tartci/pulp-render-generation.py"' \
   <"$RENDER_VERIFIER"
+${guest[@]+"${guest[@]}"} 'cat >"$HOME/.local/lib/tartci/git_object_id.py"' \
+  <"$OBJECT_ID_HELPER"
 
 note "baking exact Pulp $PULP_SHA with deep m153 Skia/Dawn and V8 receipts"
 ${guest[@]+"${guest[@]}"} env \

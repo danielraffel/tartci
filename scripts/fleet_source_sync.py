@@ -73,7 +73,8 @@ def head(api: Api, repository: str, ref: str = "main") -> tuple[str, str]:
     tree = tree_ref.get("sha") if isinstance(tree_ref, dict) else None
     if not isinstance(commit, str) or not is_full_object_id(commit):
         raise SyncError(f"repos/{repository}/commits/{ref}: no commit id")
-    if not isinstance(tree, str) or not is_full_object_id(tree):
+    if (not isinstance(tree, str) or not is_full_object_id(tree)
+            or len(tree) != len(commit)):
         raise SyncError(f"repos/{repository}/commits/{ref}: no tree id")
     if is_full_object_id(ref):
         if commit != ref:
@@ -146,15 +147,18 @@ def export(api: Api, repository: str, commit: str, tree: str, store: Path) -> Pa
         raise SyncError(f"{repository}@{commit[:12]} has no profiles/*-macos-fleet.toml")
     store.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=store))
+    object_format = "sha256" if len(commit) == 64 else "sha1"
     try:
         for entry in entries:
-            if not isinstance(entry.get("sha"), str) or not is_full_object_id(entry["sha"]):
+            if (not isinstance(entry.get("sha"), str)
+                    or not is_full_object_id(entry["sha"])
+                    or len(entry["sha"]) != len(commit)):
                 raise SyncError(f"{entry['path']}: tree entry has no blob id")
             blob = _json(api, f"repos/{repository}/git/blobs/{entry['sha']}")
             if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
                 raise SyncError(f"{entry['path']}: blob is not base64 content")
             data = base64.b64decode(blob["content"])
-            if fleet_source.blob_sha(data) != entry.get("sha"):
+            if fleet_source.blob_sha(data, object_format) != entry.get("sha"):
                 raise SyncError(f"{entry['path']}: content does not match blob {entry.get('sha')}")
             target = staging / entry["path"]
             target.parent.mkdir(parents=True, exist_ok=True)

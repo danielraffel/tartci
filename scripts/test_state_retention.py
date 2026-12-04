@@ -198,6 +198,27 @@ class GenerationTests(unittest.TestCase):
         plan = self.h.plan(keep_generations=3)
         self.assertIn(generation, plan.generations)
 
+    def test_sha256_references_protect_old_generations(self) -> None:
+        h = self.h
+        wrapper_name = "a" * 64
+        launcher_name = "b" * 64
+        rollback_name = "c" * 64
+        wrapper = h.generation(wrapper_name, 90)
+        launcher = h.generation(launcher_name, 90)
+        rollback = h.generation(rollback_name, 90)
+        (h.home / ".local/bin/tartci").write_text(
+            f"exec /bin/bash {h.gens}/{wrapper_name}/tartci \"$@\"\n")
+        (h.home / ".config/tartci/launcher-generation.json").write_text(json.dumps({
+            "schema": 1, "generation": f"{h.gens}/{launcher_name}",
+        }))
+        snap = h.home / ".tartci/state/self-update/rollback/20261009T000000Z-x"
+        snap.mkdir(parents=True)
+        (snap / "snapshot.json").write_text(json.dumps({"previous": rollback_name}))
+        plan = h.plan(keep_generations=0)
+        self.assertEqual(plan.generations_kept[wrapper_name], "named by the tartci wrapper")
+        self.assertEqual(plan.generations_kept[launcher_name], "the launcher's current generation")
+        self.assertEqual(plan.generations_kept[rollback_name], "a rollback snapshot's previous commit")
+
 
 class ApplyTests(unittest.TestCase):
     def test_plan_writes_nothing_and_apply_removes_read_only_generations(self) -> None:

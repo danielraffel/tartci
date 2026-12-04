@@ -751,6 +751,11 @@ class Base(unittest.TestCase):
 
 
 class SkewTests(Base):
+    def test_abbreviated_installed_commit_is_not_treated_as_known(self) -> None:
+        skew = su.measure_skew(self.cfg, self.sys, INSTALLED[:12], NOW)
+        self.assertEqual(skew["state"], "unknown")
+        self.assertIn("not in the tartci history", skew["reason"])
+
     def test_target_is_newest_first_parent_commit_past_the_soak(self) -> None:
         skew = su.measure_skew(self.cfg, self.sys, INSTALLED, NOW)
         self.assertEqual((skew["state"], skew["behind"], skew["target"]), ("behind", 2, T_OLD))
@@ -865,6 +870,15 @@ class OrchestratorGenerationTests(Base):
             f"{'c' * 40}-4757141035587a83" / "scripts"
         gen.mkdir(parents=True)
         self.assertEqual(su.orchestrator_generation(gen / "fleet_self_update.py"), "c" * 40)
+        sha256_gen = Path(self.td.name) / ".local/share/tartci-generations" / \
+            f"{'d' * 64}-4757141035587a83" / "scripts"
+        sha256_gen.mkdir(parents=True)
+        self.assertEqual(su.orchestrator_generation(sha256_gen / "fleet_self_update.py"), "d" * 64)
+        for width in (41, 63):
+            invalid = Path(self.td.name) / ".local/share/tartci-generations" / \
+                f"{'e' * width}-4757141035587a83" / "scripts"
+            invalid.mkdir(parents=True)
+            self.assertIsNone(su.orchestrator_generation(invalid / "fleet_self_update.py"))
         self.assertIsNone(su.orchestrator_generation(Path(self.td.name) / "checkout/x.py"))
 
 

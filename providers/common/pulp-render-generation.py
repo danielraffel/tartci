@@ -16,7 +16,10 @@ import json
 import os
 import sys
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+_LOCAL_HELPERS = Path(__file__).resolve().parent
+_CHECKOUT_HELPERS = Path(__file__).resolve().parents[2] / "scripts"
+sys.path.insert(0, str(_LOCAL_HELPERS if (_LOCAL_HELPERS / "git_object_id.py").is_file()
+                      else _CHECKOUT_HELPERS))
 from git_object_id import is_full_object_id
 import re
 import subprocess
@@ -83,10 +86,13 @@ def dependency(manifest: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 def require_hex(value: object, length: int, label: str) -> str:
-    text = str(value or "")
+    if not isinstance(value, str):
+        fail(f"{label} must be a string Git object ID or lowercase SHA-256 digest")
+    text = value
     valid = is_full_object_id(text) if length == 40 else HEX64.fullmatch(text) is not None
     if not valid:
-        fail(f"{label} is not an exact {length}-hex identity")
+        expected = "Git object ID (40 or 64 lowercase hex)" if length == 40 else f"exact {length}-hex identity"
+        fail(f"{label} is not an exact {expected}")
     return text
 
 

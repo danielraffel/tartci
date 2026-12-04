@@ -1295,7 +1295,9 @@ def measure_skew(cfg: Config, sys_: System, installed: str, now: float,
             skew.update(state="unknown", selected_target=None, selection_reason="not on first-parent chain",
                         reason=f"--target {target_ref} is not on origin/main's first-parent chain")
             return skew
-    installed_known = sys_.run([*git, "cat-file", "-e", installed + "^{commit}"]).rc == 0
+    resolved_installed = sys_.run([*git, "rev-parse", "--verify", installed + "^{commit}"])
+    installed_known = (resolved_installed.rc == 0
+                       and resolved_installed.out.strip() == installed)
     if not installed_known and not explicit:
         skew["reason"] = f"installed commit {installed[:12]} is not in the tartci history"
         return skew
@@ -3603,7 +3605,9 @@ def check_support_agent_templates(cfg: Config, sys_: System, profile: Path, targ
 
 # ── receipts ───────────────────────────────────────────────────────────────
 
-_GENERATION_DIR = re.compile(r"tartci-generations/([0-9a-f]{7,64})(?:-[0-9a-f]+)?(?:/|$)")
+_GENERATION_DIR = re.compile(
+    r"tartci-generations/((?:[0-9a-f]{7,40}|[0-9a-f]{64}))(?:-[0-9a-f]+)?(?:/|$)"
+)
 
 
 def orchestrator_generation(script: Path | None = None) -> str | None:

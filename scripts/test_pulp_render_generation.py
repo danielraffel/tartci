@@ -190,6 +190,11 @@ class PulpRenderGenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "immutable requested SHA"):
             self.verify()
 
+    def test_non_string_git_object_id_is_rejected(self) -> None:
+        self.args.pulp_sha = int("1" * 64, 16)
+        with self.assertRaisesRegex(ValueError, "must be a string Git object ID"):
+            self.verify()
+
     def test_shallow_skia_stamp_cannot_replace_deep_receipt(self) -> None:
         with self.assertRaisesRegex(ValueError, "deep receipt validator"):
             self.verify(skia_valid=False)

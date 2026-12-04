@@ -115,9 +115,12 @@ def _update_digest(digest: hashlib._Hash, path: Path, root: Path) -> None:
     digest.update(content)
 
 
-def blob_sha(data: bytes) -> str:
-    """The git blob id of data, as the GitHub tree API reports it."""
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+def blob_sha(data: bytes, object_format: str = "sha1") -> str:
+    """The Git blob id of data, preserving SHA-1 marker compatibility."""
+    if object_format not in ("sha1", "sha256"):
+        raise ValueError(f"unsupported Git object format: {object_format}")
+    digest = hashlib.sha1 if object_format == "sha1" else hashlib.sha256
+    return digest(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def source_files(root: Path) -> list[str]:
