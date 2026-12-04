@@ -13,12 +13,13 @@ of every file, so the pinned commit is proved by the files themselves.
 from __future__ import annotations
 
 import os
-import re
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 import sys
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from git_object_id import is_full_object_id
 

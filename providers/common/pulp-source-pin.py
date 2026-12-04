@@ -5,14 +5,11 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import re
 import sys
-from pathlib import Path as _Path
-sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "scripts"))
-from git_object_id import is_full_object_id
 import tomllib
 
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from git_object_id import is_full_object_id
 
 
 def resolve(

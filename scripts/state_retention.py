@@ -33,11 +33,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
-import sys
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import os
+from pathlib import Path
 import re
 import shutil
 import stat
@@ -45,6 +42,8 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 DEFAULT_MAX_AGE_DAYS = 30
 DEFAULT_KEEP_PER_DIR = 50

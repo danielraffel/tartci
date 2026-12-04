@@ -192,6 +192,12 @@ class GenerationTests(unittest.TestCase):
         plan = self.h.plan(keep_generations=3)
         self.assertNotIn(staging, plan.generations)
 
+    def test_sha256_generation_directories_are_candidates(self) -> None:
+        name = "b" * 64
+        generation = self.h.generation(name, 90)
+        plan = self.h.plan(keep_generations=3)
+        self.assertIn(generation, plan.generations)
+
 
 class ApplyTests(unittest.TestCase):
     def test_plan_writes_nothing_and_apply_removes_read_only_generations(self) -> None:

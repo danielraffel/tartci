@@ -32,14 +32,15 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from git_object_id import full_object_id_pattern, is_full_object_id
 import os
+from pathlib import Path
 import re
+import sys
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from git_object_id import full_object_id_pattern
 
 import gate_job_demand as demand
 import host_off
@@ -115,7 +116,7 @@ def _value(row: dict, *keys: str) -> Any:
 
 def _head(row: dict) -> str:
     value = _value(row, "pr_head", "head_sha", "head", "sha")
-    if value and is_full_object_id(value):
+    if value:
         return str(value)
     found = re.search(r"(?:head|sha|commit)[=: ]+(" + full_object_id_pattern(abbreviated=True) + r")", _detail(row), re.I)
     return found.group(1) if found else ""
