@@ -350,7 +350,7 @@ class FakeSystem(su.System):
                 return ok(f"{T_NEW}\n{T_OLD}\n{INSTALLED}\n")
             if "rev-parse" in a:
                 ref = a[-1].split("^")[0]
-                return ok((ref if su.SHA.fullmatch(ref) else T_NEW) + "\n")
+                return ok((ref if su.is_full_object_id(ref) else T_NEW) + "\n")
             if "cat-file" in a:
                 return su.Result(self.cat_file_rc, "", "missing commit" if self.cat_file_rc else "")
             if "merge-base" in a:
