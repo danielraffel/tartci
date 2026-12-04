@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Callable
 
 import fleet_source
+from git_object_id import is_full_object_id
 
 
 # OWNER/REPO; each part starts with a letter or digit, so "." and ".." never pass.
@@ -70,11 +71,11 @@ def head(api: Api, repository: str, ref: str = "main") -> tuple[str, str]:
     details = value.get("commit")
     tree_ref = details.get("tree") if isinstance(details, dict) else None
     tree = tree_ref.get("sha") if isinstance(tree_ref, dict) else None
-    if not isinstance(commit, str) or not fleet_source.COMMIT.fullmatch(commit):
+    if not isinstance(commit, str) or not is_full_object_id(commit):
         raise SyncError(f"repos/{repository}/commits/{ref}: no commit id")
-    if not isinstance(tree, str) or not fleet_source.COMMIT.fullmatch(tree):
+    if not isinstance(tree, str) or not is_full_object_id(tree):
         raise SyncError(f"repos/{repository}/commits/{ref}: no tree id")
-    if fleet_source.COMMIT.fullmatch(ref):
+    if is_full_object_id(ref):
         if commit != ref:
             # A commit was asked for by id: never export a different one.
             raise SyncError(f"repos/{repository}/commits/{ref[:12]} answered {commit[:12]}")
@@ -127,7 +128,7 @@ def export(api: Api, repository: str, commit: str, tree: str, store: Path) -> Pa
     """Return store/<commit>, exporting it first unless an intact copy exists."""
     if not REPOSITORY.fullmatch(repository):
         raise SyncError(f"not an OWNER/REPO repository: {repository!r}")
-    if not fleet_source.COMMIT.fullmatch(commit):
+    if not is_full_object_id(commit):
         raise SyncError(f"not a commit id: {commit!r}")
     dest = store / commit
     if dest.is_dir() and fleet_source.marker_problem(dest, repository, commit) is None:
@@ -147,7 +148,7 @@ def export(api: Api, repository: str, commit: str, tree: str, store: Path) -> Pa
     staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=store))
     try:
         for entry in entries:
-            if not isinstance(entry.get("sha"), str) or not fleet_source.COMMIT.fullmatch(entry["sha"]):
+            if not isinstance(entry.get("sha"), str) or not is_full_object_id(entry["sha"]):
                 raise SyncError(f"{entry['path']}: tree entry has no blob id")
             blob = _json(api, f"repos/{repository}/git/blobs/{entry['sha']}")
             if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
@@ -190,7 +191,7 @@ def prune(store: Path, keep_commits: set[str], keep: int = KEEP,
             if now - path.stat().st_mtime > STAGING_MAX_AGE:
                 _remove(path)
                 removed.append(path.name)
-        elif path.is_dir() and fleet_source.COMMIT.fullmatch(path.name):
+        elif path.is_dir() and is_full_object_id(path.name):
             exports.append(path)
     exports.sort(key=lambda path: path.stat().st_mtime, reverse=True)
     for path in exports[keep:]:

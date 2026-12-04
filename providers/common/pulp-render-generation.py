@@ -14,14 +14,15 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from git_object_id import is_full_object_id
 import re
 import subprocess
-import sys
 from typing import Any
 
 
-HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 PLATFORM_KEYS = {
     "darwin-arm64": "mac-arm64",
@@ -82,9 +83,9 @@ def dependency(manifest: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 def require_hex(value: object, length: int, label: str) -> str:
-    pattern = HEX40 if length == 40 else HEX64
     text = str(value or "")
-    if pattern.fullmatch(text) is None:
+    valid = is_full_object_id(text) if length == 40 else HEX64.fullmatch(text) is not None
+    if not valid:
         fail(f"{label} is not an exact {length}-hex identity")
     return text
 

@@ -75,6 +75,9 @@ import re
 import subprocess
 import time
 from typing import Any, Callable
+import sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from git_object_id import full_object_id_pattern
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
@@ -114,7 +117,7 @@ LINEAGE_PREFIX = "pulpWorktree"
 MAIN_BRANCHES = frozenset({"main", "master"})
 SCAN_APP = pathlib.Path(__file__).resolve().parent / "gh-scan-app"
 SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-SHA = re.compile(r"[0-9a-f]{40}")
+SHA = re.compile(full_object_id_pattern())
 
 
 # ── settings ────────────────────────────────────────────────────────────────

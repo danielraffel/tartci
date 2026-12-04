@@ -77,6 +77,7 @@ import secret_files  # noqa: E402 - reads keychain.env without leaking a value
 from python_child import child_python  # noqa: E402 - the interpreter children start with
 import fleet_source  # noqa: E402 - resolves the optional private fleet source
 import fleet_source_sync  # noqa: E402 - exports the private fleet source per commit
+from git_object_id import is_full_object_id  # noqa: E402
 
 try:
     import tomllib
@@ -91,7 +92,6 @@ DEFAULT_REPOSITORY = "Generous-Corp/tartci"
 LEGACY_REPOSITORY = "danielraffel/tartci"
 ACCEPTED_REPOSITORIES = frozenset({DEFAULT_REPOSITORY, LEGACY_REPOSITORY})
 REPO_URL = f"https://github.com/{DEFAULT_REPOSITORY}.git"
-SHA = re.compile(r"^[0-9a-f]{40}$")
 DEFAULT_SOAK_SECONDS = 1800
 DEFAULT_RATE_HOURS = 6
 DEFAULT_STALE_HOURS = 24
@@ -890,7 +890,7 @@ def installed_commit(cfg: Config) -> tuple[str, str]:
         support = (value or {}).get("support")
         commit = support.get("source_commit") if isinstance(support, dict) else None
         source = f"installed generation {cfg.install_receipt}"
-    if not isinstance(commit, str) or not SHA.fullmatch(commit):
+    if not isinstance(commit, str) or not is_full_object_id(commit):
         raise Refused(f"installed commit unknown (no source_commit in {source})")
     return commit, source
 
@@ -1018,7 +1018,7 @@ def read_canary_verified(cfg: Config, sys_: System, canary: str) -> dict | None:
             value = None
     if (not isinstance(value, dict) or not isinstance(value.get("verified_at"), (int, float))
             or not isinstance(value.get("commit"), str)
-            or not fleet_source.COMMIT.fullmatch(value["commit"])):
+            or not is_full_object_id(value["commit"])):
         return None
     return {"repository": value.get("repository"), "commit": value["commit"],
             "age": clock - float(value["verified_at"])}
@@ -1280,7 +1280,7 @@ def measure_skew(cfg: Config, sys_: System, installed: str, now: float,
                             "target": None, "soak_seconds": cfg.soak_seconds}
     main = sys_.run([*git, "rev-parse", "--verify", "origin/main^{commit}"])
     head = sys_.run([*git, "rev-parse", "--verify", f"{target_ref}^{{commit}}"])
-    if head.rc != 0 or not SHA.fullmatch(head.out.strip()) or main.rc != 0:
+    if head.rc != 0 or not is_full_object_id(head.out.strip()) or main.rc != 0:
         skew["reason"] = f"cannot resolve {target_ref}: {head.text}"
         return skew
     skew["main"] = main.out.strip()
@@ -1313,7 +1313,7 @@ def measure_skew(cfg: Config, sys_: System, installed: str, now: float,
     commits = []
     for line in log.out.splitlines():
         parts = line.split()
-        if len(parts) == 2 and SHA.fullmatch(parts[0]) and parts[1].isdigit():
+        if len(parts) == 2 and is_full_object_id(parts[0]) and parts[1].isdigit():
             commits.append((parts[0], int(parts[1])))
     skew["behind"] = None if not installed_known else len(commits)
     if not installed_known:
@@ -3603,7 +3603,7 @@ def check_support_agent_templates(cfg: Config, sys_: System, profile: Path, targ
 
 # ── receipts ───────────────────────────────────────────────────────────────
 
-_GENERATION_DIR = re.compile(r"tartci-generations/([0-9a-f]{7,40})(?:-[0-9a-f]+)?(?:/|$)")
+_GENERATION_DIR = re.compile(r"tartci-generations/([0-9a-f]{7,64})(?:-[0-9a-f]+)?(?:/|$)")
 
 
 def orchestrator_generation(script: Path | None = None) -> str | None:

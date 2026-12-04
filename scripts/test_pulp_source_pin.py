@@ -44,7 +44,7 @@ commit = "main"
 manifest = "tools/deps/manifest.json"
 """
             )
-            with self.assertRaisesRegex(ValueError, "immutable lowercase 40-hex"):
+            with self.assertRaisesRegex(ValueError, "immutable lowercase Git object ID"):
                 source_pin.resolve(manifest)
 
     def test_real_linux_manifest_resolves_exact_source(self) -> None:
@@ -55,6 +55,17 @@ manifest = "tools/deps/manifest.json"
         )
         self.assertEqual(repository, "https://github.com/Generous-Corp/pulp")
         self.assertRegex(commit, r"^[0-9a-f]{40}$")
+
+    def test_resolver_accepts_sha256_source_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            manifest = Path(temp) / "sha256.toml"
+            manifest.write_text(
+                '[source]\nrepository = "https://github.com/Generous-Corp/pulp"\n'
+                'commit = "' + "a" * 64 + '"\n'
+                'manifest = "tools/deps/manifest.json"\n'
+            )
+            _, commit = source_pin.resolve(manifest)
+            self.assertEqual(commit, "a" * 64)
 
     def test_alternate_dependency_manifest_path_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

@@ -39,6 +39,7 @@ import power_status
 import fleet_source
 import queue_scan
 import launch_set
+from git_object_id import is_full_object_id  # noqa: E402
 
 
 SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
@@ -4006,7 +4007,7 @@ def git_head(root: Path) -> str | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     value = proc.stdout.strip()
-    return value if proc.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", value) else None
+    return value if proc.returncode == 0 and is_full_object_id(value) else None
 
 
 def _display_path(path: Path, root: Path | None = None) -> str:
@@ -4193,7 +4194,6 @@ def _registration_facts(row: dict) -> dict:
 
 
 DEFAULT_INSTALL_RECEIPT = Path.home() / ".config" / "tartci" / "macos-fleet-install.json"
-_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
 def published_commit(source: str | Path) -> str | None:
@@ -4210,7 +4210,7 @@ def published_commit(source: str | Path) -> str | None:
     configured_supply = (Path(configured_root).expanduser().resolve()
                          / "fleet" / "advertised-labels.json") if configured_root else None
     if (configured_supply is not None and configured_commit
-            and _SHA.fullmatch(configured_commit)
+            and is_full_object_id(configured_commit)
             and Path(text).expanduser().resolve() == configured_supply):
         return configured_commit
     if text.startswith(("https://", "http://")):
@@ -4220,7 +4220,7 @@ def published_commit(source: str | Path) -> str | None:
     if manifest.is_file():
         try:
             value = json.loads(manifest.read_text()).get("source_commit")
-            return value if isinstance(value, str) and _SHA.fullmatch(value) else None
+            return value if isinstance(value, str) and is_full_object_id(value) else None
         except (OSError, json.JSONDecodeError):
             return None
     return git_head(root)
@@ -4233,7 +4233,7 @@ def host_tartci_commit(receipt: Path = DEFAULT_INSTALL_RECEIPT) -> str | None:
     except (OSError, json.JSONDecodeError, AttributeError):
         return None
     value = support.get("source_commit") if isinstance(support, dict) else None
-    return value if isinstance(value, str) and _SHA.fullmatch(value) else None
+    return value if isinstance(value, str) and is_full_object_id(value) else None
 
 
 def verify_supply(installed: Path, published: dict | None,

@@ -83,6 +83,7 @@ except ImportError:  # Python < 3.11 (/usr/bin/python3 on macOS is 3.9)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tartci_launchd_watchdog as watchdog  # noqa: E402
+from git_object_id import is_full_object_id  # noqa: E402
 
 LABEL = "com.danielraffel.tartci.reuse-canary"
 TABLE = "reuse_canary"
@@ -101,7 +102,6 @@ LEDGER_KEEP_DAYS = 7
 # means the agent is not running at all.
 STALE_AFTER_S = 2 * INTERVAL_S + 60 * 60
 NO_BINDABLE_AFTER_S = 36 * 60 * 60
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 EXIT_OK, EXIT_REFUSED, EXIT_RUN_FAILED, EXIT_RECORDS, EXIT_SETUP = 0, 3, 4, 5, 6
 
@@ -311,7 +311,7 @@ class Canary:
             return None
         fields = out.split()
         sha = fields[0] if fields else ""
-        return sha if SHA_RE.match(sha) else None
+        return sha if is_full_object_id(sha) else None
 
     # ledger
 

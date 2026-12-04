@@ -6,7 +6,7 @@
   "properties": {
     "schema": {"const": 1},
     "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "source_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "source_commit": {"type": "string", "pattern": "^(?:[0-9a-f]{64}|[0-9a-f]{40})$"},
     "provider_digests": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
     "image_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "baked_at": {"type": "string", "format": "date-time"},
