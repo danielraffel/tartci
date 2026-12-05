@@ -644,15 +644,18 @@ SHORT_JOB_FIRST_DEFAULT_MAX_PASSES = 1
 SHORT_JOB_FIRST_DEFAULT_MAX_PASS_SECS = 600
 
 
-def _parse_leases_table(text: str) -> dict[str, Any]:
-    """Read the [leases] table. Malformed input yields {} (knob off), never a raise."""
+MERGE_GROUP_SLOT_STARVATION_DEFAULT_SECS = 1800
+
+
+def _parse_policy_table(text: str, name: str) -> dict[str, Any]:
+    """Read a flat policy table. Malformed input yields {}."""
     try:
         import tomllib  # type: ignore[import-not-found]
     except ImportError:  # pragma: no cover - exercised on 3.9 hosts
         tomllib = None  # type: ignore[assignment]
     if tomllib is not None:
         try:
-            table = tomllib.loads(text).get("leases") or {}
+            table = tomllib.loads(text).get(name) or {}
         except (tomllib.TOMLDecodeError, AttributeError):
             return {}
         return dict(table) if isinstance(table, dict) else {}
@@ -661,7 +664,7 @@ def _parse_leases_table(text: str) -> dict[str, Any]:
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip()
         if line.startswith("["):
-            in_table = line == "[leases]"
+            in_table = line == f"[{name}]"
             continue
         if in_table and "=" in line:
             key, _, value = line.partition("=")
@@ -673,6 +676,10 @@ def _parse_leases_table(text: str) -> dict[str, Any]:
             elif len(value) >= 2 and value[0] == value[-1] == '"' and '"' not in value[1:-1]:
                 values[key.strip()] = value[1:-1]
     return values
+
+
+def _parse_leases_table(text: str) -> dict[str, Any]:
+    return _parse_policy_table(text, "leases")
 
 
 def lease_policy_settings(fleet_profile: str | None = None) -> dict[str, Any]:
@@ -744,6 +751,21 @@ def lease_policy_settings(fleet_profile: str | None = None) -> dict[str, Any]:
         "fair_share_hold_queue_head": hold,
         "short_job_first_max_passes": max_passes,
         "short_job_first_max_pass_secs": max_pass_secs,
+    }
+
+
+def scheduler_settings(fleet_profile: str | None = None) -> dict[str, Any]:
+    try:
+        table = _parse_policy_table(
+            fleet_profile_path(fleet_profile).read_text(encoding="utf-8"), "scheduler")
+    except OSError:
+        table = {}
+    mode = table.get("merge_group_slot_priority", "off")
+    starvation = table.get("merge_group_slot_starvation_secs")
+    return {
+        "merge_group_slot_priority": mode if mode in SLOT_PRIORITY_MODES else "off",
+        "merge_group_slot_starvation_secs": starvation
+        if type(starvation) is int and starvation > 0 else MERGE_GROUP_SLOT_STARVATION_DEFAULT_SECS,
     }
 
 
@@ -1055,6 +1077,7 @@ def build_profile(
         "external_root": external_root_setting(fleet_profile),
         "external_only_mode": external_only_mode_setting(fleet_profile),
         **lease_policy_settings(fleet_profile),
+        **scheduler_settings(fleet_profile),
         **guest_network_settings(fleet_profile),
         **classes,
         "governor_file": str(governor.path),

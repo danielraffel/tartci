@@ -198,7 +198,7 @@ tartci_warm_or_claim_slot(){
     printf '%s' "$WARM_RESV"
     return 0
   fi
-  tartci_claim_macos_slot "$cap" "$running"
+  tartci_claim_macos_slot "$cap" "$running" "${SLOT_PRIORITY_MIN_FREE:-1}"
 }
 
 # Tear the parked VM down. Returns non-zero only when teardown could not be

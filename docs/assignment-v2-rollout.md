@@ -718,6 +718,40 @@ Known limits, so a reading is not over-interpreted:
   is held to the non-gate budget ("cores=6 budget=6 used=10"); that is the
   budget, which this does not change. Fair share (below) does.
 
+### Merge-group slot canary
+
+Set the host's fleet profile to:
+
+```toml
+[scheduler]
+merge_group_slot_priority = "shadow" # off (default), shadow, or on
+merge_group_slot_starvation_secs = 1800
+```
+
+`off` keeps the installed slot policy. `shadow` also keeps that policy and logs
+`merge_group_slot_priority_shadow` with `would_prioritize <job> over <job>`
+when the canary order would defer a claim. The event uses a job ID when the
+scan recorded one and a lane ID otherwise.
+
+`on` uses the same host intent store and VM lease-fit checks. Among eligible
+waiting lanes, non-merge-group jobs past the bound go first, then merge-group
+jobs, then all other jobs. Each group is ordered by observed queue time, with
+lane wait time as a fallback when the scan lacks a timestamp. A selected
+registration with a label ending in `-merge-group` or a matching job with
+the `merge_group` event identifies merge-group demand. The canary order takes
+the place of release-first, short-job-first, and the standalone PR-class and
+PR-head slot holds on that host. The guest cap and per-job admission checks
+still apply. Re-render and reload supervisors at an idle boundary to change
+the setting. Setting it back to `off` restores the previous policy.
+
+After the cold guest slot is reserved and the last-slot yield check passes,
+`slot_granted` records `class=mg|pr|other`, `waited_s`, and the observed
+`job_id`. `wait_source=witness` identifies age from a witness-only scan.
+`wait_source=unknown` marks missing age, with `waited_s=0` as a placeholder.
+GitHub still chooses the actual job at assignment. Use GitHub's timestamps
+joined to the assigned job for the created-to-started proxy. A warm hand-off
+uses the parked VM's existing reservation.
+
 ### Release first
 
 `[leases] slot_priority_release_first` (boolean, default `false`; env

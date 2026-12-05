@@ -177,7 +177,7 @@ tartci_assignment_v2_tier_demand(){
   [ -z "${EVENT_LOG:-}" ] || count_args+=(--event-log "$EVENT_LOG")
   # Slot priority reads the event class and age of what this scan counted.
   if [ "${ASSIGNMENT_MODE:-}" = event-class-v2 ] \
-     && declare -F tartci_slot_priority_enabled >/dev/null && tartci_slot_priority_enabled; then
+     && declare -F tartci_slot_priority_detail_enabled >/dev/null && tartci_slot_priority_detail_enabled; then
     count_args+=(--detail-file "$(tartci_slot_priority_detail_file "$tier_label")")
   fi
   while IFS= read -r workflow; do

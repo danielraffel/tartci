@@ -10,8 +10,8 @@
 # one poll instead of claiming.
 #
 # * off (the default): the mode is read once at startup (no per-poll process),
-#   no scan gets a --detail-file, no intent is written, and the loop takes
-#   exactly the first-come decisions it always did.
+#   no intent is written, and the loop takes its usual first-come decisions.
+#   Loop scans still collect the detail used by slot_granted.
 # * shadow: intents are recorded and every claim that ranking would have given
 #   to another lane logs `slot_priority_shadow` ("would have given slot to
 #   ..."); the lane still claims first-come.
@@ -42,6 +42,8 @@ SLOT_PRIORITY_LAST_TIER=0
 # boots is handed a job (tartci_slot_priority_short_outcome).
 SLOT_PRIORITY_SHORT_PENDING=""
 _tartci_slot_priority_mode=""
+_tartci_merge_group_slot_mode=off
+SLOT_PRIORITY_MIN_FREE=1
 case "${TARTCI_SLOT_PRIORITY_MAX_DEFER_SECS:-300}" in
   ''|*[!0-9]*) TARTCI_SLOT_PRIORITY_MAX_DEFER_SECS=300 ;;
 esac
@@ -60,6 +62,9 @@ tartci_slot_priority_load(){
       case "$_tartci_slot_priority_mode" in off|shadow|on) ;; *) _tartci_slot_priority_mode=off ;; esac
       ;;
   esac
+  _tartci_merge_group_slot_mode="$(tartci_profile_value merge_group_slot_priority 2>/dev/null)" \
+    || _tartci_merge_group_slot_mode=off
+  case "$_tartci_merge_group_slot_mode" in on|shadow) ;; *) _tartci_merge_group_slot_mode=off ;; esac
 }
 
 tartci_slot_priority_mode(){
@@ -69,7 +74,16 @@ tartci_slot_priority_mode(){
 
 tartci_slot_priority_enabled(){
   tartci_slot_priority_load
-  [ "$_tartci_slot_priority_mode" != off ]
+  [ "$_tartci_slot_priority_mode" != off ] || [ "$_tartci_merge_group_slot_mode" != off ]
+}
+
+tartci_merge_group_slot_priority_on(){
+  [ "$_tartci_merge_group_slot_mode" = on ]
+}
+
+# Record demand detail in loop mode even with ranking disabled, for grant events.
+tartci_slot_priority_detail_enabled(){
+  [ "${LOOP:-0}" = 1 ] || tartci_slot_priority_enabled
 }
 
 # Detail file for one demand class of this lane (`lane` for a single-label lane,
@@ -141,6 +155,7 @@ _tartci_slot_priority_decide(){
   detail_file="$(tartci_slot_priority_detail_file "$(tartci_slot_priority_key "$tier")")"
   python3 "$TARTCI_ROOT/scripts/slot_priority.py" decide \
     --lane "$(tartci_slot_priority_lane_id)" --repo "$REPO" --labels "$labels" \
+    --merge-group-mode "$_tartci_merge_group_slot_mode" \
     --free-slots "$free" --cores "$cores" ${mem_args[@]+"${mem_args[@]}"} \
     --priority "$priority" --pid "$$" --demand-file "$detail_file" \
     </dev/null 2>/dev/null || true
@@ -215,6 +230,20 @@ tartci_slot_priority_short_outcome(){
   return 0
 }
 
+# The cold slot has already been reserved and passed last-slot yield checks.
+tartci_slot_priority_granted(){
+  local labels="$1" tier="$2" detail fields args=()
+  detail="$(tartci_slot_priority_detail_file "$(tartci_slot_priority_key "$tier")")"
+  fields="$(python3 "$TARTCI_ROOT/scripts/slot_priority.py" grant \
+    --labels "$labels" --demand-file "$detail" </dev/null 2>/dev/null)" || fields=""
+  case "$fields" in
+    class=*) ;;
+    *) fields="class=other waited_s=0 wait_source=unknown job_id=unknown" ;;
+  esac
+  read -r -a args <<< "$fields"
+  event slot_granted "$fields" ${args[@]+"${args[@]}"} labels="$labels"
+}
+
 # tartci_slot_priority_gate <cap> <running> <selected_labels> <selected_tier>
 # Returns 0 to claim (first-come, ranked first, shadow, or any failure) and 75
 # when, in mode `on`, a lane ranked ahead can take the free slot. With every
@@ -222,7 +251,8 @@ tartci_slot_priority_short_outcome(){
 # finds the host full exactly as before).
 tartci_slot_priority_gate(){
   local cap="$1" running="$2" labels="$3" tier="${4:-0}" reserved held free
-  local line verdict now sp_fields=()
+  local line verdict now winner passed ahead sp_fields=()
+  SLOT_PRIORITY_MIN_FREE=1
   tartci_slot_priority_enabled || return 0
   case "$cap" in ''|*[!0-9]*) return 0 ;; esac
   case "$running" in ''|*[!0-9]*) return 0 ;; esac
@@ -245,7 +275,8 @@ tartci_slot_priority_gate(){
       tartci_slot_priority_short_event "$line" "$labels"
       now="$(date +%s)"
       [ "$SLOT_PRIORITY_DEFER_SINCE" -gt 0 ] || SLOT_PRIORITY_DEFER_SINCE="$now"
-      if [ $((now - SLOT_PRIORITY_DEFER_SINCE)) -ge "$TARTCI_SLOT_PRIORITY_MAX_DEFER_SECS" ]; then
+      if ! tartci_merge_group_slot_priority_on \
+         && [ $((now - SLOT_PRIORITY_DEFER_SINCE)) -ge "$TARTCI_SLOT_PRIORITY_MAX_DEFER_SECS" ]; then
         event slot_priority_defer_expired \
           "deferred $((now - SLOT_PRIORITY_DEFER_SINCE))s without the outranking lane taking the slot; claiming ${line#* }" \
           ${sp_fields[@]+"${sp_fields[@]}"} deferred_secs="$((now - SLOT_PRIORITY_DEFER_SINCE))"
@@ -258,6 +289,23 @@ tartci_slot_priority_gate(){
       ;;
     claim)
       SLOT_PRIORITY_DEFER_SINCE=0
+      if tartci_merge_group_slot_priority_on; then
+        ahead="$(tartci_slot_priority_token ahead "$line")"
+        case "$ahead" in
+          ''|*[!0-9]*) ;;
+          *)
+            # shellcheck disable=SC2034 # read by warm-vm.lib.sh and runner.sh
+            SLOT_PRIORITY_MIN_FREE=$((ahead + 1))
+            ;;
+        esac
+      fi
+      if [ "$_tartci_merge_group_slot_mode" = shadow ] &&
+         [[ " $line " == *" would_prioritize="* ]]; then
+        winner="$(tartci_slot_priority_token would_prioritize "$line")"
+        passed="$(tartci_slot_priority_token over_job "$line")"
+        event merge_group_slot_priority_shadow "would_prioritize $winner over $passed" \
+          would_prioritize="$winner" over_job="$passed" labels="$labels"
+      fi
       case " $line " in
         *" reason=shadow_would_defer "*)
           event slot_priority_shadow "would have given slot to $(tartci_slot_priority_token winner_lane "$line") ($(tartci_slot_priority_token winner_repo "$line") $(tartci_slot_priority_token winner_class "$line")); claiming first-come: ${line#* }" \
@@ -267,9 +315,15 @@ tartci_slot_priority_gate(){
       tartci_slot_priority_short_event "$line" "$labels"
       return 0
       ;;
-    *)
-      # `full`, or anything unexpected: no decision to act on.
+    full)
+      # If a reservation disappears after a full decision, re-rank next poll
+      # rather than letting this lane claim the newly available slot unranked.
+      if tartci_merge_group_slot_priority_on; then
+        # shellcheck disable=SC2034 # read by warm-vm.lib.sh and runner.sh
+        SLOT_PRIORITY_MIN_FREE=$((cap + 1))
+      fi
       return 0
       ;;
+    *) return 0 ;;
   esac
 }

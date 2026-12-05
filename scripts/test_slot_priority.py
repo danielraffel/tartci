@@ -35,6 +35,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -121,6 +122,119 @@ class Base(unittest.TestCase):
         body = (json.dumps(records, indent=2, sort_keys=True) + "\n").encode()
         (self.store / "leases.json").write_bytes(body)
         return body
+
+
+class MergeGroupSchedulerTests(Base):
+    def configure(self, mode: str, starvation: int | None = None) -> None:
+        bound = "" if starvation is None else f"merge_group_slot_starvation_secs = {starvation}\n"
+        self.profile.write_text(f'[scheduler]\nmerge_group_slot_priority = "{mode}"\n{bound}')
+
+    def poll(self, lane: str, cls: str, age: int, free: int, *, labels: str = "",
+             legacy: str = "off", job_id: int = 0) -> dict:
+        detail = self.root / f"{lane}.json"
+        queued = ago(age)
+        detail.write_text(json.dumps({
+            "schema": slot_demand.SCHEMA,
+            "written_at": ago(0),
+            "classes": {cls: {
+                "count": 1, "oldest_created_at": queued,
+                "oldest_jobs": [{"job_id": job_id, "created_at": queued}],
+            }},
+        }))
+        args = slot_priority.parse_args([
+            "decide", "--mode", legacy, "--store-dir", str(self.store), "--lane", lane,
+            "--demand-file", str(detail), "--labels", labels, "--free-slots", str(free),
+            "--pid", str(os.getpid()), "--cores", "1", "--capacity", "24",
+            "--reserved-gate-cores", "0", "--capacity-mem-mb", "0",
+        ])
+        with patch.dict(os.environ, self.env), \
+             patch.object(slot_priority.leases, "pid_start", return_value="test"):
+            result, rc = slot_priority.decide(args)
+        self.assertEqual(rc, 0)
+        return result
+
+    def test_first_free_slot_off_shadow_and_on(self) -> None:
+        for mode in ("off", "shadow", "on"):
+            with self.subTest(mode=mode):
+                self.configure(mode)
+                self.poll("pr", "pull_request", 1200, 0, job_id=11)
+                self.poll("mg", "other", 300, 0, labels="self-hosted,x-merge-group", job_id=22)
+                pr = self.poll("pr", "pull_request", 1200, 1, job_id=11)
+                if mode == "on":
+                    self.assertEqual(pr["decision"], "defer")
+                    self.assertEqual(pr["winner"]["job_id"], 22)
+                    self.assertEqual(self.poll("mg", "other", 300, 1,
+                                               labels="x-merge-group")["decision"], "claim")
+                else:
+                    self.assertEqual(pr["decision"], "claim")
+                    if mode == "shadow":
+                        self.assertIn("would_prioritize=22 over_job=11", slot_priority.line(pr))
+                    else:
+                        self.assertNotIn("merge_group_shadow", pr)
+
+    def test_shadow_preserves_existing_release_first_order(self) -> None:
+        self.configure("shadow")
+        self.env["TARTCI_SLOT_PRIORITY_RELEASE_FIRST"] = "1"
+        self.poll("release", "other", 900, 0, labels="pulp-release-tagged", legacy="on")
+        self.poll("mg", "merge_group", 120, 0, legacy="on", job_id=22)
+        release = self.poll("release", "other", 900, 1, labels="pulp-release-tagged",
+                            legacy="on", job_id=33)
+        self.assertEqual(release["decision"], "claim")
+        self.assertIn("would_prioritize=22 over_job=33", slot_priority.line(release))
+
+    def test_starved_pr_wins_even_against_older_merge_group(self) -> None:
+        self.configure("on")
+        self.poll("mg", "merge_group", 2100, 0)
+        self.assertEqual(self.poll("pr", "pull_request", 1801, 1)["decision"], "claim")
+        self.assertEqual(self.poll("mg", "merge_group", 2100, 1)["decision"], "defer")
+        self.configure("on", starvation=2400)
+        self.assertEqual(self.poll("pr", "pull_request", 1801, 1)["decision"], "defer")
+
+    def test_fifo_within_each_class(self) -> None:
+        self.configure("on")
+        self.poll("other-new", "other", 100, 0)
+        self.assertEqual(self.poll("pr-old", "pull_request", 200, 1)["decision"], "claim")
+        self.assertEqual(self.poll("other-new", "other", 100, 1)["decision"], "defer")
+        self.poll("mg-new", "merge_group", 10, 0)
+        self.assertEqual(self.poll("mg-old", "merge_group", 20, 1)["decision"], "claim")
+        self.assertEqual(self.poll("mg-new", "merge_group", 10, 1)["decision"], "defer")
+
+    def test_full_host_only_records_demand(self) -> None:
+        self.configure("on")
+        body = self.write_leases([{"id": "running", "lease_size_cores": 4}])
+        self.assertEqual(self.poll("mg", "merge_group", 120, 0)["decision"], "full")
+        self.assertEqual((self.store / "leases.json").read_bytes(), body)
+
+    def test_reservation_does_not_take_the_last_slot_from_an_outranking_lane(self) -> None:
+        cap = LIB.with_name("macos-vm-cap.lib.sh")
+        script = f"""
+set -euo pipefail
+export TARTCI_MACOS_LOCKDIR={str(self.root / 'lock')!r}
+export TARTCI_MACOS_RESV_DIR={str(self.root / 'reservations')!r}
+source {str(cap)!r}
+tartci_pid_token(){{ printf 'test'; }}
+running="$(tartci_claim_macos_slot 2 0)"
+[ -f "$running" ]
+[ -z "$(tartci_claim_macos_slot 2 0 2)" ]
+second="$(tartci_claim_macos_slot 2 0 1)"
+[ -f "$second" ]
+[ -z "$(tartci_claim_macos_slot 2 2 1)" ]
+[ -f "$running" ] && [ -f "$second" ]
+"""
+        proc = subprocess.run([BASH32, "-c", script], text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_grant_telemetry_uses_observed_job_age_and_class(self) -> None:
+        self.configure("on")
+        self.poll("pr", "pull_request", 120, 0, job_id=11)
+        proc = subprocess.run([
+            sys.executable, str(SLOT), "grant", "--demand-file", str(self.root / "pr.json"),
+        ], text=True, capture_output=True, check=True)
+        fields = dict(token.split("=", 1) for token in proc.stdout.split())
+        self.assertEqual(fields["class"], "pr")
+        self.assertEqual(fields["job_id"], "11")
+        self.assertEqual(fields["wait_source"], "queue")
+        self.assertGreaterEqual(int(fields["waited_s"]), 120)
 
 
 class PriorityOrderTests(Base):
@@ -604,6 +718,24 @@ class ProfileValidatorTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, pattern):
                         fleet.load(path)
 
+    def test_merge_group_scheduler_profile(self) -> None:
+        import testing_support
+        if not testing_support.HAVE_TOMLLIB:
+            self.skipTest(testing_support.REASON)
+        import macos_fleet_lanes as fleet
+        body = (ROOT / "profiles/m3-macos-fleet.toml").read_text()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "m3.toml"
+            for mode in ("off", "shadow", "on"):
+                path.write_text(f'{body}\n[scheduler]\nmerge_group_slot_priority = "{mode}"\n')
+                self.assertEqual(fleet.load(path)["scheduler"]["merge_group_slot_priority"], mode)
+            for field, value in (("merge_group_slot_priority", '"invalid"'),
+                                 ("merge_group_slot_starvation_secs", "0"),
+                                 ("merge_group_slot_starvation_secs", "true")):
+                path.write_text(f"{body}\n[scheduler]\n{field} = {value}\n")
+                with self.assertRaisesRegex(ValueError, field):
+                    fleet.load(path)
+
     def test_the_four_host_profiles_turn_it_on_and_no_other_does(self) -> None:
         hosts = {"m1", "m3", "m5", "m5studio"}
         seen = set()
@@ -916,15 +1048,30 @@ echo "rc=$rc"
         lanes = {row["lane"] for row in json.loads((self.store / "slot-intents.json").read_text())}
         self.assertNotIn("me-lane", lanes)
 
+    def test_shell_shadow_logs_and_keeps_claim_order(self) -> None:
+        rc, log = self.gate("off", preset=(
+            'tartci_profile_value(){ [ "$1" = merge_group_slot_priority ] && echo shadow; }\n'
+            '_tartci_slot_priority_decide(){ echo "claim would_prioritize=22 over_job=11"; }'))
+        self.assertEqual(rc, "rc=0")
+        self.assertIn("merge_group_slot_priority_shadow|would_prioritize 22 over 11", log)
+
+
+    def test_full_canary_decision_waits_to_rank_newly_freed_slots(self) -> None:
+        rc, _ = self.gate("off", running=2, preset=(
+            'tartci_profile_value(){ [ "$1" = merge_group_slot_priority ] && echo on; }\n'
+            '_tartci_slot_priority_decide(){ echo "full reason=no_free_slot"; }'),
+            tail='[ "$SLOT_PRIORITY_MIN_FREE" = 3 ]')
+        self.assertEqual(rc, "rc=0")
+
     def test_mode_is_read_once_even_when_callers_run_in_subshells(self) -> None:
         counter = self.root / "profile-reads"
         rc, _ = self.gate("", preset=(
-            f"tartci_profile_value(){{ echo x >> {str(counter)!r}; echo shadow; }}\n"
+            f"tartci_profile_value(){{ echo \"$1\" >> {str(counter)!r}; echo shadow; }}\n"
             "tartci_slot_priority_load\n"
             "for _ in 1 2 3; do x=\"$(tartci_slot_priority_enabled && echo y)\"; done\n"
             "[ \"$x\" = y ]"), rounds=3)
         self.assertEqual(rc, "rc=0")
-        self.assertEqual(counter.read_text().count("x"), 1)
+        self.assertEqual(counter.read_text().splitlines(), ["slot_priority", "merge_group_slot_priority"])
 
     def test_lease_wait_keeps_the_intent_fresh_and_never_fit_withdraws_it(self) -> None:
         self.outrank()

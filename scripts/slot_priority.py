@@ -319,6 +319,48 @@ def demand_from_detail(detail: Optional[Dict[str, Any]], promote_after: int, now
     return oldest[2], oldest[3]
 
 
+def demand_class(event_class: str, labels: Any) -> str:
+    if event_class == slot_demand.MERGE_GROUP or any(
+        label.strip().lower().endswith("-merge-group") for label in str(labels or "").split(",")
+    ):
+        return "mg"
+    if event_class == slot_demand.PULL_REQUEST or any(
+        label.strip().lower().endswith("-pr-head") for label in str(labels or "").split(",")
+    ):
+        return "pr"
+    return "other"
+
+
+def merge_group_key(intent: Dict[str, Any], now: float, starvation: int) -> Tuple[Any, ...]:
+    since = _epoch(intent.get("waiting_since")) or now
+    queued = _epoch(intent.get("queued_at")) or since
+    if demand_class(intent.get("event_class", UNKNOWN_CLASS), intent.get("labels")) == "mg":
+        rank = 1
+    else:
+        rank = 0 if now - queued >= starvation else 2
+    return rank, queued, since, str(intent.get("lane") or "")
+
+
+def queued_job_id(detail: Optional[Dict[str, Any]], event_class: str) -> Optional[int]:
+    jobs = ((detail or {}).get("classes") or {}).get(event_class, {}).get("oldest_jobs") or []
+    return jobs[0].get("job_id") if jobs else None
+
+
+def grant(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    now = slot_demand._utcnow().timestamp()
+    detail = slot_demand.read_detail(args.demand_file, DEFAULT_DETAIL_MAX_AGE_SECS)
+    event_class, queued_at = demand_from_detail(detail, 0, now)
+    queued = _epoch(queued_at)
+    return {
+        "decision": "granted",
+        "class": demand_class(event_class, args.labels),
+        "waited_s": max(0, int(now - queued)) if queued is not None else 0,
+        "wait_source": "unknown" if queued is None else
+        ("witness" if detail and detail.get("witness_only") else "queue"),
+        "job_id": queued_job_id(detail, event_class),
+    }, 0
+
+
 def effective_rank(cls: str, queued_epoch: Optional[float], promote_after: int,
                    now: float) -> int:
     rank = CLASS_RANK.get(cls, CLASS_RANK[slot_demand.PULL_REQUEST])
@@ -364,10 +406,13 @@ def rank_key(intent: Dict[str, Any], promote_after: int, now: float,
             str(intent.get("lane") or ""))
 
 
-def intent_summary(intent: Dict[str, Any], promote_after: int, now: float) -> Dict[str, Any]:
-    key = rank_key(intent, promote_after, now)
+def intent_summary(intent: Dict[str, Any], promote_after: int, now: float,
+                   starvation: Optional[int] = None) -> Dict[str, Any]:
+    key = (rank_key(intent, promote_after, now) if starvation is None
+           else merge_group_key(intent, now, starvation))
     return {
         "lane": intent.get("lane"),
+        "job_id": intent.get("job_id"),
         "repo": intent.get("repo"),
         "event_class": intent.get("event_class"),
         "effective_rank": key[0],
@@ -392,6 +437,7 @@ def ranked_ahead(
     waiters: Optional[List[Dict[str, Any]]] = None,
     view: str = PLAIN_VIEW,
     bound: Tuple[int, int] = (1, 600),
+    starvation: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Intents ranked strictly ahead of `me` that could take a slot now.
 
@@ -407,6 +453,8 @@ def ranked_ahead(
         if view != PLAIN_VIEW else frozenset()
 
     def key(row: Dict[str, Any]) -> Tuple[Any, ...]:
+        if starvation is not None:
+            return merge_group_key(row, now, starvation)
         return rank_key(row, promote_after, now, view, bound, suspended)
 
     my_key = key(me)
@@ -439,7 +487,12 @@ def ranked_ahead(
 
 def decide(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     mode = mode_setting(args.mode)
-    if mode == "off":
+    scheduler = host_profile.scheduler_settings()
+    merge_mode = args.merge_group_mode or scheduler["merge_group_slot_priority"]
+    starvation = scheduler["merge_group_slot_starvation_secs"]
+    active_starvation = starvation if merge_mode == "on" else None
+    legacy_ranking = merge_mode != "on" and mode != "off"
+    if mode == "off" and merge_mode == "off":
         return {"ok": True, "mode": "off", "decision": "claim", "reason": "slot_priority_off"}, 0
     store_dir = pathlib.Path(args.store_dir).expanduser()
     cfg = leases.capacity_config(args)
@@ -449,6 +502,7 @@ def decide(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     nowdt = slot_demand._utcnow()
     now = nowdt.timestamp()
     witness_only = False
+    job_id = None
     short_mode = short_mode_setting(args.short_job_first)
     bound = short_bound_settings(args.short_max_passes, args.short_max_pass_secs)
     short: Optional[Dict[str, Any]] = None
@@ -461,6 +515,7 @@ def decide(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         detail = slot_demand.read_detail(args.demand_file or "", args.detail_max_age_secs)
         event_class, queued_at = demand_from_detail(detail, promote_after, now)
         witness_only = bool(detail and detail.get("witness_only"))
+        job_id = queued_job_id(detail, event_class)
         short = short_from_detail(detail, event_class)
     if short_mode == "off":
         short = None
@@ -492,6 +547,7 @@ def decide(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             "labels": args.labels,
             "event_class": event_class,
             "queued_at": queued_at,
+            "job_id": job_id,
             "queued_at_lower_bound": witness_only,
             "lease_size_cores": cores,
             "lease_size_mem_mb": mem,
@@ -518,8 +574,8 @@ def decide(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         write_intents(store_dir, kept)
         result: Dict[str, Any] = {
             "ok": True,
-            "mode": mode,
-            "self": intent_summary(me, promote_after, now),
+            "mode": "on" if merge_mode == "on" else mode,
+            "self": intent_summary(me, promote_after, now, active_starvation),
             "free_slots": int(args.free_slots),
             "problems": sorted(set(problems)),
         }
@@ -531,10 +587,21 @@ def decide(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         if cfg.get("rank_vm_waiters"):
             loaded, _ = leases.load_waiters(store_dir)
             waiters, _ = leases.live_waiters(loaded, int(cfg["waiter_fresh_secs"]))
-        ahead = ranked_ahead(cfg, records, kept, me, promote_after, now, waiters,
-                             ON_VIEW, bound)
         free = int(args.free_slots)
-        if short_boosted(me, ON_VIEW) and len(ahead) < free:
+        ahead = []
+        if merge_mode == "on":
+            ahead = ranked_ahead(cfg, records, kept, me, promote_after, now, waiters,
+                                 starvation=starvation)
+        elif legacy_ranking:
+            ahead = ranked_ahead(cfg, records, kept, me, promote_after, now, waiters,
+                                 ON_VIEW, bound)
+        if merge_mode == "shadow" and (mode != "on" or len(ahead) < free):
+            would = ranked_ahead(cfg, records, kept, me, promote_after, now, waiters,
+                                 starvation=starvation)
+            if len(would) >= free:
+                result["merge_group_shadow"] = intent_summary(
+                    would[free - 1], promote_after, now, starvation)
+        if legacy_ranking and short_boosted(me, ON_VIEW) and len(ahead) < free:
             # Count a pass on every lane the plain order would have served first.
             plain = ranked_ahead(cfg, records, kept, me, promote_after, now, waiters)
             if len(plain) >= free:
@@ -547,7 +614,8 @@ def decide(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 write_intents(store_dir, kept)
                 result["short_first"] = "boosted"
                 result["short_passed"] = sorted(passed)
-        elif short_boosted(me, SHADOW_VIEW) and not short_boosted(me, ON_VIEW) \
+        elif legacy_ranking and short_boosted(me, SHADOW_VIEW) \
+                and not short_boosted(me, ON_VIEW) \
                 and len(ahead) >= free:
             would = ranked_ahead(cfg, records, kept, me, promote_after, now, waiters,
                                  SHADOW_VIEW, bound)
@@ -556,13 +624,13 @@ def decide(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 result["short_passed"] = sorted(
                     {str(row.get("lane")) for row in ahead}
                     - {str(row.get("lane")) for row in would})
-    result["ahead"] = [intent_summary(row, promote_after, now) for row in ahead]
+    result["ahead"] = [intent_summary(row, promote_after, now, active_starvation) for row in ahead]
     if len(ahead) < int(args.free_slots):
         result.update(decision="claim", reason="ranked_first")
         return result, 0
-    winner = intent_summary(ahead[0], promote_after, now)
+    winner = intent_summary(ahead[0], promote_after, now, active_starvation)
     result["winner"] = winner
-    if mode == "shadow":
+    if result["mode"] == "shadow":
         result.update(decision="claim", reason="shadow_would_defer", shadow_winner=winner)
         return result, 0
     result.update(decision="defer", reason="outranked")
@@ -596,10 +664,16 @@ def status(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     live, _ = live_intents(intents, fresh)
     bound = short_bound_settings(args.short_max_passes, args.short_max_pass_secs)
     suspended = suspended_ranks(live, promote_after, now, bound)
-    ordered = sorted(live, key=lambda r: rank_key(r, promote_after, now, ON_VIEW, bound,
-                                                  suspended))
-    return {"ok": True, "mode": mode_setting(args.mode),
-            "intents": [intent_summary(row, promote_after, now) for row in ordered],
+    scheduler = host_profile.scheduler_settings()
+    merge_mode = scheduler["merge_group_slot_priority"]
+    starvation = scheduler["merge_group_slot_starvation_secs"] if merge_mode == "on" else None
+    if starvation is None:
+        ordered = sorted(live, key=lambda r: rank_key(r, promote_after, now, ON_VIEW,
+                                                      bound, suspended))
+    else:
+        ordered = sorted(live, key=lambda r: merge_group_key(r, now, starvation))
+    return {"ok": True, "mode": mode_setting(args.mode), "merge_group_slot_priority": merge_mode,
+            "intents": [intent_summary(row, promote_after, now, starvation) for row in ordered],
             "problems": sorted(set(problems))}, 0
 
 
@@ -609,6 +683,9 @@ def line(result: Dict[str, Any]) -> str:
         text = "unknown" if value in (None, "") else str(value)
         return text.replace(" ", "_")
 
+    if result.get("decision") == "granted":
+        return " ".join(f"{key}={v(result[key])}" for key in
+                        ("class", "waited_s", "wait_source", "job_id"))
     parts = [v(result.get("decision", "claim")), f"mode={v(result.get('mode'))}",
              f"reason={v(result.get('reason'))}"]
     me = result.get("self") or {}
@@ -622,6 +699,10 @@ def line(result: Dict[str, Any]) -> str:
                   f"short_run_id={v(job.get('run_id'))}",
                   f"short_queued_at={v(me.get('short_queued_at'))}",
                   f"short_passed={v(','.join(result.get('short_passed') or []))}"]
+    shadow = result.get("merge_group_shadow")
+    if shadow:
+        parts += [f"would_prioritize={v(shadow.get('job_id') or shadow.get('lane'))}",
+                  f"over_job={v(me.get('job_id') or me.get('lane'))}"]
     winner = result.get("winner") or {}
     if winner:
         parts += [f"winner_lane={v(winner.get('lane'))}", f"winner_repo={v(winner.get('repo'))}",
@@ -652,6 +733,7 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
 
     d = sub.add_parser("decide", help="record this lane's intent and say whether it may claim")
     common(d)
+    d.add_argument("--merge-group-mode", choices=MODES)
     d.add_argument("--lane", required=True)
     d.add_argument("--repo", default="")
     d.add_argument("--labels", default="")
@@ -671,6 +753,11 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     d.add_argument("--short-job-first", choices=MODES)
     d.add_argument("--short-queued-at", default="")
 
+    g = sub.add_parser("grant", help="describe the queued demand behind a slot grant")
+    g.add_argument("--labels", default="")
+    g.add_argument("--demand-file", default="")
+    g.set_defaults(json=False)
+
     w = sub.add_parser("withdraw", help="remove this lane's intent")
     common(w)
     w.add_argument("--lane", required=True)
@@ -685,6 +772,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         if args.command == "decide":
             result, rc = decide(args)
+        elif args.command == "grant":
+            result, rc = grant(args)
         elif args.command == "withdraw":
             result, rc = withdraw(args)
         else:

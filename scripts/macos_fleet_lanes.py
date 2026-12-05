@@ -63,7 +63,7 @@ TOP_KEYS = {
     "launch_helper", "worktree_cleanup", "lane", "build_disagreement",
     "reclaim", "leases", "guest_network", "schedule_backstop", "support_agents",
     "reuse_canary", "debug_hold", "launchd_watchdog", "mise", "rustup",
-    "linux_lane",
+    "linux_lane", "scheduler",
 }
 # Opt-in lease-store policy read by scripts/leases.py through host_profile.py.
 LEASES_KEYS = {
@@ -945,6 +945,18 @@ def load(path: Path) -> dict:
     problems = support_agents.validate(data)
     if problems:
         fail("; ".join(problems))
+    scheduler = data.get("scheduler")
+    if scheduler is not None:
+        if not isinstance(scheduler, dict):
+            fail("scheduler must be a table")
+        unknown = set(scheduler) - {"merge_group_slot_priority", "merge_group_slot_starvation_secs"}
+        if unknown:
+            fail(f"unknown scheduler keys: {sorted(unknown)}")
+        if scheduler.get("merge_group_slot_priority", "off") not in ("off", "shadow", "on"):
+            fail('scheduler.merge_group_slot_priority must be "off", "shadow" or "on"')
+        starvation = scheduler.get("merge_group_slot_starvation_secs", 1800)
+        if type(starvation) is not int or starvation <= 0:
+            fail("scheduler.merge_group_slot_starvation_secs must be a positive integer")
     lease_policy = data.get("leases")
     if lease_policy is not None:
         if not isinstance(lease_policy, dict):

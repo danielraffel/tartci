@@ -119,10 +119,12 @@ tartci_unlock(){ rm -rf "$TARTCI_MACOS_LOCKDIR" 2>/dev/null || true; }
 # The running count comes from the optional second argument (the caller's
 # inventory reading, taken before the lock so a slow `tart list` never holds the
 # host-wide mutex), else from `running_macos_vms` (runner.sh provides it).
+# The optional third argument is the number of slots this claim needs free:
+# one for itself plus any intents ranked above it before entering the lock.
 # Refuse an unreadable inventory. Reservations track our claims, but cannot
 # establish that Tart or the volume is healthy enough to start another clone.
 tartci_claim_macos_slot(){
-  local cap="$1" running="${2:-}" reserv resv locked=0
+  local cap="$1" running="${2:-}" min_free="${3:-1}" reserv resv locked=0
   mkdir -p "$TARTCI_MACOS_RESV_DIR" 2>/dev/null || true
   if [ -z "$running" ]; then
     if command -v running_macos_vms >/dev/null 2>&1; then running="$(running_macos_vms)"; else running=unknown; fi
@@ -131,7 +133,7 @@ tartci_claim_macos_slot(){
   tartci_lock && locked=1
   reserv="$(tartci_active_reservations)"
   [ "${reserv:-0}" -gt "${running:-0}" ] && running="$reserv"
-  if [ "${running:-0}" -lt "$cap" ]; then
+  if [ $((cap - running)) -ge "$min_free" ]; then
     # Stamp the OWNING supervisor PID ($$ is the parent shell even inside this
     # command-substitution subshell) so a dead owner's slot can be reclaimed.
     resv="$(mktemp "$TARTCI_MACOS_RESV_DIR/resv.XXXXXX" 2>/dev/null)"

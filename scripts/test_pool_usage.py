@@ -322,10 +322,11 @@ class ReadingAndPeers(unittest.TestCase):
 class Wiring(unittest.TestCase):
     def test_the_waiting_branch_samples_demand_it_did_not_place(self) -> None:
         src = (ROOT / "providers" / "tart-macos" / "runner.sh").read_text()
-        branch = src[src.index("tartci_warm_note_demand slot_full"):]
+        branch = src[src.index("wait_reason=slot_full"):]
         branch = branch[:branch.index("\n      fi")]
         self.assertRegex(branch, r'event demand_waiting "[^"]*" \\\n\s+queued="\$q" running="\$r" '
-                                 r'cap="\$cap" poll="\$POLL" reason=slot_full')
+                                 r'cap="\$cap" poll="\$POLL" reason="\$wait_reason"')
+        self.assertIn("wait_reason=slot_priority", branch)
         # The sample carries the reservations the claim counted, and the log
         # line says so, so a reader can tell a booting sibling from a free slot.
         self.assertIn('reserved="$reserved"', branch)

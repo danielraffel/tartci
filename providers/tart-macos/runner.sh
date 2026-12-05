@@ -1355,7 +1355,7 @@ queued_work(){
   fi
   # Slot priority reads the event class and age of what this scan counted.
   local detail_args=()
-  if declare -F tartci_slot_priority_enabled >/dev/null && tartci_slot_priority_enabled; then
+  if declare -F tartci_slot_priority_detail_enabled >/dev/null && tartci_slot_priority_detail_enabled; then
     detail_args=(--detail-file "$(tartci_slot_priority_detail_file lane)")
   fi
   run_scan_capture python3 "$TARTCI_ROOT/scripts/queue_scan.py" \
@@ -1433,8 +1433,8 @@ tier_queued_work(){
     scan_cmd+=(--priority-run "$SCAN_PRIORITY_RUN")
   fi
   if [ "$ASSIGNMENT_MODE" != event-class-v2 ] \
-     && declare -F tartci_slot_priority_enabled >/dev/null \
-     && tartci_slot_priority_enabled; then
+     && declare -F tartci_slot_priority_detail_enabled >/dev/null \
+     && tartci_slot_priority_detail_enabled; then
     scan_cmd+=(--detail-file "$(tartci_slot_priority_detail_file "$tier_labels")")
   fi
   run_scan_capture ${scan_cmd[@]+"${scan_cmd[@]}"} --match-labels 1
@@ -4190,6 +4190,7 @@ if [ "$LOOP" = 1 ]; then
     # now. Off, the gate returns at once and sp stays 0; shadow only logs.
     # A parked warm VM already holds its slot, so it is never ranked.
     sp=0
+    SLOT_PRIORITY_MIN_FREE=1
     if [ "${q:-0}" -gt 0 ] && { [ "${p:-0}" -eq 0 ] || [ "${yb:-0}" -gt 0 ]; } \
        && [ "${hh:-0}" -eq 0 ] && [ "$ws" -eq 0 ] && [ -z "$WARM_VM" ]; then
       tartci_slot_priority_gate "$cap" "$r" "$selected_labels" "$selected_tier" || sp=1
@@ -4198,8 +4199,11 @@ if [ "$LOOP" = 1 ]; then
     # fresh read for the repository's queued merge-group runs and, when one is
     # queued, yields and holds the free slot for a grace period. Unset, the gate
     # returns at once and nothing is read. The merge-group tier releases a hold.
+    # The canary ranker replaces both PR-specific holds on this host so they
+    # cannot pass over a job the ranker just promoted at the starvation bound.
     pc=0
-    if [ "$sp" -eq 0 ] && [ "${q:-0}" -gt 0 ] && { [ "${p:-0}" -eq 0 ] || [ "${yb:-0}" -gt 0 ]; } \
+    if ! tartci_merge_group_slot_priority_on \
+       && [ "$sp" -eq 0 ] && [ "${q:-0}" -gt 0 ] && { [ "${p:-0}" -eq 0 ] || [ "${yb:-0}" -gt 0 ]; } \
        && [ "${hh:-0}" -eq 0 ] && [ "$ws" -eq 0 ] && [ -z "$WARM_VM" ]; then
       tartci_pr_class_yield_gate "$selected_labels" "$selected_tier" "$cap" "$r" || pc=1
     fi
@@ -4208,7 +4212,8 @@ if [ "$LOOP" = 1 ]; then
     # repository has none of merge-group or release class. Unset, or any
     # unknown, claims as before. No GitHub call.
     ph=0
-    if [ "$sp" -eq 0 ] && [ "$pc" -eq 0 ] && [ "${q:-0}" -gt 0 ] \
+    if ! tartci_merge_group_slot_priority_on \
+       && [ "$sp" -eq 0 ] && [ "$pc" -eq 0 ] && [ "${q:-0}" -gt 0 ] \
        && { [ "${p:-0}" -eq 0 ] || [ "${yb:-0}" -gt 0 ]; } \
        && [ "${hh:-0}" -eq 0 ] && [ "$ws" -eq 0 ] && [ -z "$WARM_VM" ]; then
       tartci_pr_head_yield_gate "$selected_labels" || ph=1
@@ -4236,6 +4241,7 @@ if [ "$LOOP" = 1 ]; then
         sleep "$POLL"
         continue
       fi
+      [ -n "$WARM_VM" ] || tartci_slot_priority_granted "$selected_labels" "$selected_tier"
       i=$((i+1)); note "[$i] queued=$q running_macos_vms=$r/$cap priority_demand=$p yield_bound=$yb workflow_tier=$selected_tier labels=$selected_labels host_health_yield=$hh → booting ephemeral VM"
       run_rc=0
       CURRENT_SELECTED_QUEUED="$q"
@@ -4424,13 +4430,18 @@ if [ "$LOOP" = 1 ]; then
       else
         # Demand this lane could not place (no VM slot): a parked warm VM on
         # this host, if any, yields to it.
-        tartci_warm_note_demand slot_full
+        wait_reason=slot_full
+        if [ "$SLOT_PRIORITY_MIN_FREE" -gt 1 ] && [ "$r" -lt "$cap" ] \
+           && [ "${reserved:-0}" -lt "$cap" ]; then
+          wait_reason=slot_priority
+        fi
+        [ "$wait_reason" != slot_full ] || tartci_warm_note_demand slot_full
         # Observability only, one sample per poll: matching demand this lane
         # saw and did not place. `tartci pool status --usage` turns these into
         # demand-waiting time and splits it by whether a VM slot was free
         # (running < cap means a reservation, not a guest, held the slot).
-        event demand_waiting "queued=$q running=$r/$cap reserved=$reserved reason=slot_full" \
-          queued="$q" running="$r" cap="$cap" poll="$POLL" reason=slot_full reserved="$reserved"
+        event demand_waiting "queued=$q running=$r/$cap reserved=$reserved reason=$wait_reason" \
+          queued="$q" running="$r" cap="$cap" poll="$POLL" reason="$wait_reason" reserved="$reserved"
       fi
       if [ -n "$WARM_VM" ]; then
         heartbeat warm-parked
