@@ -14,14 +14,18 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
+_LOCAL_HELPERS = Path(__file__).resolve().parent
+_CHECKOUT_HELPERS = Path(__file__).resolve().parents[2] / "scripts"
+sys.path.insert(0, str(_LOCAL_HELPERS if (_LOCAL_HELPERS / "git_object_id.py").is_file()
+                      else _CHECKOUT_HELPERS))
+from git_object_id import is_full_object_id
 import re
 import subprocess
-import sys
 from typing import Any
 
 
-HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 PLATFORM_KEYS = {
     "darwin-arm64": "mac-arm64",
@@ -82,10 +86,13 @@ def dependency(manifest: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 def require_hex(value: object, length: int, label: str) -> str:
-    pattern = HEX40 if length == 40 else HEX64
-    text = str(value or "")
-    if pattern.fullmatch(text) is None:
-        fail(f"{label} is not an exact {length}-hex identity")
+    if not isinstance(value, str):
+        fail(f"{label} must be a string Git object ID or lowercase SHA-256 digest")
+    text = value
+    valid = is_full_object_id(text) if length == 40 else HEX64.fullmatch(text) is not None
+    if not valid:
+        expected = "Git object ID (40 or 64 lowercase hex)" if length == 40 else f"exact {length}-hex identity"
+        fail(f"{label} is not an exact {expected}")
     return text
 
 

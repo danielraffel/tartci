@@ -3,6 +3,9 @@
 from __future__ import annotations
 import argparse, datetime as dt, fcntl, json, os, pwd, re, shutil, signal, stat, subprocess, tempfile, time
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from git_object_id import is_full_object_id
 
 SCHEMA = 1
 GIT="/usr/bin/git"; DU="/usr/bin/du"; LSOF="/usr/sbin/lsof"
@@ -37,7 +40,7 @@ def parse_worktrees(raw: bytes):
 def inventory(primary:Path,timeout:int=30):
     result=run(["git","-C",str(primary),"worktree","list","--porcelain","-z"],timeout=timeout)
     rows=parse_worktrees(result.stdout.encode())
-    if any(not isinstance(row.get("worktree"),str) or not re.fullmatch(r"[0-9a-f]{40}",str(row.get("HEAD",""))) for row in rows): raise Stop("worktree inventory is ambiguous")
+    if any(not isinstance(row.get("worktree"),str) or not is_full_object_id(row.get("HEAD")) for row in rows): raise Stop("worktree inventory is ambiguous")
     if len({row["worktree"] for row in rows})!=len(rows): raise Stop("worktree inventory contains duplicate paths")
     return rows
 
@@ -104,7 +107,7 @@ def fresh_main(primary:Path,repo:str,ref:str,timeout:int):
         run(["git","-C",str(primary),"fetch","--no-tags","--force",f"https://github.com/{repo}.git",f"refs/heads/{ref.removeprefix('origin/')}:"+fetched],timeout=timeout)
         sha=run(["git","-C",str(primary),"rev-parse",fetched],timeout=timeout).stdout.strip()
     finally: run(["git","-C",str(primary),"update-ref","-d",fetched],check=False)
-    if not re.fullmatch(r"[0-9a-f]{40}",sha): raise Stop("fresh fetched main identity is malformed")
+    if not is_full_object_id(sha): raise Stop("fresh fetched main identity is malformed")
     return sha
 
 def observations(prefix:Path,timeout:int):

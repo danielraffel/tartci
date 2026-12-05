@@ -13,11 +13,15 @@ of every file, so the pinned commit is proved by the files themselves.
 from __future__ import annotations
 
 import os
-import re
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from git_object_id import is_full_object_id
 
 try:
     import tomllib
@@ -29,7 +33,6 @@ PROFILE_GLOB = "*-macos-fleet.toml"
 MARKER = ".tartci-fleet-source.json"
 MARKER_SCHEMA = "tartci.fleet-source/v1"
 PUBLISHED_SUPPLY = "fleet/advertised-labels.json"
-COMMIT = re.compile(r"^[0-9a-f]{40}$")
 REPOSITORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 # An SSH destination a peer is dialled by: a Host alias or user@host. The same
 # pattern macos_fleet_lanes enforces on a profile's host.ssh. A published
@@ -112,9 +115,12 @@ def _update_digest(digest: hashlib._Hash, path: Path, root: Path) -> None:
     digest.update(content)
 
 
-def blob_sha(data: bytes) -> str:
-    """The git blob id of data, as the GitHub tree API reports it."""
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+def blob_sha(data: bytes, object_format: str = "sha1") -> str:
+    """The Git blob id of data, preserving SHA-1 marker compatibility."""
+    if object_format not in ("sha1", "sha256"):
+        raise ValueError(f"unsupported Git object format: {object_format}")
+    digest = hashlib.sha1 if object_format == "sha1" else hashlib.sha256
+    return digest(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def source_files(root: Path) -> list[str]:
@@ -264,10 +270,10 @@ def resolve(default_root: Path, *, allow_environment: bool = True) -> FleetSourc
                     f"for {str(row.get('host_id'))[:64]!r}"
                 )
         configured_commit = os.environ.get("TARTCI_FLEET_SOURCE_COMMIT", "").strip()
-        if not COMMIT.fullmatch(configured_commit):
+        if not is_full_object_id(configured_commit):
             raise ValueError(
                 "configured fleet source requires TARTCI_FLEET_SOURCE_COMMIT "
-                "to be a 40-character commit"
+                "to be a full object ID"
             )
         configured_repo = os.environ.get("TARTCI_FLEET_SOURCE_REPOSITORY", "").strip()
         if not configured_repo:

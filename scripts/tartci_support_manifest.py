@@ -15,10 +15,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from git_object_id import is_full_object_id
 
 
 SCHEMA = 2
-COMMIT = re.compile(r"^[0-9a-f]{40}$")
 GITHUB_REPOSITORY = re.compile(
     r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
     r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?$"
@@ -105,8 +106,8 @@ def repository_key(root: Path) -> str:
 def build(root: Path) -> dict[str, object]:
     root = root.resolve()
     commit = _git(root, "rev-parse", "HEAD").strip()
-    if not COMMIT.fullmatch(commit):
-        fail("support source commit must be an exact lowercase 40-hex commit")
+    if not is_full_object_id(commit):
+        fail("support source commit must be an exact lowercase full object ID")
     tree_modes: dict[str, int] = {}
     tree = _git(
         root, "ls-tree", "-r", "-z", "HEAD", "--",
@@ -181,8 +182,8 @@ def load(path: Path) -> dict[str, object]:
         str(manifest.get("repository", "")),
     ):
         fail("support manifest repository must be a canonical GitHub repository key")
-    if not COMMIT.fullmatch(str(manifest.get("source_commit", ""))):
-        fail("support manifest source_commit must be lowercase 40-hex")
+    if not is_full_object_id(manifest.get("source_commit")):
+        fail("support manifest source_commit must be lowercase full object ID")
     members = manifest.get("members")
     if not isinstance(members, list) or not members:
         fail("support manifest members must be a non-empty array")

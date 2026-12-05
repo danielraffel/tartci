@@ -58,11 +58,18 @@ class FakeRepository:
         self.off_main: set[str] = set()    # commits held, but not on main
         self.compare_fails = False         # the compare read itself fails
 
+    @property
+    def object_format(self) -> str:
+        return "sha256" if len(self.commit) == 64 else "sha1"
+
+    def blob_id(self, data: bytes) -> str:
+        return fleet_source.blob_sha(data, self.object_format)
+
     def entries(self) -> list[dict]:
         out = [{"path": "README.md", "type": "blob",
-                "sha": fleet_source.blob_sha(b"not part of the source\n")},
+                "sha": self.blob_id(b"not part of the source\n")},
                {"path": "profiles", "type": "tree", "sha": "e" * 40}]
-        out += [{"path": path, "type": "blob", "sha": fleet_source.blob_sha(data)}
+        out += [{"path": path, "type": "blob", "sha": self.blob_id(data)}
                 for path, data in sorted(self.files.items())]
         return out + self.extra
 
@@ -74,7 +81,7 @@ class FakeRepository:
         if path in (f"{base}/commits/main", f"{base}/commits/{self.commit}"):
             return 0, json.dumps({"sha": self.commit,
                                   "commit": {"tree": {"sha": self.tree}}}), ""
-        compare = re.fullmatch(re.escape(base) + r"/compare/([0-9a-f]{40})\.\.\.main\?per_page=1",
+        compare = re.fullmatch(re.escape(base) + r"/compare/([0-9a-f]{40}|[0-9a-f]{64})\.\.\.main\?per_page=1",
                                path)
         if compare:
             asked = compare.group(1)
@@ -93,7 +100,7 @@ class FakeRepository:
         if path == f"{base}/git/trees/{self.tree}?recursive=1":
             return 0, json.dumps({"tree": self.entries(), "truncated": self.truncated}), ""
         for item, data in self.files.items():
-            if path == f"{base}/git/blobs/{fleet_source.blob_sha(data)}":
+            if path == f"{base}/git/blobs/{self.blob_id(data)}":
                 served = data + b"tampered\n" if item in self.corrupt else data
                 return 0, json.dumps({"encoding": "base64",
                                       "content": base64.b64encode(served).decode()}), ""
@@ -174,6 +181,21 @@ class ExportTests(unittest.TestCase):
         source = fleet_source.resolve(Path("/public"))
         self.assertEqual(root.resolve(), source.root)
         self.assertEqual(COMMIT, source.source_commit)
+
+    def test_sha256_source_export_verifies_sha256_blob_ids(self) -> None:
+        repo = FakeRepository(source_files(PROFILES), commit="c" * 64, tree="d" * 64)
+        commit, tree = sync.head(repo, PRIVATE)
+        root = sync.export(repo, PRIVATE, commit, tree, self.store)
+        self.assertEqual(self.store / ("c" * 64), root)
+        self.assertEqual(sorted(repo.files), fleet_source.source_files(root))
+
+    def test_sha256_source_export_rejects_mismatched_blob_bytes(self) -> None:
+        repo = FakeRepository(source_files(PROFILES), commit="c" * 64, tree="d" * 64)
+        repo.corrupt.add("profiles/canary-macos-fleet.toml")
+        commit, tree = sync.head(repo, PRIVATE)
+        with self.assertRaisesRegex(sync.SyncError, "does not match blob"):
+            sync.export(repo, PRIVATE, commit, tree, self.store)
+        self.assertFalse((self.store / ("c" * 64)).exists())
 
     def test_export_is_read_only(self) -> None:
         root = self.export()

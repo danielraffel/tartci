@@ -320,6 +320,18 @@ exit 0
         ):
             self.assertIn(expected, source)
 
+    def test_guest_verifier_deploys_its_object_id_helper(self) -> None:
+        result = self.run_bake()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        verifier = next(i for i, call in enumerate(calls)
+                        if ".local/lib/tartci/pulp-render-generation.py" in call)
+        helper = next(i for i, call in enumerate(calls)
+                      if ".local/lib/tartci/git_object_id.py" in call)
+        bake = next(i for i, call in enumerate(calls) if "PULP_REPOSITORY=" in call)
+        self.assertLess(verifier, helper)
+        self.assertLess(helper, bake)
+
     def test_identity_scrub_failure_leaves_only_candidate_receipt(self) -> None:
         result = self.run_bake(env_changes={"TARTCI_TEST_CLEANUP_FAIL": "1"})
         self.assertNotEqual(result.returncode, 0)

@@ -6,11 +6,12 @@ import argparse
 import datetime as dt
 import json
 import re
-import sys
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from git_object_id import is_full_object_id
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
-HEX40 = re.compile(r"^[0-9a-f]{40}$")
 REQUIRED = {
     "schema",
     "manifest_sha256",
@@ -29,7 +30,7 @@ def load(path: Path) -> dict:
     for key in ("manifest_sha256", "image_digest"):
         if not HEX64.fullmatch(str(value[key])):
             raise ValueError(f"receipt {key} must be lowercase SHA-256")
-    if not HEX40.fullmatch(str(value["source_commit"])):
+    if not is_full_object_id(value["source_commit"]):
         raise ValueError("receipt source_commit must be lowercase Git SHA")
     if not isinstance(value["provider_digests"], dict) or not value["provider_digests"]:
         raise ValueError("receipt provider_digests must be non-empty")

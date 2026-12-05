@@ -33,10 +33,14 @@ import argparse
 import datetime as dt
 import json
 import os
-import re
-import time
 from pathlib import Path
+import re
+import sys
+import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from git_object_id import full_object_id_pattern
 
 import gate_job_demand as demand
 import host_off
@@ -114,7 +118,7 @@ def _head(row: dict) -> str:
     value = _value(row, "pr_head", "head_sha", "head", "sha")
     if value:
         return str(value)
-    found = re.search(r"(?:head|sha|commit)[=: ]+([0-9a-f]{7,40})", _detail(row), re.I)
+    found = re.search(r"(?:head|sha|commit)[=: ]+(" + full_object_id_pattern(abbreviated=True) + r")", _detail(row), re.I)
     return found.group(1) if found else ""
 
 

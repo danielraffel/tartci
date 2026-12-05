@@ -5,12 +5,11 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import re
 import sys
 import tomllib
 
-
-HEX40 = re.compile(r"[0-9a-f]{40}")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from git_object_id import is_full_object_id
 
 
 def resolve(
@@ -30,8 +29,8 @@ def resolve(
         character in repository for character in "\r\n"
     ):
         raise ValueError("source.repository must be one non-empty line")
-    if not isinstance(commit, str) or HEX40.fullmatch(commit) is None:
-        raise ValueError("source.commit must be immutable lowercase 40-hex")
+    if not is_full_object_id(commit):
+        raise ValueError("source.commit must be immutable lowercase Git object ID")
     if dependency_manifest != "tools/deps/manifest.json":
         raise ValueError(
             "source.manifest must be canonical tools/deps/manifest.json; "

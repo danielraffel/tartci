@@ -11,10 +11,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MANIFEST="$ROOT/manifests/pulp.linux.toml"
 RENDER_VERIFIER="$ROOT/providers/common/pulp-render-generation.py"
+OBJECT_ID_HELPER="$ROOT/scripts/git_object_id.py"
 SOURCE_PIN_RESOLVER="$ROOT/providers/common/pulp-source-pin.py"
 # The resolver imports tomllib; an operator ssh shell may resolve python3 to 3.9.
 # shellcheck source=../common/toml-python.lib.sh
 . "$ROOT/providers/common/toml-python.lib.sh"
+# shellcheck source=../common/object-id.lib.sh
+. "$ROOT/providers/common/object-id.lib.sh"
 BINDING_COMMAND="$ROOT/providers/common/pulp-vmid-binding-command.py"
 QM_BIN="${TARTCI_QM_BIN:-qm}"
 PVESH_BIN="${TARTCI_PVESH_BIN:-pvesh}"
@@ -72,7 +75,7 @@ done
 NAME="${NAME:-pulp-linux-golden-m153-$NEW_VMID}"
 [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ ]] || die "--name contains unsupported characters"
 
-for path in "$MANIFEST" "$SOURCE_PIN_RESOLVER" "$BINDING_COMMAND" "$RENDER_VERIFIER"; do
+for path in "$MANIFEST" "$SOURCE_PIN_RESOLVER" "$BINDING_COMMAND" "$RENDER_VERIFIER" "$OBJECT_ID_HELPER"; do
   [ -f "$path" ] || die "required versioned input missing: $path"
 done
 command -v "$QM_BIN" >/dev/null 2>&1 || die "qm not found: $QM_BIN"
@@ -87,7 +90,7 @@ source_identity="$(tartci_toml_python "$SOURCE_PIN_RESOLVER" "$MANIFEST" \
   || die "could not resolve immutable Pulp source from $MANIFEST"
 PULP_REPOSITORY="${source_identity%%$'\n'*}"
 PULP_SHA="${source_identity#*$'\n'}"
-[ -n "$PULP_REPOSITORY" ] && [[ "$PULP_SHA" =~ ^[0-9a-f]{40}$ ]] \
+[ -n "$PULP_REPOSITORY" ] && tartci_is_full_object_id "$PULP_SHA" \
   || die "could not resolve exact source manifest"
 
 mkdir -p "$(dirname "$LOCK_PATH")" "$RECEIPT_DIR"
@@ -186,6 +189,8 @@ ssh_binding="$(${guest[@]+"${guest[@]}"} cat "$binding_path" 2>/dev/null || true
 
 ${guest[@]+"${guest[@]}"} 'mkdir -p "$HOME/.local/lib/tartci" && cat >"$HOME/.local/lib/tartci/pulp-render-generation.py"' \
   <"$RENDER_VERIFIER"
+${guest[@]+"${guest[@]}"} 'cat >"$HOME/.local/lib/tartci/git_object_id.py"' \
+  <"$OBJECT_ID_HELPER"
 
 note "baking exact Pulp $PULP_SHA with deep m153 Skia/Dawn and V8 receipts"
 ${guest[@]+"${guest[@]}"} env \
@@ -246,12 +251,12 @@ GUEST
 
 receipt_tmp="$candidate_receipt.tmp"
 ${guest[@]+"${guest[@]}"} 'cat "$HOME/.config/tartci/pulp-render-generation.json"' >"$receipt_tmp"
-python3 - "$receipt_tmp" "$PULP_REPOSITORY" "$PULP_SHA" "$PARENT_VMID" "$parent_digest" <<'PY'
+PYTHONPATH="$ROOT/scripts" python3 - "$receipt_tmp" "$PULP_REPOSITORY" "$PULP_SHA" "$PARENT_VMID" "$parent_digest" <<'PY'
 import json, re, sys
+from git_object_id import is_full_object_id
 path, pulp_repository, pulp_sha, parent_vmid, parent_digest = sys.argv[1:]
 with open(path, encoding="utf-8") as handle:
     receipt = json.load(handle)
-hex40 = re.compile(r"[0-9a-f]{40}")
 hex64 = re.compile(r"[0-9a-f]{64}")
 pulp = receipt.get("pulp", {})
 parent = receipt.get("parent", {})
@@ -261,14 +266,14 @@ checks = {
     "schema": receipt.get("schema") == 1,
     "status": receipt.get("status") == "pass",
     "pulp_repository": pulp.get("repository") == pulp_repository,
-    "pulp_commit": pulp.get("commit") == pulp_sha,
+    "pulp_commit": pulp.get("commit") == pulp_sha and is_full_object_id(pulp.get("commit")),
     "pulp_manifest": bool(hex64.fullmatch(str(pulp.get("manifest_sha256", "")))),
     "parent_kind": parent.get("kind") == "proxmox-template",
     "parent_identity": parent.get("identity") == parent_vmid,
     "parent_digest": parent.get("digest_sha256") == parent_digest,
     "skia_release": skia.get("release") == "chrome/m153",
-    "skia_commit": bool(hex40.fullmatch(str(skia.get("skia_commit", "")))),
-    "dawn_commit": bool(hex40.fullmatch(str(skia.get("built_dawn", "")))),
+    "skia_commit": is_full_object_id(skia.get("skia_commit")),
+    "dawn_commit": is_full_object_id(skia.get("built_dawn")),
     "skia_platform": skia.get("platform") == "linux-x64",
     "skia_asset": bool(hex64.fullmatch(str(skia.get("asset_sha256", "")))),
     "skia_receipt": bool(hex64.fullmatch(str(skia.get("generation_receipt_sha256", "")))),

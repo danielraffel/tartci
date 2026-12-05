@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import stat
@@ -41,7 +42,8 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 DEFAULT_MAX_AGE_DAYS = 30
 DEFAULT_KEEP_PER_DIR = 50
@@ -57,7 +59,7 @@ DEFAULT_GENERATION_GRACE_DAYS = 2
 PER_BOOT = re.compile(
     r"-\d+-\d+\.(actions-runner\.log|admission-clean\.json|repository-access\.json"
     r"|repository-access-error|jit-error)$")
-GENERATION_REF = re.compile(r"tartci-generations/([0-9a-f]{7,40}(?:-[0-9a-f]+)?)")
+GENERATION_REF = re.compile(r"tartci-generations/([0-9a-f]{7,64}(?:-[0-9a-f]+)?)")
 
 
 @dataclass
@@ -189,7 +191,7 @@ def rollback_commits(home: Path) -> set[str]:
         except (OSError, json.JSONDecodeError):
             continue
         previous = value.get("previous") if isinstance(value, dict) else None
-        if isinstance(previous, str) and re.fullmatch(r"[0-9a-f]{7,40}", previous):
+        if isinstance(previous, str) and re.fullmatch(r"[0-9a-f]{7,64}", previous):
             commits.add(previous)
     return commits
 

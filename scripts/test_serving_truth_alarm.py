@@ -246,6 +246,14 @@ class RuleTests(unittest.TestCase):
                  row(BASE - 60, "job_failed", head_sha="c" * 40, error="license error")]
         self.assertEqual(rules(alarm.classify(rows, me="m5", now=BASE)), {"host_error_burst"})
 
+    def test_burst_keeps_distinct_abbreviated_explicit_heads(self) -> None:
+        rows = [row(BASE - 100, "job_failed", pr_head="abc1234", error="license error"),
+                row(BASE - 80, "job_failed", head_sha="def5678", error="license error"),
+                row(BASE - 60, "job_failed", head="fedcba9", error="license error")]
+        trips = alarm.classify(rows, me="m5", now=BASE)
+        self.assertEqual(rules(trips), {"host_error_burst"})
+        self.assertEqual(next(iter(trips))["evidence"]["heads"], ["abc1234", "def5678", "fedcba9"])
+
     def test_signal_death_needs_a_held_job_on_the_same_lane(self) -> None:
         signal = "INT/TERM quarantine=signal_teardown_unknown"
         rows = [row(BASE - 60, "job_assigned", runner="m5-pulp-gate-01"),

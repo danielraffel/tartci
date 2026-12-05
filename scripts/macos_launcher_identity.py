@@ -3,6 +3,9 @@
 from __future__ import annotations
 import argparse, hashlib, json, os, re, stat, subprocess, tomllib
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from git_object_id import is_full_object_id
 
 class IdentityError(ValueError): pass
 def external_store(value: object)->bool:
@@ -73,7 +76,7 @@ def verify(path_value: str|Path,*,identifier:str,team_id:str,sha256:str|None=Non
     sealed_store=metadata.get("tart_home")
     if not external_store(sealed_store): raise IdentityError("launcher sealed metadata has no external-volume Tart store")
     if tart_home is not None and sealed_store!=tart_home: raise IdentityError("launcher sealed metadata has the wrong Tart store")
-    if not re.fullmatch(r"[0-9a-f]{40}",str(metadata.get("source_commit",""))): raise IdentityError("launcher source commit is malformed")
+    if not is_full_object_id(metadata.get("source_commit")): raise IdentityError("launcher source commit is malformed")
     if not re.fullmatch(r"[0-9a-f]{64}",str(metadata.get("profile_policy_sha256",""))): raise IdentityError("launcher profile policy digest is malformed")
     if hashlib.sha256(manifest).hexdigest()!=metadata.get("support_manifest_sha256"): raise IdentityError("launcher support manifest digest does not match sealed metadata")
     if source_commit is not None and metadata["source_commit"]!=source_commit: raise IdentityError("launcher source commit does not match the installed support cohort")
