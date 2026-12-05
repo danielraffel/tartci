@@ -142,6 +142,7 @@ class FakeSystem(su.System):
         self.off_main: set[str] = set()   # commits `merge-base --is-ancestor <c> origin/main` rejects
         self.built_team: str | None = None  # a built launcher's TeamIdentifier, if not the live one's
         self.cat_file_rc = 0
+        self.rev_parse_missing: set[str] = set()
         self.relay = {"ok": True, "probe": "relay authenticated"}
         self.status_after_on = {"state": "on", "participating": True,
                                 "fleet": {"managed": True, "fleet_ready": True,
@@ -350,6 +351,8 @@ class FakeSystem(su.System):
                 return ok(f"{T_NEW}\n{T_OLD}\n{INSTALLED}\n")
             if "rev-parse" in a:
                 ref = a[-1].split("^")[0]
+                if ref in self.rev_parse_missing:
+                    return su.Result(1, "", "missing commit")
                 return ok((ref if su.is_full_object_id(ref) else T_NEW) + "\n")
             if "cat-file" in a:
                 return su.Result(self.cat_file_rc, "", "missing commit" if self.cat_file_rc else "")
@@ -5087,7 +5090,7 @@ class RecordTests(Base):
 
 class ChecksAndTargetTests(Base):
     def test_explicit_target_recovers_an_off_history_install(self) -> None:
-        self.sys.cat_file_rc = 1
+        self.sys.rev_parse_missing.add("d" * 40)
         scheduled = su.measure_skew(self.cfg, self.sys, "d" * 40, NOW)
         self.assertEqual(scheduled["state"], "unknown")
         self.assertIn("not in the tartci history", scheduled["reason"])
@@ -5100,7 +5103,7 @@ class ChecksAndTargetTests(Base):
         self.assertIn("skew UNKNOWN", su.render_skew(explicit))
 
     def test_off_history_explicit_target_still_soaking_is_refused(self) -> None:
-        self.sys.cat_file_rc = 1
+        self.sys.rev_parse_missing.add("d" * 40)
         self.sys.log_lines = f"{T_NEW} {int(NOW - 60)}\n{T_OLD} {int(NOW - 9000)}\n"
         skew = su.measure_skew(self.cfg, self.sys, "d" * 40, NOW, T_NEW, explicit=True)
         self.assertEqual(skew["state"], "soaking")
@@ -5109,7 +5112,7 @@ class ChecksAndTargetTests(Base):
                                           target_ref=T_NEW, explicit=True), su.EXIT_REFUSED)
 
     def test_off_history_explicit_red_target_is_refused(self) -> None:
-        self.sys.cat_file_rc = 1
+        self.sys.rev_parse_missing.add("d" * 40)
         self.sys.log_lines = f"{T_NEW} {int(NOW - 9000)}\n{T_OLD} {int(NOW - 10000)}\n"
         self.sys.checks[T_NEW] = [{"name": "lint", "status": "completed",
                                    "conclusion": "failure"}]
@@ -5120,8 +5123,8 @@ class ChecksAndTargetTests(Base):
                                           target_ref=T_NEW, explicit=True), su.EXIT_REFUSED)
 
     def test_off_history_explicit_off_chain_target_is_refused(self) -> None:
-        self.sys.cat_file_rc = 1
-        skew = su.measure_skew(self.cfg, self.sys, "d" * 40, NOW, "d" * 40, explicit=True)
+        self.sys.rev_parse_missing.add("e" * 40)
+        skew = su.measure_skew(self.cfg, self.sys, "e" * 40, NOW, "d" * 40, explicit=True)
         self.assertEqual(skew["state"], "unknown")
         self.assertIn("first-parent", skew["reason"])
 
