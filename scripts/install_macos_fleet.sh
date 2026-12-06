@@ -1293,11 +1293,22 @@ PY
 then
   echo "fleet install: WARNING: could not install $LEASED_BUILD_ENTRYPOINT; the next install retries" >&2
 fi
+while IFS=$'\t' read -r shadow installed name; do
+  [ -n "$shadow" ] || continue
+  echo "fleet install: NOTICE: $shadow is a stale hand-placed copy of $name;" \
+    "the tracked one is $installed. Remove it (or put ~/.local/bin first on PATH)" \
+    "so agents run the installed copy." >&2
+done < <("$PYTHON_BIN" "$ROOT/scripts/entrypoint_shadow.py" "$HOME" "$PATH")
 stale_leased_build="$HOME/bin/leased-build"
 if [ -f "$stale_leased_build" ] && ! cmp -s "$stale_leased_build" "$support_root/scripts/leased-build"; then
-  echo "fleet install: NOTICE: $stale_leased_build is a stale hand-placed copy of leased-build;" \
-    "the tracked one is $LEASED_BUILD_ENTRYPOINT. Remove it (or put ~/.local/bin first on PATH)" \
-    "so agents run the installed copy." >&2
+  case ":$PATH:" in
+    *:"$HOME/bin":*) ;;
+    *)
+      echo "fleet install: NOTICE: $stale_leased_build is a stale hand-placed copy of leased-build;" \
+        "the tracked one is $LEASED_BUILD_ENTRYPOINT. Remove it (or put ~/.local/bin first on PATH)" \
+        "so agents run the installed copy." >&2
+      ;;
+  esac
 fi
 # Shared object stores this host lists get no automatic git maintenance: one
 # store's background repacks ran 53 at once on m3 (2026-10-16). No list, no-op.
