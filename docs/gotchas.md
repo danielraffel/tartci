@@ -1186,7 +1186,9 @@ not permission to force-remove a worktree.
   rest. A merge-group run's second job (for Vellum, `sterile-consumer`, which
   `needs:` the GPU job) appears only when the first ends, so by then newer PR
   runs outrank its run by creation time and it is visited once per rotation. The
-  tier-0 scan then counts 0 and the lane boots tier 1. → *Fix:* the newest
+  tier-0 scan then counts 0 and the lane boots tier 1. → *Fix:* the oldest
+  (queue order, so the head that gates every later group is always read; the
+  newest dropped Vellum's head #1022 on 2026-12-06 once three groups were live)
   `--merge-group-quota` (default 0, so Pulp, whose queue shows 100+ queued runs and
   depends on the newest slots, keeps today's order; the Vellum lanes set it to 2
   through the `queue_merge_group_quota` lane key, rendered as env

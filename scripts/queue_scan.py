@@ -489,7 +489,11 @@ class QueueScanner:
         # A merge-queue run is the work the whole queue waits on, and its second
         # job (a dependent job queued when the first ends) appears long after the
         # run was created, when newer PR runs already outrank it by age. Fetch
-        # the newest merge_group runs on every refresh, outside the rotation.
+        # the oldest merge_group runs on every refresh, outside the rotation:
+        # live groups were created in queue order, and the oldest is the head
+        # that gates every group behind it. Taking the newest dropped the head
+        # once three groups were live (Vellum #1022 on 2026-12-06, whose
+        # sterile-consumer job sat queued for an hour outside the quota).
         # They are paid for from the same job-fetch cap (the API-call budget is
         # unchanged) and always leave one slot for the rotation.
         # Every refresh keeps at least one rotating slot, so a busy merge queue
@@ -511,7 +515,7 @@ class QueueScanner:
                 - reservation - 1),
         )
         priority = served + [
-            run for run in newest
+            run for run in sorted(newest, key=_created_key)
             if run.get("event") == "merge_group" and run not in served
         ][:merge_quota]
         priority_ids = {int(run["id"]) for run in priority}
@@ -941,7 +945,7 @@ def parse_args() -> argparse.Namespace:
         "--merge-group-quota",
         type=int,
         default=int(os.environ.get("TARTCI_QUEUE_MERGE_GROUP_QUOTA", "0")),
-        help="newest merge_group runs whose jobs are read on every refresh, taken "
+        help="oldest merge_group runs whose jobs are read on every refresh, taken "
         "from --max-job-fetches (0, the default, keeps the newest-then-rotation order)",
     )
     parser.add_argument(

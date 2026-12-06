@@ -17,9 +17,12 @@ records an intent in the host's lease store and asks who should have it:
   * merge_group jobs of any repository rank above other events (push,
     release, schedule, ...), which rank above pull_request jobs;
   * within a class the job that has waited longest ranks first, across
-    repositories, so one repository cannot starve another;
+    repositories, so one repository cannot starve another; merge-group lanes
+    compare their oldest group's run age, so the queue head goes first;
   * a job of a lower class that has waited `slot_priority_promote_after_secs`
-    (default 2700) ranks as merge-group, so no class starves for good either;
+    (default 2700) ranks ahead of every unpromoted lower-class job but behind
+    a waiting merge-group job, so it cannot starve behind newer PR work, and
+    it cannot hold up the merge queue that gates every PR either;
   * with short-job-first on for a lane (`[[lane]] short_jobs` names the jobs,
     `short_job_first = "on"` turns it on), a lane whose scan saw one of its
     short jobs queued ranks ahead of the other lanes of its own effective
@@ -75,11 +78,16 @@ import slot_demand
 
 MODES = ("off", "shadow", "on")
 # A lane serving a tagged release ranks ahead of merge-group. Its rank is below
-# zero so the starvation promotion (a lower class that has waited long enough
-# ranks as merge-group, 0) never lifts anything past a release.
+# zero so the starvation promotion never lifts anything past a release.
 RELEASE_CLASS = "release"
-CLASS_RANK = {RELEASE_CLASS: -1, slot_demand.MERGE_GROUP: 0, slot_demand.OTHER: 1,
-              slot_demand.PULL_REQUEST: 2}
+CLASS_RANK = {RELEASE_CLASS: -1, slot_demand.MERGE_GROUP: 0, slot_demand.OTHER: 2,
+              slot_demand.PULL_REQUEST: 3}
+# A lower-class job that has waited past the promotion bound ranks here: ahead
+# of every unpromoted `other` and pull_request job, but behind a waiting
+# merge-group job, which gates the whole merge queue. On 2026-12-06 a forge PR
+# job promoted after 93 min took m3's freed slot while Vellum's queue head
+# (#1022, run 47611119768) waited behind it with every group after it.
+PROMOTED_RANK = 1
 UNKNOWN_CLASS = "unknown"
 # Runner labels that only a tagged-release job carries (the event-class-v2
 # release class, scripts/macos_fleet_lanes.py V2_EXTRA_CLASS_WORKFLOWS). A lane
@@ -316,6 +324,13 @@ def demand_from_detail(detail: Optional[Dict[str, Any]], promote_after: int, now
             oldest = key
     if oldest is None:
         return UNKNOWN_CLASS, None
+    if oldest[2] == slot_demand.MERGE_GROUP:
+        # Merge-group lanes rank among themselves by their oldest group's age
+        # (queue order), not by the dependent job a group created later.
+        row = (detail.get("classes") or {}).get(slot_demand.MERGE_GROUP) or {}
+        group = _epoch(row.get("oldest_run_created_at"))
+        if group is not None and group < oldest[0]:
+            return oldest[2], str(row.get("oldest_run_created_at"))
     return oldest[2], oldest[3]
 
 
@@ -323,12 +338,12 @@ def effective_rank(cls: str, queued_epoch: Optional[float], promote_after: int,
                    now: float) -> int:
     rank = CLASS_RANK.get(cls, CLASS_RANK[slot_demand.PULL_REQUEST])
     if (
-        rank > 0
+        rank > PROMOTED_RANK
         and promote_after > 0
         and queued_epoch is not None
         and now - queued_epoch >= promote_after
     ):
-        return 0
+        return PROMOTED_RANK
     return rank
 
 

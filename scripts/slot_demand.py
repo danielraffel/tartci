@@ -166,6 +166,15 @@ class DemandDetail:
                 current = parse_ts(row["oldest_created_at"])
                 if current is None or stamp < current:
                     row["oldest_created_at"] = iso(stamp)
+            # A merge group's age is its run's: the queue head is the oldest
+            # group, and its dependent job is created only when its first job
+            # ends, so the job's own age would rank the head behind newer groups
+            # (scripts/slot_priority.py ranks merge-group lanes by this).
+            group = parse_ts(run.get("created_at"))
+            if cls == MERGE_GROUP and group is not None:
+                current = parse_ts(row.get("oldest_run_created_at"))
+                if current is None or group < current:
+                    row["oldest_run_created_at"] = iso(group)
             if self.short_jobs and is_short_job(run, job, self.short_jobs):
                 short = row.setdefault("short", {"count": 0, "oldest_created_at": None})
                 short["count"] += 1

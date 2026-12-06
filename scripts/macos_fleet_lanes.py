@@ -3707,7 +3707,7 @@ def lane_plist(
         env["TARTCI_PR_CLASS_YIELD"] = "1"
         env["TARTCI_PR_CLASS_YIELD_GRACE_SECS"] = str(lane.get("merge_group_grace_secs", 120))
     if "queue_merge_group_quota" in lane:
-        # queue_scan.py reads the newest N merge_group runs' jobs on every
+        # queue_scan.py reads the oldest N merge_group runs' jobs on every
         # refresh; absent, the lane keeps the plain newest-then-rotation order.
         env["TARTCI_QUEUE_MERGE_GROUP_QUOTA"] = str(lane["queue_merge_group_quota"])
     if lane.get("refresh_after_every_serve") and not host_overflow(host):
