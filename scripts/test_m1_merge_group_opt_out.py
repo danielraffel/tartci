@@ -62,9 +62,14 @@ class ProfileTests(unittest.TestCase):
 
     def test_the_other_gate_hosts_still_serve_merge_group(self) -> None:
         # Control, same instrument: every other host's lane still carries it.
-        for host in ("studio", "m5", "m5studio"):
+        for host in ("studio", "m5studio"):
             self.assertEqual(tier_labels(host)[:2], [MERGE_GROUP, PR_HEAD], host)
             self.assertNotIn("v2_gate_classes", pulp_gate(host), host)
+
+    def test_m5_is_also_pr_head_only(self) -> None:
+        # m5 is the second PR-class-only overflow host.
+        self.assertEqual(tier_labels("m5"), [PR_HEAD])
+        self.assertEqual(pulp_gate("m5")["v2_gate_classes"], [PR_HEAD])
 
     def test_no_rendered_m1_gate_plist_names_merge_group(self) -> None:
         data = fleet.load(ROOT / "profiles" / PROFILES["m1"])
@@ -84,12 +89,12 @@ class PublishedSupplyTests(unittest.TestCase):
                 if row.get("class_label") == MERGE_GROUP}
 
     def test_the_published_supply_drops_m1_and_keeps_the_rest(self) -> None:
-        self.assertEqual(self.published(), {"studio", "m5", "m5studio"})
+        self.assertEqual(self.published(), {"studio", "m5studio"})
 
 
 class ValidatorTests(unittest.TestCase):
     def lane(self, **overrides) -> dict:
-        lane = copy.deepcopy(pulp_gate("m5"))
+        lane = copy.deepcopy(pulp_gate("m5studio"))
         lane.update(overrides)
         return lane
 
