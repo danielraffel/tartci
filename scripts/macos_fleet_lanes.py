@@ -32,6 +32,7 @@ import host_profile
 import network_profile
 import pulp_reapers
 import schedule_backstop_mode
+import deploy_class
 import support_agents
 import debug_hold
 import reuse_canary
@@ -63,7 +64,7 @@ TOP_KEYS = {
     "launch_helper", "worktree_cleanup", "lane", "build_disagreement",
     "reclaim", "leases", "guest_network", "schedule_backstop", "support_agents",
     "reuse_canary", "debug_hold", "launchd_watchdog", "mise", "rustup",
-    "linux_lane",
+    "linux_lane", "self_update",
 }
 # Opt-in lease-store policy read by scripts/leases.py through host_profile.py.
 LEASES_KEYS = {
@@ -925,6 +926,11 @@ def load(path: Path) -> dict:
     # (dry-run), or carries none (off, the default). Same reader as the
     # installer, so a profile that installs is a profile it acts on.
     problems = schedule_backstop_mode.validate(data.get(schedule_backstop_mode.KEY))
+    if problems:
+        fail("; ".join(problems))
+    # Self-update's heavy-queue bound for capacity-class changes (off by
+    # default). Same validator as the runtime reader in fleet_self_update.
+    problems = deploy_class.validate_table(data.get(deploy_class.TABLE))
     if problems:
         fail("; ".join(problems))
     # Which hosts run the reuse canary. Same validator as the runtime reader.

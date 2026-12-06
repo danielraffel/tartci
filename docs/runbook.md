@@ -3228,6 +3228,27 @@ fleet`), and check GitHub's job history against it with
   self-updates and once sat idle 25 minutes while gate jobs waited.
   `pool status` reports the host as `stepped aside, holding no update turn`.
   It exits 0 when a peer was also out of service, otherwise 3.
+- **A capacity change waits a shorter heavy-queue bound (opt-in).** With
+  `[self_update] capacity_max_defer_seconds` set in a host's profile (0, the
+  default, is off), a heavy queue holds a capacity-class update for that long
+  past the commit's soak instead of 3 h. A commit is capacity-class for a host
+  when it changes that host's checked-in profile or the slot scheduler
+  (`scripts/slot_priority.py`, `slot_demand.py`, `queue_scan.py`) and
+  otherwise only other profiles, `fleet/advertised-labels.json`, tests or docs
+  (`scripts/deploy_class.py`). Only commits this update installs count
+  (installed..target), the clock starts no earlier than the host's last turn,
+  and a commit that also changes anything else waits the full bound. The class
+  is read from the diff, not a commit trailer: a trailer is self-certified,
+  sits on the PR's commits rather than main's merge commit, and cannot say
+  which host a change is for. The soak, green checks, the one-host turn, the
+  drain and the wait for in-flight jobs are unchanged, so the shorter bound
+  only moves when a host gives up gate capacity, not whether it waits for
+  running jobs. The receipt's `queue-light` step names the commit (`deploy
+  class capacity`). On 2026-12-06 the Pulp slot reserve (#1536, m3 and
+  m5studio) waited out the backlog it was merged to relieve while m1 took the
+  turn on the 3 h bound and waited 54+ min for an in-flight Vellum proof. This
+  is orchestration, so it takes effect from the update after the one that
+  installs it.
 - **A peer declared away stops holding the turn while it is unreachable.**
   For a host that leaves the fleet on purpose (a travelling laptop with its
   pool off), declare it on every host that surveys it:
