@@ -4584,6 +4584,46 @@ class CapacityDeployClassTests(Base):
         self.assertIn("(13 min so far)", self.receipt()["error"])
 
 
+    NEXT = "5eed0000" + "0" * 32  # a later edit to m3's profile, merged 08:40:00Z
+
+    def test_one_fast_path_drain_per_heavy_queue_window(self) -> None:
+        # Fable on #1558: a stream of profile commits must not keep the host
+        # draining. The 08:33 fast-path drain spends the window; the next
+        # capacity commit, 35 min past its soak at 09:45, waits the 3 h bound.
+        self.enable()
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertDrainedAnyway(self.apply())
+        self.MERGED = {**self.MERGED, self.NEXT: "08:40:00"}
+        self.sys.diff_names[self.NEXT] = ["profiles/m3-macos-fleet.toml"]
+        self.at("09:45:00", self.NEXT, self.SLOT, self.M1, self.E40)
+        self.sys.calls.clear()  # mutations of the first, fast-path turn
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("already drained on the capacity fast path", self.receipt()["error"])
+
+    def test_the_window_is_spent_only_by_a_fast_path_drain(self) -> None:
+        # Control, same instrument: a fast-path receipt older than the window,
+        # and a recent drain that was not on the fast path, leave it unspent.
+        self.enable()
+        for name, at, detail in (("old.json", "05:30:00", "x; deploy class capacity; y"),
+                                 ("plain.json", "07:40:00", "20 queued; 3.1 h behind main")):
+            su._write_json(self.cfg.state_dir / "attempts" / name, {
+                "mode": "apply", "started_at": su._iso(_utc(at)),
+                "finished_at": su._iso(_utc("07:45:00")),
+                "steps": [{"step": "queue-light", "detail": detail}]})
+            os.utime(self.cfg.state_dir / "attempts" / name, (0, 0))
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertDrainedAnyway(self.apply())
+        self.assertIn("deploy class capacity", self.queue_step())
+
+    def test_a_bound_below_the_soak_is_off(self) -> None:
+        # Fable on #1558: a bound under soak_seconds is refused at run time too.
+        self.enable(1800)
+        self.cfg.soak_seconds = 2400
+        self.at("08:50:00", self.SLOT, self.M1)  # SLOT 38 min past a 40 min soak
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+
 class DeployClassTests(unittest.TestCase):
     PROFILE = "profiles/m3-macos-fleet.toml"
 
@@ -4602,9 +4642,25 @@ class DeployClassTests(unittest.TestCase):
         import deploy_class as dc
         self.assertEqual(0, dc.max_defer_seconds({}))
         self.assertEqual(1800, dc.max_defer_seconds({"self_update": {dc.KEY: 1800}}))
-        for bad in ({dc.KEY: True}, {dc.KEY: -1}, {dc.KEY: "30m"}, {"other": 1}, "on"):
+        self.assertEqual(0, dc.max_defer_seconds({"self_update": {dc.KEY: 0}}))
+        self.assertEqual([], dc.validate_table({dc.KEY: 0}), "0 is off, and valid")
+        # Fable on #1558: no tiny bound, which would drain for every profile commit.
+        for bad in ({dc.KEY: True}, {dc.KEY: -1}, {dc.KEY: "30m"}, {"other": 1}, "on",
+                    {dc.KEY: 1}, {dc.KEY: dc.MIN_SECONDS - 1}):
             self.assertTrue(dc.validate_table(bad), bad)
             self.assertEqual(0, dc.max_defer_seconds({"self_update": bad}), bad)
+
+    def test_the_docs_say_who_classifies_and_why_scheduler_files_count(self) -> None:
+        # Fable on #1558: on a sealed host the target classifies its own range,
+        # and the scheduler scripts run in the renderer and self-update.
+        import deploy_class as dc
+        self.assertIn("the target's own orchestrator", dc.__doc__)
+        self.assertIn("INSTALLED profile", dc.__doc__)
+        self.assertIn("The scheduler scripts are not inert", dc.__doc__)
+        runbook = (ROOT / "docs" / "runbook.md").read_text()
+        self.assertIn("the target's copy of\n  `scripts/deploy_class.py` classifies the range", runbook)
+        self.assertNotIn("is orchestration, so it takes effect from the update after the one that\n"
+                         "  installs it.", runbook)
 
     @unittest.skipIf(su.tomllib is None, "the profile validator needs tomllib")
     def test_the_profile_validator_accepts_the_table_and_refuses_a_bad_value(self) -> None:
@@ -4615,7 +4671,7 @@ class DeployClassTests(unittest.TestCase):
             path = Path(td) / "m3-macos-fleet.toml"
             path.write_text(base + "\n[self_update]\ncapacity_max_defer_seconds = 1800\n")
             self.assertEqual(1800, lanes.load(path)["self_update"]["capacity_max_defer_seconds"])
-            path.write_text(base + "\n[self_update]\ncapacity_max_defer_seconds = -5\n")
+            path.write_text(base + "\n[self_update]\ncapacity_max_defer_seconds = 60\n")
             with self.assertRaisesRegex(ValueError, "capacity_max_defer_seconds"):
                 lanes.load(path)
 

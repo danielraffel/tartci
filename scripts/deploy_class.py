@@ -23,8 +23,22 @@ for. A misclassification can only shorten a wait the soak and the green-checks
 rule still gate; it never skips the drain, the wait for in-flight jobs or the
 one-host-at-a-time turn.
 
+The scheduler scripts are not inert: the lane renderer and self-update
+import them, so a bad change there runs in the host's own update. That is
+acceptable because this class only moves the drain earlier. The changed
+script still has to pass the soak, green checks on main and the target's
+validate and install before any host runs it, and a failed install rolls
+back as for any other commit.
+
+On a sealed host the target's own orchestrator (and so the target's copy of
+this module) classifies the range, so a commit can change how it is itself
+classified. The bound is read from the INSTALLED profile, so no commit can
+turn the fast path on for itself.
+
 The shorter bound is `[self_update] capacity_max_defer_seconds` in the
-host's profile, 0 (off) by default.
+host's profile: 0 (off) by default, otherwise at least MIN_SECONDS. A host
+takes at most one capacity fast-path drain per heavy-queue window
+(fleet_self_update), so a stream of profile commits cannot keep it draining.
 """
 
 from __future__ import annotations
@@ -39,6 +53,9 @@ CAPACITY_SCRIPTS = frozenset({
     "scripts/queue_scan.py",
 })
 RIDERS = frozenset({"fleet/advertised-labels.json"})
+# The smallest bound a profile may set. Any edit to the host's own profile is
+# capacity-class, so a tiny bound would drain for every soaked profile commit.
+MIN_SECONDS = 1800
 
 
 def _is_profile(path: str) -> bool:
@@ -78,8 +95,10 @@ def validate_table(value: Any) -> List[str]:
         return [f"{TABLE} must be a table"]
     problems = [f"{TABLE}: unknown keys {sorted(set(value) - {KEY})}"] if set(value) - {KEY} else []
     seconds = value.get(KEY, 0)
-    if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds < 0:
-        problems.append(f"{TABLE}.{KEY} must be a non-negative integer (seconds; 0 is off)")
+    if isinstance(seconds, bool) or not isinstance(seconds, int) or (
+            seconds != 0 and seconds < MIN_SECONDS):
+        problems.append(f"{TABLE}.{KEY} must be 0 (off) or an integer of at least "
+                        f"{MIN_SECONDS} seconds")
     return problems
 
 

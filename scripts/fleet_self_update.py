@@ -3009,6 +3009,21 @@ def capacity_behind(cfg: Config, sys_: System, installed: str, target: str, prof
     return found
 
 
+CAPACITY_FAST_PATH_MARK = "deploy class capacity"
+
+
+def last_capacity_drain_at(state_dir: Path) -> float:
+    """When this host last drained on the capacity fast path: the newest apply
+    receipt whose queue-light step names the class. 0.0 when it never has."""
+    return max((_ts(value.get("started_at") or "") or 0.0
+                for _, value in _attempts(state_dir)
+                if value.get("mode") == "apply"
+                and any(step.get("step") == "queue-light"
+                        and CAPACITY_FAST_PATH_MARK in str(step.get("detail") or "")
+                        for step in value.get("steps") or ())),
+               default=0.0)
+
+
 def last_turn_at(state_dir: Path) -> float:
     """When this host last took an update turn: the newest apply receipt that
     drained, as of when that turn ended (a turn can run for hours). A refusal
@@ -4659,8 +4674,17 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         # on 2026-12-06 the Pulp slot reserve (#1536) waited for the queue it
         # was merged to drain. Soak, green checks, the turn, the drain and
         # the wait for in-flight jobs are unchanged.
+        # The bound is read from the INSTALLED profile, so no commit turns
+        # the fast path on for itself; one below the soak is off. At most one
+        # fast-path drain per heavy-queue window, so a stream of profile
+        # commits cannot keep the host draining.
         capacity_cap = deploy_class.max_defer_seconds(_toml(cfg.installed_profile))
+        if capacity_cap < cfg.soak_seconds:
+            capacity_cap = 0
         capacity_waited, capacity_sha = 0.0, None
+        capacity_used = last_capacity_drain_at(cfg.state_dir)
+        capacity_spent = (capacity_used > 0
+                          and sys_.now() - capacity_used < cfg.queue_heavy_max_defer_seconds)
         if not light and capacity_cap > 0 and target != installed:
             capacity_waited, capacity_sha = capacity_behind(
                 cfg, sys_, installed, target, profile, sys_.now(), last_turn_at(cfg.state_dir))
@@ -4671,15 +4695,20 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                      else f"{behind / 3600:.1f} h behind main since its last turn")
             receipt.step("queue-light", f"{why_light}; {clock}, the most allowed "
                          f"({cfg.queue_heavy_max_defer_seconds // 3600} h), so it drains anyway")
-        elif capacity_sha is not None and capacity_waited >= capacity_cap:
+        elif capacity_sha is not None and capacity_waited >= capacity_cap and not capacity_spent:
             receipt.step("queue-light", f"{why_light}; {capacity_sha[:12]} changes this host's "
-                         f"capacity or priority (deploy class capacity) and has waited "
+                         f"capacity or priority ({CAPACITY_FAST_PATH_MARK}) and has waited "
                          f"{capacity_waited / 60:.0f} min past its soak, the most allowed for "
                          f"that class ({capacity_cap // 60} min), so it drains anyway")
         else:
             refusal = (f"gate queue is heavy: {why_light}; draining now would idle this host's "
                        "gate slots while jobs wait")
-            if capacity_sha is not None:
+            if capacity_sha is not None and capacity_spent:
+                refusal += (f"; capacity change {capacity_sha[:12]} waits the "
+                            f"{cfg.queue_heavy_max_defer_seconds // 3600} h bound: this host "
+                            f"already drained on the capacity fast path at "
+                            f"{_iso(capacity_used)}")
+            elif capacity_sha is not None:
                 refusal += (f"; capacity change {capacity_sha[:12]} drains after "
                             f"{capacity_cap // 60} min past its soak "
                             f"({capacity_waited / 60:.0f} min so far)")

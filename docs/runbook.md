@@ -3230,8 +3230,12 @@ fleet`), and check GitHub's job history against it with
   It exits 0 when a peer was also out of service, otherwise 3.
 - **A capacity change waits a shorter heavy-queue bound (opt-in).** With
   `[self_update] capacity_max_defer_seconds` set in a host's profile (0, the
-  default, is off), a heavy queue holds a capacity-class update for that long
-  past the commit's soak instead of 3 h. A commit is capacity-class for a host
+  default, is off; otherwise at least 1800, and a value below the soak is
+  treated as off), a heavy queue holds a capacity-class update for that long
+  past the commit's soak instead of 3 h. A host takes at most one such
+  fast-path drain per `queue_heavy_max_defer_seconds` window (counted from
+  its receipts); after that a capacity change waits the 3 h bound, so a
+  stream of profile commits cannot keep it draining. A commit is capacity-class for a host
   when it changes that host's checked-in profile or the slot scheduler
   (`scripts/slot_priority.py`, `slot_demand.py`, `queue_scan.py`) and
   otherwise only other profiles, `fleet/advertised-labels.json`, tests or docs
@@ -3246,9 +3250,17 @@ fleet`), and check GitHub's job history against it with
   running jobs. The receipt's `queue-light` step names the commit (`deploy
   class capacity`). On 2026-12-06 the Pulp slot reserve (#1536, m3 and
   m5studio) waited out the backlog it was merged to relieve while m1 took the
-  turn on the 3 h bound and waited 54+ min for an in-flight Vellum proof. This
-  is orchestration, so it takes effect from the update after the one that
-  installs it.
+  turn on the 3 h bound and waited 54+ min for an in-flight Vellum proof.
+  Which code classifies: on a sealed host the target's own orchestrator runs
+  the gates (`handoff_target_orchestrator`), so the target's copy of
+  `scripts/deploy_class.py` classifies the range and a commit can change how
+  it is itself classified. The bound is read from the installed profile, so a
+  commit cannot turn the fast path on for itself. On an unsealed host the
+  installed generation classifies, from the update after the one that
+  installs this. The scheduler scripts are not inert (the renderer and
+  self-update import them); counting them is acceptable because the class
+  only moves a drain earlier, and the soak, green checks, validate and
+  install-with-rollback still gate them.
 - **A peer declared away stops holding the turn while it is unreachable.**
   For a host that leaves the fleet on purpose (a travelling laptop with its
   pool off), declare it on every host that surveys it:
