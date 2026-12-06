@@ -3230,6 +3230,44 @@ def python_pin_path(home: Path) -> Path:
     return Path(os.environ.get("TARTCI_PYTHON_PIN") or home / ".config" / "tartci" / "python.pin")
 
 
+def failure_excerpt(text: str, limit: int = 300) -> str:
+    """The part of a failed command's output that names the failure.
+
+    The installer prints notes first and its refusal last, so a head-only
+    excerpt recorded a note as the failure (m5studio, 2026-12-06: every
+    attempt read as an interpreter note while write-receipt had refused).
+    """
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]} ... {text[-half:]}"
+
+
+def pool_transition_lock(home: Path) -> Path:
+    """The pool transition lock (providers/common/pool.lib.sh)."""
+    return Path(os.environ.get("TARTCI_POOL_TRANSITION_LOCK")
+                or home / ".config" / "tartci" / "pool-transition.lock")
+
+
+def orphaned_lock_holder(home: Path, sys_: "System") -> int | None:
+    """The recorded holder of a pool transition lock whose holder is dead.
+
+    None when there is no lock, its holder is alive, or the pid is unreadable
+    (`pool repair-lock` refuses that case, so it is not ours to try).
+    """
+    lock = pool_transition_lock(home)
+    if lock.is_symlink() or not lock.is_dir():
+        return None
+    try:
+        pid = int((lock / "pid").read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0 or pid == os.getpid() or sys_.process_start(pid) is not None:
+        return None
+    return pid
+
+
 def census_env(repository: str | None = None) -> dict[str, str]:
     # The census binds its identity per call (#227); this also pins the CLI and
     # the interpreter every tartci helper runs under, including on rollback.
@@ -5668,6 +5706,29 @@ class Run:
             return []
         return [str(shipyard), "writer-domain-exec", "--path", str(self.cfg.shim), "--"]
 
+    def _repair_orphaned_lock(self, *, installed: bool) -> None:
+        """Recover a pool transition lock this run's own failed child orphaned.
+
+        The installer and `pool on` both take the lock. An installer that dies
+        holding it (its restore trap aborted on m5studio, 2026-12-06) made the
+        rollback's own install and every pool on fail "pool transition busy"
+        for the rest of the run. Only a lock whose recorded holder is dead is
+        touched, and only through `pool repair-lock`, which itself refuses
+        while admission is open, while a Runner.Worker or a Tart VM runs, or
+        when the lock changes under it.
+        """
+        holder = orphaned_lock_holder(self.cfg.home, self.sys)
+        if holder is None:
+            return
+        run = installed_tartci if installed else tartci
+        repaired = run(self.cfg, self.sys, "pool", "repair-lock")
+        self.receipt.step("lock-repair",
+                          (f"recovered the pool transition lock of dead pid {holder}"
+                           if repaired.rc == 0 else
+                           f"lock of dead pid {holder} not repaired (exit {repaired.rc}): "
+                           f"{repaired.text[:200]}"),
+                          ok=repaired.rc == 0)
+
     def _install(self, args: list[str], python: str | None = None) -> None:
         fence = self._writer_fence()
         env = census_env(self.repository)
@@ -5679,6 +5740,7 @@ class Run:
             if python.startswith("/"):
                 env["TARTCI_ROLLBACK_PYTHON"] = python
         for attempt in range(1, INSTALL_ATTEMPTS + 1):
+            self._repair_orphaned_lock(installed=False)
             result = self.sys.run_critical([*fence, "./tartci", *args, "--apply"],
                                            cwd=str(self.cfg.checkout), env=env,
                                            timeout=INSTALL_TIMEOUT,
@@ -5691,7 +5753,8 @@ class Run:
                 self.receipt.step("writer-lease", result.text[:300], ok=False)
                 raise WriterDomainBusy(f"{WRITER_DOMAIN_OVERLAP}: a Shipyard sandbox audit owns "
                                        f"the writer domain; install deferred: {result.text[:200]}")
-            self.receipt.step("install", f"attempt {attempt} failed: {result.text[:300]}", ok=False)
+            self.receipt.step("install", f"attempt {attempt} failed: {failure_excerpt(result.text)}",
+                              ok=False)
             if result.rc == EXIT_TIMED_OUT:
                 # Never install on top of an interrupted install: recovery reads
                 # what the installer's restore trap left and decides.
@@ -5734,6 +5797,7 @@ class Run:
                               f"{self.pool_prior.get('set_by')}", ok=False)
             return False
         for attempt in range(1, self.POOL_ON_ATTEMPTS + 1):
+            self._repair_orphaned_lock(installed=True)
             args = ["pool", "on"]
             if restore_receipt:
                 args.append("--restore-receipt")
@@ -6933,6 +6997,135 @@ def waiting_line(state_dir: Path, now: float | None = None) -> str | None:
             f"{_iso(float(ticket['since']))}): {ticket.get('reason')}")
 
 
+RESTORE_SNAPSHOT_FILES = ("TartCILauncher.app", "approved.sha256", "profile.toml", "snapshot.json")
+
+
+def _pool_admission_closed(home: Path) -> bool:
+    config = home / ".config" / "tartci"
+    try:
+        state = Path(os.environ.get("TARTCI_POOL_STATE_FILE") or config / "pool-state").read_text().strip()
+        participation = (config / "native-build-participation").read_text().strip()
+    except OSError:
+        return False
+    return state == "off" and participation == "0"
+
+
+def newest_rollback_snapshot(cfg: Config) -> Path | None:
+    root = cfg.state_dir / "rollback"
+    if not root.is_dir():
+        return None
+    snapshots = sorted((path for path in root.iterdir()
+                        if path.is_dir() and all((path / name).exists() for name in RESTORE_SNAPSHOT_FILES)),
+                       key=lambda path: path.name)
+    return snapshots[-1] if snapshots else None
+
+
+def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
+                     verifier=None) -> int:
+    """Put a verified rollback snapshot's launcher back when the live one is broken.
+
+    The sanctioned recovery for a sealed-launcher host a failed self-update
+    left with an invalid launcher or an unknown installed commit (m5studio,
+    2026-12-06), where every other recovery refuses. It refuses unless:
+    the live launcher is invalid or names no installed commit; admission is
+    closed (pool off, participation 0); the snapshot holds a whole bundle,
+    its approval pin and profile; the current approval pin equals the
+    snapshot's; and the snapshot bundle verifies against that pin and the
+    installed profile's identifier and team ID (`codesign --verify --deep
+    --strict` and the designated requirement, through macos_launcher_identity).
+    The broken bundle is moved aside, never deleted; the snapshot is copied,
+    never moved; a receipt is written; then `pool on --restore-receipt`.
+    """
+    import launcher_swap  # noqa: PLC0415 - sibling module
+    verifier = verifier or rollback_target_error
+
+    def refuse(message: str) -> int:
+        print(f"self-update: restore-snapshot REFUSED: {message}", file=sys.stderr)
+        return EXIT_REFUSED
+
+    helper = launch_helper(cfg)
+    if helper is None or not helper.get("path"):
+        return refuse("this host's installed profile has no [launch_helper]; there is no launcher to restore")
+    if installed_layout(cfg) == "v2":
+        return refuse("launcher v2 hosts recover through the launch-set pointer, not a bundle snapshot")
+    live = Path(helper["path"])
+    try:
+        installed, _ = installed_commit(cfg)
+    except (Refused, NotManaged):
+        installed = None
+    if launcher_swap.bundle_valid(live) and installed is not None:
+        return refuse(f"the live launcher {live} is valid and names {installed[:12]}; "
+                      "use `tartci fleet-macos self-update --apply` instead")
+    if not _pool_admission_closed(cfg.home):
+        return refuse("admission is open; run `tartci pool off` first")
+    snap = snapshot or newest_rollback_snapshot(cfg)
+    if snap is None:
+        return refuse(f"no rollback snapshot under {cfg.state_dir / 'rollback'}")
+    snap = snap.resolve()
+    missing = [name for name in RESTORE_SNAPSHOT_FILES if not (snap / name).exists()]
+    if missing:
+        return refuse(f"{snap} is not a rollback snapshot (missing {', '.join(missing)})")
+    if not launcher_swap.bundle_valid(snap / "TartCILauncher.app"):
+        return refuse(f"the snapshot bundle {snap / 'TartCILauncher.app'} has no executable")
+    pin_path = Path(str(helper.get("approval_sha256_path") or ""))
+    try:
+        current_pin = pin_path.read_text().strip()
+        snapshot_pin = (snap / "approved.sha256").read_text().strip()
+    except OSError as exc:
+        return refuse(f"approval pin unreadable: {exc}")
+    if not re.fullmatch(r"[0-9a-f]{64}", snapshot_pin) or current_pin != snapshot_pin:
+        return refuse(f"the approval pin {pin_path} ({current_pin[:12] or 'empty'}) is not the "
+                      f"snapshot's ({snapshot_pin[:12] or 'empty'}); restore the pin the snapshot "
+                      "was approved under first")
+    previous = (_read_json(snap / "snapshot.json") or {}).get("previous")
+    error = verifier(cfg, sys_, helper, snap / "TartCILauncher.app", snap / "profile.toml", snapshot_pin)
+    if error:
+        return refuse(f"the snapshot launcher does not verify: {error}")
+    stamp = dt.datetime.fromtimestamp(sys_.now(), dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    restore_dir = cfg.state_dir / "restore" / stamp
+    restore_dir.mkdir(parents=True, exist_ok=False)
+    candidate = live.parent / f".TartCILauncher.app.restore-{stamp}"
+    copied = sys_.run(["/usr/bin/ditto", "--noqtn", str(snap / "TartCILauncher.app"), str(candidate)])
+    if copied.rc != 0:
+        return refuse(f"cannot copy the snapshot launcher: {copied.text[:300]}")
+    # Verify the bytes that go live, not only the snapshot they came from.
+    error = verifier(cfg, sys_, helper, candidate, snap / "profile.toml", snapshot_pin)
+    if error:
+        launcher_swap.remove_tree(candidate)
+        return refuse(f"the copied launcher does not verify: {error}")
+    aside = restore_dir / "TartCILauncher.broken.app"
+    try:
+        swapped = launcher_swap.swap(live, candidate, aside)
+    except (OSError, SystemExit) as exc:
+        launcher_swap.remove_tree(candidate)
+        return refuse(f"could not put the snapshot launcher in place: {exc}")
+    record = {
+        "schema": "tartci.restore-snapshot/v1", "at": _iso(sys_.now()), "snapshot": str(snap),
+        "previous": previous, "live": str(live), "broken_moved_to": str(aside) if swapped["had_previous"] else None,
+        "pin": snapshot_pin, "team_id": helper.get("team_id"), "mode": swapped["mode"],
+    }
+    _write_json(restore_dir / "receipt.json", record)
+    print(f"self-update: restore-snapshot: {live} restored from {snap} "
+          f"(generation {str(previous)[:12]}); receipt {restore_dir / 'receipt.json'}")
+    holder = orphaned_lock_holder(cfg.home, sys_)
+    if holder is not None:
+        repaired = installed_tartci(cfg, sys_, "pool", "repair-lock")
+        print(f"self-update: restore-snapshot: lock of dead pid {holder} "
+              + ("repaired" if repaired.rc == 0 else f"not repaired: {repaired.text[:200]}"))
+    on = installed_tartci(cfg, sys_, "pool", "on", "--restore-receipt")
+    record["pool_on"] = {"rc": on.rc, "text": on.text[:500]}
+    _write_json(restore_dir / "receipt.json", record)
+    if on.rc != 0:
+        print(f"self-update: restore-snapshot: the launcher is restored, but pool on refused "
+              f"(exit {on.rc}): {on.text[:300]}\n"
+              "  next: `tartci fleet-macos self-update --apply --reinstall-current` reinstalls the "
+              "restored generation (its plists, profile and receipt), then turns the pool on",
+              file=sys.stderr)
+        return EXIT_FAILED
+    print("self-update: restore-snapshot: pool on")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="tartci fleet-macos self-update")
     parser.add_argument("--target", default=None)
@@ -6958,6 +7151,10 @@ def main(argv: list[str] | None = None) -> int:
                       help="clear a peer's away declaration on this host")
     mode.add_argument("--refresh-skew", action="store_true",
                       help="fetch main and record skew only (no other checks)")
+    mode.add_argument("--restore-snapshot", nargs="?", const="", default=None, metavar="PATH",
+                      help="when the live sealed launcher is invalid or names no installed "
+                      "commit: verify a rollback snapshot (default the newest), put its launcher "
+                      "back, and turn the pool on (docs/runbook.md)")
     parser.add_argument("--reinstall-current", action="store_true",
                         help="with --plan or --apply: reinstall the installed generation with the "
                         "current settings (to apply a settings change, such as a removed "
@@ -6989,6 +7186,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.status:
         print("\n".join(status_lines(cfg.state_dir)))
         return 0
+    if args.restore_snapshot is not None:
+        return restore_snapshot(cfg, sys_, Path(args.restore_snapshot) if args.restore_snapshot else None)
     if args.verify:
         try:
             running, source = installed_commit(cfg)

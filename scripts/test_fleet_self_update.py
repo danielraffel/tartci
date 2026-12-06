@@ -5169,6 +5169,62 @@ class SealedRollbackTests(Base):
         self.assertIn("ROLLBACK FAILED", self.last()["error"])
         self.assertNotIn("rollback installed and pool on", self.last()["error"])
 
+    def test_rollback_recovers_a_lock_orphaned_by_its_own_failed_install(self) -> None:
+        # m5studio 2026-12-06: the first install --apply died holding the pool
+        # transition lock (its restore trap aborted), so every later install
+        # attempt, the rollback install and every pool on failed "pool
+        # transition busy", and the host was left OFF.
+        lock = self.home / ".config/tartci/pool-transition.lock"
+        real_run = self.sys.run
+        seen = {"installs": 0, "repairs": 0}
+
+        def run(argv, *, cwd=None, env=None, timeout=900):
+            a = list(argv)
+            is_install = "install" in a and "--apply" in a
+            is_on = a[0] == str(self.cfg.shim) and a[1:3] == ["pool", "on"]
+            if a[-2:] == ["pool", "repair-lock"]:
+                seen["repairs"] += 1
+                self.sys.calls.append((a, cwd))
+                (lock / "pid").unlink()
+                lock.rmdir()
+                return su.Result(0, "repaired orphaned pool transition lock", "")
+            if (is_install or is_on) and lock.exists():
+                self.sys.calls.append((a, cwd))
+                return su.Result(4, "", "pool transition busy; fleet install made no change")
+            if is_install:
+                seen["installs"] += 1
+                if seen["installs"] == 1:
+                    # The failing installer's trap aborts and leaves its lock.
+                    lock.mkdir(parents=True)
+                    (lock / "pid").write_text("987654321\n")
+            return real_run(argv, cwd=cwd, env=env, timeout=timeout)
+
+        self.sys.run = run
+        self.sys.broken_target = True
+        self.assertEqual(self.apply(), su.EXIT_FAILED)
+        self.assertEqual(self.last()["status"], "rolled_back", self.last().get("error"))
+        self.assertEqual(self.sys.pool_state, "on")
+        self.assertEqual(self.sys.running(), INSTALLED)
+        self.assertFalse(lock.exists())
+        self.assertEqual(seen["repairs"], 1)
+
+    def test_a_live_lock_holder_is_never_repaired(self) -> None:
+        lock = self.home / ".config/tartci/pool-transition.lock"
+        lock.mkdir(parents=True)
+        (lock / "pid").write_text(f"{os.getppid()}\n")
+        self.sys.procs = {**getattr(self.sys, "procs", {}), os.getppid(): "alive"}
+        self.assertIsNone(su.orphaned_lock_holder(self.home, self.sys))
+        (lock / "pid").write_text("987654321\n")
+        self.assertEqual(su.orphaned_lock_holder(self.home, self.sys), 987654321)
+        (lock / "pid").write_text("garbage\n")
+        self.assertIsNone(su.orphaned_lock_holder(self.home, self.sys))
+
+    def test_failure_excerpt_keeps_the_refusal_at_the_end(self) -> None:
+        text = ("fleet install: NOTE: " + "x" * 400 + "\n"
+                "fleet-macos: installed fleet plist set does not exactly match the profile")
+        self.assertIn("does not exactly match", su.failure_excerpt(text))
+        self.assertEqual(su.failure_excerpt("short"), "short")
+
     def test_sealed_rollback_restores_bundle_and_pin_together(self) -> None:
         self.sys.broken_target = True
         self.assertEqual(self.apply(), su.EXIT_FAILED)
@@ -8343,6 +8399,142 @@ class ScanBlindDemandTests(Base):
         with mock.patch.object(su, "scan_blind_lanes", side_effect=OSError("logs unreadable")):
             self.assertSteppedAside(self.apply())
 
+
+
+class RestoreSnapshotTests(unittest.TestCase):
+    """`self-update --restore-snapshot`: m5studio 2026-12-06 was left with
+    TartCILauncher.app/Contents/Resources only, and every documented recovery
+    refused with "installed commit unknown"."""
+
+    PIN = "a" * 64
+
+    class Sys(su.System):
+        def __init__(self, test) -> None:
+            self.test, self.calls, self.clock = test, [], NOW
+            self.on_rc = 0
+
+        def now(self) -> float:
+            return self.clock
+
+        def process_start(self, pid):
+            return None
+
+        def run(self, argv, *, cwd=None, env=None, timeout=900):
+            a = list(argv)
+            self.calls.append(a)
+            if a[0] == "/usr/bin/ditto":
+                shutil.copytree(a[-2], a[-1], symlinks=True)
+                return su.Result(0, "", "")
+            if a[0] == str(self.test.cfg.shim) and a[1:3] == ["pool", "on"]:
+                return su.Result(self.on_rc, "on", "" if self.on_rc == 0 else "receipt mismatch")
+            if a[0] == str(self.test.cfg.shim) and a[1:] == ["pool", "repair-lock"]:
+                lock = self.test.home / ".config/tartci/pool-transition.lock"
+                (lock / "pid").unlink()
+                lock.rmdir()
+                return su.Result(0, "repaired", "")
+            raise AssertionError(f"unexpected {a}")
+
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.home = make_home(Path(self.td.name), sealed=True)
+        os.environ["TARTCI_HOME"] = str(self.home / ".tartci")
+        self.cfg = su.Config(home=self.home, poll_seconds=45, wait_seconds=600)
+        config = self.home / ".config/tartci"
+        self.pin = config / "m3-launcher-approved.sha256"
+        self.pin.write_text(self.PIN + "\n")
+        (config / "pool-state").write_text("off\n")
+        (config / "native-build-participation").write_text("0\n")
+        self.live = self.home / "libexec/TartCILauncher.app"
+        # The incident's shape: Contents/Resources/support left, no MacOS,
+        # no bundle.json.
+        shutil.rmtree(self.live)
+        (self.live / "Contents/Resources/support").mkdir(parents=True)
+        self.snap = self.cfg.state_dir / "rollback" / "20261206T095028Z-a643eff3edb3"
+        app = self.snap / "TartCILauncher.app"
+        (app / "Contents/MacOS").mkdir(parents=True)
+        (app / "Contents/MacOS/tartci-launcher").write_text("#!/bin/sh\n")
+        (app / "Contents/MacOS/tartci-launcher").chmod(0o755)
+        (app / "Contents/Resources").mkdir(parents=True)
+        (app / "Contents/Resources/bundle.json").write_text(json.dumps({"source_commit": INSTALLED}))
+        (self.snap / "approved.sha256").write_text(self.PIN + "\n")
+        (self.snap / "profile.toml").write_text("")
+        (self.snap / "snapshot.json").write_text(json.dumps({"previous": INSTALLED}))
+        helper = {"path": str(self.live), "approval_sha256_path": str(self.pin),
+                  "team_id": "95CX6P84C4", "identifier": "com.danielraffel.tartci.launcher"}
+        for name, value in (("launch_helper", lambda cfg: helper),
+                            ("installed_layout", lambda cfg: "v1")):
+            patcher = mock.patch.object(su, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sys = self.Sys(self)
+        self.verified: list[Path] = []
+
+    def verifier(self, error=None):
+        def check(cfg, sys_, helper, app, profile, pin):
+            self.verified.append(app)
+            self.assertEqual(pin, self.PIN)
+            self.assertEqual(helper["team_id"], "95CX6P84C4")
+            return error
+        return check
+
+    def restore(self, snapshot=None, error=None) -> int:
+        return su.restore_snapshot(self.cfg, self.sys, snapshot, verifier=self.verifier(error))
+
+    def test_restores_a_verified_snapshot_and_turns_the_pool_on(self) -> None:
+        lock = self.home / ".config/tartci/pool-transition.lock"
+        lock.mkdir()
+        (lock / "pid").write_text("987654321\n")
+        self.assertEqual(self.restore(), 0)
+        self.assertEqual(su.installed_commit(self.cfg)[0], INSTALLED)
+        self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
+        # The snapshot is copied, not moved; the broken bundle is kept aside.
+        self.assertTrue((self.snap / "TartCILauncher.app/Contents/MacOS").is_dir())
+        receipts = list((self.cfg.state_dir / "restore").glob("*/receipt.json"))
+        self.assertEqual(len(receipts), 1)
+        record = json.loads(receipts[0].read_text())
+        self.assertEqual(record["snapshot"], str(self.snap.resolve()))
+        self.assertEqual(record["pool_on"]["rc"], 0)
+        self.assertTrue((Path(record["broken_moved_to"]) / "Contents/Resources/support").is_dir())
+        # Both the snapshot and the copy that went live were verified.
+        self.assertEqual(len(self.verified), 2)
+        self.assertFalse(lock.exists())
+        self.assertIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"], self.sys.calls)
+
+    def test_refuses_when_the_live_launcher_is_valid(self) -> None:
+        shutil.rmtree(self.live)
+        shutil.copytree(self.snap / "TartCILauncher.app", self.live)
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.calls, [])
+
+    def test_refuses_while_admission_is_open(self) -> None:
+        (self.home / ".config/tartci/pool-state").write_text("on\n")
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+
+    def test_refuses_a_snapshot_under_a_different_pin(self) -> None:
+        self.pin.write_text("b" * 64 + "\n")
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.verified, [])
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+
+    def test_refuses_a_snapshot_that_does_not_verify(self) -> None:
+        self.assertEqual(self.restore(error="codesign --verify failed: team mismatch"),
+                         su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+        self.assertEqual(self.sys.calls, [])
+
+    def test_refuses_a_path_that_is_not_a_snapshot(self) -> None:
+        (self.snap / "approved.sha256").unlink()
+        self.assertEqual(self.restore(snapshot=self.snap), su.EXIT_REFUSED)
+
+    def test_pool_on_refusal_names_the_next_command(self) -> None:
+        self.sys.on_rc = 7
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.restore(), su.EXIT_FAILED)
+        self.assertIn("--reinstall-current", stderr.getvalue())
+        self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
 
 if __name__ == "__main__":
     unittest.main()
