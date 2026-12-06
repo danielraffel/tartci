@@ -7130,13 +7130,23 @@ def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
     """
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     marker = cfg.state_dir / RESTORE_MARKER_NAME
-    held = live_restore_marker(cfg, sys_)
-    if held is not None:
-        print(f"self-update: restore-snapshot REFUSED: another restore is running (pid {held.get('pid')})",
-              file=sys.stderr)
-        return EXIT_REFUSED
-    _write_json(marker, {"pid": os.getpid(), "pid_start": sys_.process_start(os.getpid()),
-                         "at": _iso(sys_.now())})
+    body = json.dumps({"pid": os.getpid(), "pid_start": sys_.process_start(os.getpid()),
+                       "at": _iso(sys_.now())})
+    for _attempt in range(2):
+        try:
+            # Exclusive create: two concurrent restores cannot both hold it.
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            held = live_restore_marker(cfg, sys_)
+            if held is not None or _attempt:
+                print("self-update: restore-snapshot REFUSED: another restore is running "
+                      f"(pid {(held or {}).get('pid')})", file=sys.stderr)
+                return EXIT_REFUSED
+            marker.unlink(missing_ok=True)  # a dead holder's marker
+            continue
+        with os.fdopen(fd, "w") as handle:
+            handle.write(body)
+        break
     try:
         blocked, interrupted = previous_run_state(cfg, sys_)
         if blocked:
@@ -7154,7 +7164,16 @@ def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
             marker.unlink(missing_ok=True)
 
 
-def snapshot_binding_error(snap: Path, record: dict, bundle: Path) -> str | None:
+def _pin_value(home: Path) -> str | None:
+    pin = python_pin_path(home)
+    try:
+        return pin.read_text().strip() or None
+    except OSError:
+        return None
+
+
+def snapshot_binding_error(snap: Path, record: dict, bundle: Path,
+                           cfg_home: Path) -> str | None:
     """Why the snapshot.json that selects the code the reinstall executes does
     not agree with the generation the verified launcher bundle proves, or None.
 
@@ -7182,10 +7201,18 @@ def snapshot_binding_error(snap: Path, record: dict, bundle: Path) -> str | None
             return f"the snapshot interpreter {chosen} is not an executable file"
         host = (_toml(snap / "profile.toml").get("host") or {})
         declared = host.get("python") if isinstance(host, dict) else None
-        if isinstance(declared, str) and declared.startswith("/") \
-                and os.path.realpath(declared) != str(real):
-            return (f"the snapshot interpreter {chosen} is not the verified profile's "
-                    f"host.python {declared}")
+        if isinstance(declared, str) and declared.startswith("/"):
+            if os.path.realpath(declared) != str(real):
+                return (f"the snapshot interpreter {chosen} is not the verified profile's "
+                        f"host.python {declared}")
+        else:
+            # The profile declares none: only an interpreter this host already
+            # runs (its pin, or an installed lane) may be named.
+            known = {os.path.realpath(v) for v in (installed_lane_python(cfg_home),
+                                                    _pin_value(cfg_home)) if v}
+            if str(real) not in known:
+                return (f"the snapshot interpreter {chosen} is not declared by the verified "
+                        "profile's host.python, nor this host's python pin or a lane's")
     return None
 
 
@@ -7260,7 +7287,7 @@ def _restore_snapshot_body(cfg: Config, sys_: System, snapshot: Path | None, *,
     error = verifier(cfg, sys_, helper, snap / "TartCILauncher.app", snap / "profile.toml", snapshot_pin)
     if error is not None:
         return refuse(f"the snapshot launcher does not verify: {error or 'no diagnostic'}")
-    mismatch = snapshot_binding_error(snap, snapshot_record, snap / "TartCILauncher.app")
+    mismatch = snapshot_binding_error(snap, snapshot_record, snap / "TartCILauncher.app", cfg.home)
     if mismatch:
         return refuse(f"the snapshot is not one generation: {mismatch}")
     marker = _read_json(cfg.state_dir / "active.json")
@@ -7376,7 +7403,7 @@ def _restore_snapshot_locked(cfg: Config, sys_: System, helper: dict, live: Path
     # Verify the bytes that go live, not only the snapshot they came from.
     error = verifier(cfg, sys_, helper, candidate, snap / "profile.toml", snapshot_pin)
     if error is None:
-        error = snapshot_binding_error(snap, _read_json(snap / "snapshot.json") or {}, candidate)
+        error = snapshot_binding_error(snap, _read_json(snap / "snapshot.json") or {}, candidate, cfg.home)
     if error is not None:
         launcher_swap.remove_tree(candidate)
         return refuse(f"the copied launcher does not verify: {error or 'no diagnostic'}")

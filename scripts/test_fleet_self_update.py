@@ -8868,6 +8868,21 @@ class RestoreSnapshotTests(unittest.TestCase):
         marker.write_text(json.dumps({"pid": 4242, "pid_start": "dead"}))
         self.assertIsNone(su.previous_run_state(self.cfg, self.sys)[0])
 
+    def test_an_undeclared_host_python_needs_a_known_interpreter(self) -> None:
+        text = re.sub(r'(?m)^python\s*=.*\n', '', (self.snap / "profile.toml").read_text())
+        (self.snap / "profile.toml").write_text(text)
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.calls, [])
+
+    def test_two_restores_cannot_both_take_the_marker(self) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / su.RESTORE_MARKER_NAME).write_text(
+            json.dumps({"pid": 4242, "pid_start": "t"}))
+        self.sys.process_start = lambda pid: "t" if pid == 4242 else None
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.calls, [])
+        self.assertTrue((self.cfg.state_dir / su.RESTORE_MARKER_NAME).exists())
+
     def test_restore_refuses_while_an_update_attempt_is_running(self) -> None:
         attempt = self.cfg.state_dir / "attempts" / "20261206T120000Z-abc.json"
         attempt.write_text(json.dumps({"mode": "apply", "status": "running", "pid": 4242,
