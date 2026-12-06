@@ -197,6 +197,9 @@ PEER_UNREADABLE_NAME = "peer-unreadable.json"
 # already current, had stopped surveying. A declared peer that CAN be read is
 # read normally, so a stale declaration never hides a peer that is back.
 PEER_AWAY_NAME = "peers-away.json"
+FLEET_REFUSALS_NAME = "fleet-refusals.json"
+LANE_CLASS_CANARIES_NAME = "lane-class-canaries.json"
+ANCHOR_HOSTS = frozenset({"studio", "m5studio"})
 # With gate demand queued, starvation is one hour past the point a dark peer
 # stops holding the turn: a single dark host must not make every other host
 # raise an issue two hours before the queue heals itself.
@@ -1433,6 +1436,116 @@ def published_peers(cfg: Config, sys_: System) -> dict[str, str]:
 
 def published_hosts(cfg: Config, sys_: System) -> list[str]:
     return list(published_peers(cfg, sys_))
+
+
+def _lane_classes(profile: Path) -> set[str]:
+    """Return the lane classes a profile enables, for anchor canary gating."""
+    if tomllib is None:
+        return set()
+    # macos_fleet_lanes needs tomllib at import time, so it loads only once
+    # this interpreter is known to have it.
+    import macos_fleet_lanes
+
+    data = tomllib.loads(profile.read_text())
+    classes: set[str] = set()
+    for lane in data.get("lane", []):
+        if not isinstance(lane, dict):
+            continue
+        declared = lane.get("v2_gate_classes")
+        if isinstance(declared, list):
+            classes.update(str(value) for value in declared)
+        elif lane.get("assignment_mode") == "event-class-v2":
+            classes.update(macos_fleet_lanes.v2_gate_classes(str(lane.get("id", "")), None))
+        for tier in lane.get("tier", []) if isinstance(lane.get("tier"), list) else []:
+            if isinstance(tier, dict) and isinstance(tier.get("label"), str):
+                classes.add(tier["label"])
+    return classes
+
+
+def _read_publication(cfg: Config, sys_: System, host: str, name: str) -> list[dict]:
+    target = published_peers(cfg, sys_).get(host)
+    ssh = peer_ssh(target) if target else None
+    if not ssh:
+        return []
+    result = sys_.run([*ssh, "cat", f"${{TARTCI_HOME:-$HOME/.tartci}}/state/self-update/{name}"], timeout=60)
+    try:
+        value = json.loads(result.out) if result.rc == 0 else []
+    except json.JSONDecodeError:
+        value = []
+    return value if isinstance(value, list) else []
+
+
+def _read_publication_file(path: Path) -> list[dict]:
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _target_is_descendant(cfg: Config, sys_: System, refused: str, target: str) -> bool:
+    if refused == target:
+        return True
+    result = sys_.run(["git", "-C", str(cfg.checkout), "merge-base", "--is-ancestor", refused, target])
+    return result.rc == 0
+
+
+def fleet_refusal_reason(cfg: Config, sys_: System, target: str) -> str | None:
+    rows = _read_publication_file(cfg.state_dir / FLEET_REFUSALS_NAME)
+    for host in published_hosts(cfg, sys_):
+        rows.extend(_read_publication(cfg, sys_, host, FLEET_REFUSALS_NAME))
+    for row in rows:
+        if isinstance(row, dict) and row.get("target") and _target_is_descendant(
+                cfg, sys_, str(row["target"]), target):
+            return (f"fleet-wide refusal: {row['target'][:12]} broke host "
+                    f"{row.get('host', 'unknown')} ({row.get('reason', 'unknown failure')}); "
+                    "operator must clear the refusal before retrying")
+    return None
+
+
+def publish_fleet_refusal(cfg: Config, target: str, reason: str, now: float) -> None:
+    path = cfg.state_dir / FLEET_REFUSALS_NAME
+    rows = _read_publication_file(path)
+    try:
+        host = (_toml(cfg.installed_profile).get("host") or {}).get("id", "unknown")
+    except (OSError, ValueError, TypeError):
+        host = "unknown"
+    rows = [row for row in rows if not (isinstance(row, dict) and row.get("target") == target)]
+    rows.append({"target": target, "host": host, "reason": reason[:500], "at": _iso(now)})
+    _write_json(path, rows)
+
+
+def clear_fleet_refusal(cfg: Config, target: str) -> None:
+    path = cfg.state_dir / FLEET_REFUSALS_NAME
+    rows = _read_publication_file(path)
+    if isinstance(rows, list):
+        _write_json(path, [row for row in rows if not (isinstance(row, dict) and row.get("target") == target)])
+
+
+def anchor_canary_reason(cfg: Config, sys_: System, me: str, target: str,
+                         profile: Path, *, override: bool = False) -> str | None:
+    if me not in ANCHOR_HOSTS or override:
+        return None
+    new_classes = _lane_classes(profile) - _lane_classes(cfg.installed_profile)
+    if not new_classes:
+        return None
+    for host in published_hosts(cfg, sys_):
+        if host == me:
+            continue
+        for row in _read_publication(cfg, sys_, host, LANE_CLASS_CANARIES_NAME):
+            if isinstance(row, dict) and row.get("target") == target \
+                    and new_classes <= set(row.get("classes", [])):
+                return None
+    return (f"anchor host {me} refuses untried lane class(es): {', '.join(sorted(new_classes))}; "
+            "the same class must install successfully on a non-anchor host first "
+            "or an operator must pass --anchor-override")
+
+
+def publish_lane_class_canary(cfg: Config, target: str, profile: Path, now: float) -> None:
+    path = cfg.state_dir / LANE_CLASS_CANARIES_NAME
+    rows = _read_publication_file(path)
+    rows.append({"target": target, "classes": sorted(_lane_classes(profile)), "at": _iso(now)})
+    _write_json(path, rows[-20:])
 
 
 def self_host_id(cfg: Config) -> str:
@@ -3910,6 +4023,13 @@ def record_pause_control(state_dir: Path, action: str, reason: str | None = None
                                 sort_keys=True) + "\n")
 
 
+def automatic_pause(state_dir: Path, reason: str, now: float) -> None:
+    """Pause scheduled updates after a host-affecting failure until resumed."""
+    _write_json(state_dir / "scheduled-pause.json",
+                {"at": _iso(now), "reason": f"automatic safety pause: {reason[:500]}"})
+    record_pause_control(state_dir, "auto-pause", reason[:500])
+
+
 def prune_refusals(state_dir: Path, now: float) -> None:
     for path, value in _attempts(state_dir):
         if value.get("status") in ("refused", "planned") \
@@ -4345,7 +4465,7 @@ def kick_waiting_peers(cfg: Config, sys_: System, me: str, receipt: Receipt) -> 
 
 def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                   explicit: bool = False, scheduled: bool = False,
-                  reinstall: bool = False) -> int:
+                  reinstall: bool = False, anchor_override: bool = False) -> int:
     now = sys_.now()
     prune_refusals(cfg.state_dir, now)
     # The last measured skew, for the behind-main alert on the paths that
@@ -4494,6 +4614,11 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
             "soaking": " (undeployed commits are still soaking)",
             "unverified": " (no soaked commit has green checks)"}.get(skew["state"], ""))
         return EXIT_NOTHING
+    if apply:
+        refusal = fleet_refusal_reason(cfg, sys_, target)
+        if refusal:
+            print(f"self-update: REFUSED: {refusal}", file=sys.stderr)
+            return EXIT_REFUSED
     receipt = Receipt(cfg, sys_, target, "apply" if apply else "plan")
     receipt.value.update(requested_target=skew.get("requested_target"),
                          selected_target=skew.get("selected_target"),
@@ -4581,6 +4706,10 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         _checkout(cfg, sys_, target)
         receipt.step("checkout", f"{cfg.checkout} detached at {target}")
         profile = checked_in_profile(cfg)
+        canary_refusal = anchor_canary_reason(cfg, sys_, me, target, profile,
+                                              override=anchor_override)
+        if canary_refusal:
+            raise Refused(canary_refusal)
         for name, args in (
                 ("support-manifest", ["support-manifest", "write", "--root", ".",
                                       "--output", ".tartci-support-manifest.json"]),
@@ -4887,6 +5016,7 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         rc = run.execute()
         if rc == EXIT_OK and receipt.value.get("status") == "succeeded":
             publish_fleet_source_verified(cfg, sys_, selected_source)
+            publish_lane_class_canary(cfg, target, profile, sys_.now())
             try:
                 kick_waiting_peers(cfg, sys_, me, receipt)
             except Exception as exc:  # noqa: BLE001 - best effort; the turn already succeeded
@@ -6477,6 +6607,9 @@ class Run:
                              now=self.sys.now(), during_stall=bool(confirmed_stall))
         self.receipt.step(status, message, ok=False)
         self.receipt.finish(status, message)
+        if self.receipt.value["host_off"] or "ROLLBACK FAILED" in message or "HOST LEFT OFF" in message:
+            automatic_pause(self.cfg.state_dir, message, self.sys.now())
+            publish_fleet_refusal(self.cfg, self.target, message, self.sys.now())
         if self.receipt.value["host_off"]:
             # Do not wait for the watchdog's 15-minute threshold: a roll that
             # leaves a gate host OFF needs an issue immediately, with the
@@ -7446,6 +7579,10 @@ def main(argv: list[str] | None = None) -> int:
                       "the installer says, guard present) without changing anything")
     mode.add_argument("--clear-halt", action="store_true",
                       help="resume automatic attempts after consecutive failures")
+    mode.add_argument("--clear-refusal", metavar="TARGET",
+                      help="clear a published fleet-wide refusal for TARGET")
+    parser.add_argument("--anchor-override", action="store_true",
+                        help="operator override for an anchor's untried lane class")
     mode.add_argument("--pause", metavar="REASON",
                       help="pause scheduled self-updates with an operator reason")
     mode.add_argument("--resume", action="store_true",
@@ -7508,6 +7645,10 @@ def main(argv: list[str] | None = None) -> int:
         _write_json(cfg.state_dir / "halt-cleared.json", {"at": _iso(sys_.now())})
         print("self-update: halt cleared; automatic attempts resume")
         return 0
+    if args.clear_refusal:
+        clear_fleet_refusal(cfg, args.clear_refusal)
+        print(f"self-update: fleet refusal cleared for {args.clear_refusal}")
+        return 0
     if args.pause is not None:
         reason = args.pause.strip()
         if not reason:
@@ -7565,7 +7706,7 @@ def main(argv: list[str] | None = None) -> int:
     target_ref = args.target or "origin/main"
     return plan_or_apply(cfg, sys_, apply=args.apply, target_ref=target_ref,
                          explicit=args.target is not None, scheduled=args.scheduled,
-                         reinstall=args.reinstall_current)
+                         reinstall=args.reinstall_current, anchor_override=args.anchor_override)
 
 
 if __name__ == "__main__":

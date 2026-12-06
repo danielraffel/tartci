@@ -1133,6 +1133,7 @@ source_authority_commit="$(verify_source_commit "$support_commit")" || source_au
   echo "fleet install could not authenticate the exact TartCI source commit" >&2
   exit 3
 }
+
 if [ -n "$launcher_target" ] && [ "$launcher_layout" = v1 ]; then
   [ "$launcher_source_commit" = "$support_commit" ] || {
     echo "fleet install requires launcher and support cohorts from the same exact commit" >&2
@@ -1242,6 +1243,10 @@ mv "$locked_config" "$PROFILE_SNAPSHOT"
 durable_file "$PROFILE_SNAPSHOT"
 
 receipt_tmp="$(mktemp "$(dirname "$RECEIPT")/.macos-fleet-install.json.XXXXXX")"
+if [ "${TARTCI_INSTALL_FAIL_AT:-}" = write-receipt ]; then
+  echo "fleet install test failure: write-receipt" >&2
+  exit 70
+fi
 "$PYTHON_BIN" "$PY" write-receipt "$PROFILE_SNAPSHOT" --agents-dir "$AGENTS_DIR" \
   --support-root "$support_root" --support-manifest "$installed_support_manifest" \
   --entrypoint "$ENTRYPOINT" --entrypoint-source "$wrapper_candidate" \
