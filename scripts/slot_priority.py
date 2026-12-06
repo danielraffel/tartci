@@ -336,8 +336,11 @@ def demand_from_detail(detail: Optional[Dict[str, Any]], promote_after: int, now
         row = (detail.get("classes") or {}).get(slot_demand.MERGE_GROUP) or {}
         group = _epoch(row.get("oldest_run_created_at"))
         # Past the bound (a detail written without it), job age ranks.
-        bound = slot_demand.GROUP_AGE_MAX_SECS
-        if group is not None and group < oldest[0] and now - group <= bound:
+        # The scanner's configured bound travels in the detail (0 = unbounded).
+        raw = detail.get("group_age_max_secs")
+        bound = slot_demand.GROUP_AGE_MAX_SECS if not isinstance(raw, (int, float)) \
+            or isinstance(raw, bool) else int(raw)
+        if group is not None and group < oldest[0] and (bound <= 0 or now - group <= bound):
             return oldest[2], str(row.get("oldest_run_created_at"))
     return oldest[2], oldest[3]
 

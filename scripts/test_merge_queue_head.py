@@ -358,8 +358,27 @@ class StaleGroupSlotTests(SlotBase):
     def test_the_ranker_ignores_a_stale_group_age_from_an_unbounded_writer(self) -> None:
         detail = self._stale(group_age_max_secs=0)
         self.assertIn("oldest_run_created_at", detail["classes"]["merge_group"])
+        del detail["group_age_max_secs"]  # a detail from a writer without the field
         cls, queued = slot_priority.demand_from_detail(detail, 2700, now_epoch())
         self.assertEqual((cls, queued), ("merge_group", t(HEAD_STERILE_CREATED)))
+
+    def test_the_ranker_uses_the_scanners_configured_bound(self) -> None:
+        # 3-day-old group: past the 48 h default, inside a 7-day configured bound.
+        wide = self._stale(group_age_max_secs=7 * 86400)
+        self.assertEqual(wide["group_age_max_secs"], 7 * 86400)
+        cls, queued = slot_priority.demand_from_detail(wide, 2700, now_epoch())
+        self.assertEqual(cls, "merge_group")
+        self.assertEqual(queued, wide["classes"]["merge_group"]["oldest_run_created_at"])
+        # 0 = unbounded, persisted by the writer and honoured by the ranker.
+        unbounded = self._stale(group_age_max_secs=0)
+        self.assertEqual(unbounded["group_age_max_secs"], 0)
+        cls, queued = slot_priority.demand_from_detail(unbounded, 2700, now_epoch())
+        self.assertEqual(queued, unbounded["classes"]["merge_group"]["oldest_run_created_at"])
+        # A tighter configured bound than the age drops it in the ranker too.
+        tight = self._stale(group_age_max_secs=7 * 86400)
+        tight["group_age_max_secs"] = 3600
+        cls, queued = slot_priority.demand_from_detail(tight, 2700, now_epoch())
+        self.assertEqual(queued, t(HEAD_STERILE_CREATED))
 
 
 class GroupAgeDetailTests(unittest.TestCase):

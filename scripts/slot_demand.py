@@ -207,6 +207,7 @@ class DemandDetail:
             "schema": SCHEMA,
             "written_at": iso(_utcnow()),
             "witness_only": self.witness_only,
+            "group_age_max_secs": self.group_age_max_secs,
             "classes": classes,
             "started": started,
         }
