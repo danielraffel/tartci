@@ -140,7 +140,7 @@ if [ -n "${TARTCI_ROLLBACK_PYTHON:-}" ]; then
 # missing or unusable one refuses the install rather than falling back.
 elif PROFILE_PYTHON="$(tartci_profile_python "$CONFIG")"; then
   # Compare the binaries, not their spellings. Homebrew's framework Python
-  # reports sys.executable as the opt/ symlink even when launched by its Cellar
+  # reports its interpreter path as the opt/ symlink even when launched by its Cellar
   # path, so self-update hands the installer TARTCI_PYTHON=/opt/homebrew/opt/...
   # for the very binary a Cellar host.python names. That note led every
   # self-update failure summary on m5studio (2026-12-06) and hid the real error.
