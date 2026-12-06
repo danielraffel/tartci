@@ -89,6 +89,12 @@ POOL_LIB="$ROOT/providers/common/pool.lib.sh"
 # launcher builder and the installed launchd helpers.
 # shellcheck disable=SC1091
 . "$ROOT/providers/common/toml-python.lib.sh"
+# The file an interpreter path resolves to (every symlink followed), or the
+# path itself when it cannot be resolved. Runs nothing it resolves.
+tartci_same_binary_path() {
+  /usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null \
+    || printf '%s\n' "$1"
+}
 # A self-update rollback reinstalls the interpreter the previous generation's
 # lanes ran (fleet_self_update sets TARTCI_ROLLBACK_PYTHON). It wins over the
 # snapshot profile's host.python, which may name a switch the preflight
@@ -133,8 +139,16 @@ if [ -n "${TARTCI_ROLLBACK_PYTHON:-}" ]; then
 # wins over the environment, the previous pin and any PATH search, and a
 # missing or unusable one refuses the install rather than falling back.
 elif PROFILE_PYTHON="$(tartci_profile_python "$CONFIG")"; then
-  if [ -n "${TARTCI_PYTHON:-}" ] && [ "$TARTCI_PYTHON" != "$PROFILE_PYTHON" ]; then
-    echo "fleet install uses the profile's host.python $PROFILE_PYTHON, not TARTCI_PYTHON=$TARTCI_PYTHON" >&2
+  # Compare the binaries, not their spellings. Homebrew's framework Python
+  # reports its interpreter path as the opt/ symlink even when launched by its Cellar
+  # path, so self-update hands the installer TARTCI_PYTHON=/opt/homebrew/opt/...
+  # for the very binary a Cellar host.python names. That note led every
+  # self-update failure summary on m5studio (2026-12-06) and hid the real error.
+  if [ -n "${TARTCI_PYTHON:-}" ] && [ "$TARTCI_PYTHON" != "$PROFILE_PYTHON" ] \
+      && [ "$(tartci_same_binary_path "$TARTCI_PYTHON")" != "$(tartci_same_binary_path "$PROFILE_PYTHON")" ]; then
+    # A different binary: the profile still wins (that is how an interpreter
+    # switch is rolled out), and the switch preflight below proves it.
+    echo "fleet install: NOTE: the profile's host.python $PROFILE_PYTHON wins over TARTCI_PYTHON=$TARTCI_PYTHON (a different binary)" >&2
   fi
   [ -x "$PROFILE_PYTHON" ] && [ ! -d "$PROFILE_PYTHON" ] || {
     echo "fleet install: the profile's host.python is not an executable file: $PROFILE_PYTHON" >&2
@@ -320,6 +334,21 @@ done <<<"$persistent_output"
 candidates=()
 while IFS= read -r candidate; do candidates+=("$candidate"); done < <(find "$plan_dir" -maxdepth 1 -type f -name '*.plist' -print | sort)
 [ "${#candidates[@]}" -gt 0 ] || { echo "fleet profile rendered no LaunchAgents" >&2; exit 2; }
+# The receipt counts installed LaunchAgents by family. A rendered plist outside
+# every family is refused by write-receipt only after the launcher swap, which
+# for self-update means after the drain; refuse it here, before any of that
+# (this block runs for --preflight too). m5studio, 2026-12-06: a linux-fleet
+# plist the receipt did not count.
+"$PYTHON_BIN" - "$plan_dir" "$ROOT" <<'PY' || exit 3
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[2]) / "scripts"))
+import macos_fleet_lanes as fleet
+unmanaged = fleet.unmanaged_rendered_names([p.name for p in Path(sys.argv[1]).glob("*.plist")])
+if unmanaged:
+    raise SystemExit("fleet install refused before any change: the install receipt would not count "
+                     "these rendered LaunchAgents: " + ", ".join(unmanaged))
+PY
 is_expected_name() {
   local wanted="$1" candidate
   for candidate in ${candidates[@]+"${candidates[@]}"}; do
@@ -501,6 +530,8 @@ wrapper_touched=0
 launcher_target=""
 launcher_candidate=""
 launcher_backup=""
+launcher_had_previous=0
+launcher_swap_candidate=""
 launcher_touched=0
 launcher_unchanged=0
 launcher_layout=""
@@ -542,10 +573,15 @@ rollback() {
     fi
   fi
   if [ "$launcher_touched" = 1 ]; then
-    rm -rf -- "$launcher_target"
-    if [ -n "$launcher_backup" ] && { [ -e "$launcher_backup" ] || [ -L "$launcher_backup" ]; }; then
-      mv -f "$launcher_backup" "$launcher_target" || true
-    fi
+    # Rename the failed bundle aside and the previous one back; never
+    # `rm -rf` the live path. The new bundle's support tree is read-only, so
+    # an in-place removal stopped half way and left a launcher without
+    # Contents/MacOS (m5studio, 2026-12-06).
+    "$PYTHON_BIN" "$ROOT/scripts/launcher_swap.py" restore --target "$launcher_target" \
+      --backup "$launcher_backup" --aside "$backup_dir/TartCILauncher.failed.app" \
+      --candidate "$launcher_swap_candidate" \
+      --had-previous "$launcher_had_previous" >&2 \
+      || echo "FINDING launcher_restore_failed: rollback could not put the previous launcher back at $launcher_target; it is kept in $backup_dir" >&2
   fi
   if [ "$wrapper_touched" = 1 ]; then
     rm -f "$ENTRYPOINT"
@@ -586,6 +622,11 @@ rollback() {
 cleanup() {
   local rc=$?
   trap - EXIT
+  # Every restore step and the lock release below must run even when one of
+  # them fails: under errexit a single failed step (the in-place launcher
+  # removal on m5studio, 2026-12-06) aborted the trap, so nothing after it was
+  # restored and the pool transition lock was orphaned.
+  set +e
   if [ "$rc" -ne 0 ]; then
     rollback
     # A failed pointer restore is its own failure: never the install's
@@ -602,7 +643,10 @@ cleanup() {
   # because this trap runs under `set -e` the failure aborts cleanup BEFORE the
   # lock release below -- orphaning the pool transition lock and wedging the
   # host on "pool transition busy" until a manual idle-proven repair.
-  if [ -n "$launcher_candidate" ] && [ -e "$launcher_candidate" ]; then
+  # Once a swap was attempted, the candidate path may hold the PREVIOUS
+  # bundle (a swap that died after its exchange); rollback's restore owns it
+  # then and removes it only when it is the new one.
+  if [ "$launcher_touched" != 1 ] && [ -n "$launcher_candidate" ] && [ -e "$launcher_candidate" ]; then
     chmod -R u+w -- "$launcher_candidate" 2>/dev/null || true
     rm -rf -- "$launcher_candidate" || true
   fi
@@ -1111,14 +1155,16 @@ elif [ -n "$launcher_target" ]; then
     exit 3
   fi
   if [ -e "$launcher_target" ] || [ -L "$launcher_target" ]; then
-    launcher_backup="$backup_dir/TartCILauncher.previous.app"
-    mv "$launcher_target" "$launcher_backup"
-    durable_directory "$(dirname "$launcher_target")"
-    durable_directory "$backup_dir"
+    launcher_had_previous=1
   fi
+  launcher_backup="$backup_dir/TartCILauncher.previous.app"
   launcher_touched=1
+  launcher_swap_candidate="$launcher_candidate"
   durable_tree "$launcher_candidate"
-  mv "$launcher_candidate" "$launcher_target"
+  # One exchange: the launcher path always names a whole bundle, and the
+  # previous one is kept in the backup for rollback() (scripts/launcher_swap.py).
+  "$PYTHON_BIN" "$ROOT/scripts/launcher_swap.py" swap --target "$launcher_target" \
+    --candidate "$launcher_candidate" --backup "$launcher_backup" >/dev/null
   launcher_candidate=""
   durable_tree "$launcher_target"
   verify_launcher "$launcher_target" "$launcher_source_commit" >/dev/null
@@ -1293,11 +1339,22 @@ PY
 then
   echo "fleet install: WARNING: could not install $LEASED_BUILD_ENTRYPOINT; the next install retries" >&2
 fi
+while IFS=$'\t' read -r shadow installed name; do
+  [ -n "$shadow" ] || continue
+  echo "fleet install: NOTICE: $shadow is a stale hand-placed copy of $name;" \
+    "the tracked one is $installed. Remove it (or put ~/.local/bin first on PATH)" \
+    "so agents run the installed copy." >&2
+done < <("$PYTHON_BIN" "$ROOT/scripts/entrypoint_shadow.py" "$HOME" "$PATH")
 stale_leased_build="$HOME/bin/leased-build"
 if [ -f "$stale_leased_build" ] && ! cmp -s "$stale_leased_build" "$support_root/scripts/leased-build"; then
-  echo "fleet install: NOTICE: $stale_leased_build is a stale hand-placed copy of leased-build;" \
-    "the tracked one is $LEASED_BUILD_ENTRYPOINT. Remove it (or put ~/.local/bin first on PATH)" \
-    "so agents run the installed copy." >&2
+  case ":$PATH:" in
+    *:"$HOME/bin":*) ;;
+    *)
+      echo "fleet install: NOTICE: $stale_leased_build is a stale hand-placed copy of leased-build;" \
+        "the tracked one is $LEASED_BUILD_ENTRYPOINT. Remove it (or put ~/.local/bin first on PATH)" \
+        "so agents run the installed copy." >&2
+      ;;
+  esac
 fi
 # Shared object stores this host lists get no automatic git maintenance: one
 # store's background repacks ran 53 at once on m3 (2026-10-16). No list, no-op.

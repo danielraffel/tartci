@@ -343,6 +343,30 @@ class LauncherLayoutTests(unittest.TestCase):
         self.assertIn(f"a launcher v2 app at {app}", finding.detail)
 
 
+class EntrypointShadowTests(unittest.TestCase):
+    def test_path_shadow_is_a_problem_and_names_both_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp) / "home"
+            shadow_dir = home / "bin"
+            installed_dir = home / ".local" / "bin"
+            shadow_dir.mkdir(parents=True)
+            installed_dir.mkdir(parents=True)
+            for path in (shadow_dir / "leased-build", installed_dir / "leased-build"):
+                path.write_text("#!/bin/sh\n")
+                path.chmod(0o755)
+            value = {"home": str(home), "path": f"{shadow_dir}:{installed_dir}",
+                     "shadows": [{"name": "leased-build", "shadow": str(shadow_dir / "leased-build"),
+                                  "installed": str(installed_dir / "leased-build")}]}
+            finding = fd.check_entrypoint_shadow(value)
+        self.assertEqual(finding.state, fd.PROBLEM)
+        self.assertIn(str(shadow_dir / "leased-build"), finding.detail)
+        self.assertIn(str(installed_dir / "leased-build"), finding.detail)
+
+    def test_no_shadow_is_ok(self):
+        finding = fd.check_entrypoint_shadow({"shadows": []})
+        self.assertEqual((finding.state, finding.code), (fd.OK, "entrypoints_unshadowed"))
+
+
 # ── 3. Can this host drain ─────────────────────────────────────────────────
 
 

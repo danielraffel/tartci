@@ -3215,7 +3215,12 @@ fleet`), and check GitHub's job history against it with
   or was partial, steps the host aside like a floor refusal: nothing is
   drained, `waiting.json` is withdrawn so a peer with a lighter queue can go,
   and the receipt's `queue-light` step names the count. A host that serves no
-  published gate registration is always light. After
+  published gate registration is always light. A host a failed update left
+  off (`last.json` `host_off` with no pool-state change since, pool off,
+  participation 0, no Tart hold) skips
+  the gate, since a drain idles no slot there; a host an operator turned off
+  still honours it.
+  After
   `queue_heavy_max_defer_seconds` (default 3 h, below both starvation bounds)
   in the update queue, or that long behind main (the oldest undeployed commit's
   age past the soak, counted from no earlier than the host's last turn), the
@@ -3228,6 +3233,39 @@ fleet`), and check GitHub's job history against it with
   self-updates and once sat idle 25 minutes while gate jobs waited.
   `pool status` reports the host as `stepped aside, holding no update turn`.
   It exits 0 when a peer was also out of service, otherwise 3.
+- **A capacity change waits a shorter heavy-queue bound (opt-in).** With
+  `[self_update] capacity_max_defer_seconds` set in a host's profile (0, the
+  default, is off; otherwise at least 1800, and a value below the soak is
+  treated as off), a heavy queue holds a capacity-class update for that long
+  past the commit's soak instead of 3 h. A host takes at most one such
+  fast-path drain per `queue_heavy_max_defer_seconds` window (counted from
+  its receipts); after that a capacity change waits the 3 h bound, so a
+  stream of profile commits cannot keep it draining. A commit is capacity-class for a host
+  when it changes that host's checked-in profile or the slot scheduler
+  (`scripts/slot_priority.py`, `slot_demand.py`, `queue_scan.py`) and
+  otherwise only other profiles, `fleet/advertised-labels.json`, tests or docs
+  (`scripts/deploy_class.py`). Only commits this update installs count
+  (installed..target), the clock starts no earlier than the host's last turn,
+  and a commit that also changes anything else waits the full bound. The class
+  is read from the diff, not a commit trailer: a trailer is self-certified,
+  sits on the PR's commits rather than main's merge commit, and cannot say
+  which host a change is for. The soak, green checks, the one-host turn, the
+  drain and the wait for in-flight jobs are unchanged, so the shorter bound
+  only moves when a host gives up gate capacity, not whether it waits for
+  running jobs. The receipt's `queue-light` step names the commit (`deploy
+  class capacity`). On 2026-12-06 the Pulp slot reserve (#1536, m3 and
+  m5studio) waited out the backlog it was merged to relieve while m1 took the
+  turn on the 3 h bound and waited 54+ min for an in-flight Vellum proof.
+  Which code classifies: on a sealed host the target's own orchestrator runs
+  the gates (`handoff_target_orchestrator`), so the target's copy of
+  `scripts/deploy_class.py` classifies the range and a commit can change how
+  it is itself classified. The bound is read from the installed profile, so a
+  commit cannot turn the fast path on for itself. On an unsealed host the
+  installed generation classifies, from the update after the one that
+  installs this. The scheduler scripts are not inert (the renderer and
+  self-update import them); counting them is acceptable because the class
+  only moves a drain earlier, and the soak, green checks, validate and
+  install-with-rollback still gate them.
 - **A peer declared away stops holding the turn while it is unreachable.**
   For a host that leaves the fleet on purpose (a travelling laptop with its
   pool off), declare it on every host that surveys it:
@@ -3419,6 +3457,11 @@ fleet`), and check GitHub's job history against it with
   08:40Z to 17:16Z: two updates and their rollbacks could not `pool on`
   because the launch helper's volume probe timed out on a stalled Workshop
   volume, and the same-target guard then refused every scheduled run.
+  When that `pool on` fails with "launcher bundle executable is invalid", or
+  self-update says "installed commit unknown", the live launcher itself is
+  broken and no automatic recovery can proceed: use
+  `tartci fleet-macos self-update --restore-snapshot` (above, next to
+  `pool repair-lock`).
 - **Serving truth: is this host taking the gate work it serves?**
   (`scripts/serving_truth_alarm.py`). Every watchdog pass, each host judges
   only itself, never a peer: its own lane event logs
@@ -4835,6 +4878,56 @@ lanes change.
   busy state is unreadable): wait for the job, or use `pool drain`, and re-run
   it. Reach for `pool off --force` (or `--now`) only when killing that job is
   intended; `pool off --plan` names the lane and process first.
+  Self-update runs `pool repair-lock` itself, under the same rules, before
+  each install attempt and each `pool on` when the lock's recorded holder is
+  dead: on m5studio (2026-12-06) its own failed installer left the lock and
+  the rollback and every `pool on` after it said "pool transition busy".
+- `tartci fleet-macos self-update --restore-snapshot [PATH]`: put a rollback
+  snapshot's sealed launcher back when the live one is broken. Use it when a
+  failed self-update left `~/.local/libexec/TartCILauncher.app` without
+  `Contents/MacOS` ("launcher bundle executable is invalid") or with no
+  `bundle.json`, so self-update and the watchdog refuse with "installed commit
+  unknown (no source_commit in sealed launcher)". PATH defaults to the newest
+  complete snapshot under `~/.tartci/state/self-update/rollback/`. It refuses
+  unless the live launcher is invalid or names no commit, admission is closed
+  (`pool off`, participation `0`), the snapshot has its bundle,
+  `approved.sha256`, `profile.toml` and `snapshot.json`, the current approval
+  pin equals the snapshot's (a failed rollback's `pin-restore` already put it
+  back), and the snapshot bundle verifies against that pin and the installed
+  profile's identifier and Team ID (`codesign --verify --deep --strict` with
+  the designated requirement, through `macos_launcher_identity.py verify`).
+  It refuses while `active.json` names a live self-update run, holds the pool
+  transition lock while it copies the snapshot beside the live path, verifies
+  the copy, reads admission again and swaps it in with one exchange, keeping
+  the broken bundle in
+  `~/.tartci/state/self-update/restore/<UTC>/TartCILauncher.broken.app` and
+  writing `receipt.json` there. A failed install also rewrote the installed
+  profile and re-rendered the plists, so the launcher alone is not the
+  generation: it then reinstalls the snapshot's generation exactly as an
+  update's rollback does (the update checkout at the snapshot's commit, the
+  snapshot's `profile.toml`, `--launch-helper-source` the snapshot bundle, its
+  launcher layout and `TARTCI_ROLLBACK_PYTHON`), which restores the profile,
+  plists and receipt together. It runs `pool on --restore-receipt` only when
+  the receipt and profile on disk are then the snapshot's and the failed
+  update's receipt says the pool was on (not held) before it ran and nobody
+  has changed the pool state since; a host an operator turned off stays off.
+  Before anything runs it publishes `restore-active.json` (its pid), which a
+  scheduled update's `previous_run_state` and its post-announce check refuse on,
+  and it keeps that marker through the reinstall and `pool on`; it refuses
+  itself while an update run, an installer or an unrecovered interrupted
+  receipt exists. It also refuses a snapshot whose `snapshot.json` disagrees
+  with the verified bundle: `previous` must equal the commit the bundle is
+  sealed to (`bundle.json` `source_commit`), and the interpreter must be an
+  absolute executable that matches the snapshot profile's `host.python` and
+  its own `python_pin`. A verifier that exits nonzero without output still
+  refuses, and `pool on` needs the receipt's `pool_prior` to say `on`,
+  `participating: true` and `held: false` explicitly.
+  It restores v1 launcher snapshots only. Snapshots also
+  record the plists (name and SHA-256) and profile digest the previous
+  generation had installed, for diagnosis. The installed generation on such a
+  host may predate this flag, and self-update cannot deliver it while the
+  installed commit is unknown: run it from a TartCI checkout that has it
+  (`./tartci fleet-macos self-update --restore-snapshot`).
 - **Who changed the pool.** Every `tartci pool on|off|drain|undrain`, and
   every `tartci launchd reload` except `--dry-run`, appends one JSON line to
   `~/Library/Logs/tartci/manual-changes.log`. A refused attempt is recorded

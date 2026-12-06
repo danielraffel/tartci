@@ -6,6 +6,7 @@ testing_support.skip_module_without_tomllib()
 import json
 import os
 import pty
+import re
 import select
 import plistlib
 import shlex
@@ -450,7 +451,8 @@ class InstallMacosFleetTests(unittest.TestCase):
         refused.write_text("2026-10-15T09:00:00Z\tcom.danielraffel.tartci.reclaim\tno pin\n")
         result = self.run_installer("--apply", TARTCI_PYTHON=str(other))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("uses the profile's host.python", result.stderr)
+        self.assertIn("host.python", result.stderr)
+        self.assertIn("wins over TARTCI_PYTHON", result.stderr)
         expected = os.path.realpath(declared)
         installed = list(self.agents.glob("*macos-fleet*.plist"))
         env = plistlib.loads(installed[0].read_bytes())["EnvironmentVariables"]
@@ -459,6 +461,28 @@ class InstallMacosFleetTests(unittest.TestCase):
         self.assertEqual(pin.read_text().strip(), expected)
         self.assertFalse((self.home / ".tartci/state/interpreter-refused").exists())
         self.assertIn(f"pinned interpreter {expected}", result.stdout)
+
+    def test_profile_python_and_a_symlink_to_it_are_the_same_binary(self) -> None:
+        # m5studio 2026-12-06: host.python named the Cellar binary and
+        # self-update passed TARTCI_PYTHON as Homebrew's opt/ symlink to the
+        # same file (framework Python reports that as sys.executable). The
+        # installer called them different, and that line led every failure
+        # summary. Same file: no note, and the install pins the profile path.
+        cellar = self.root / "Cellar/python@3.12/3.12.15/bin"
+        cellar.mkdir(parents=True)
+        declared = cellar / "python3.12"
+        shutil.copy2(sys.executable, declared)
+        declared.chmod(0o755)
+        opt = self.root / "opt/python@3.12/bin"
+        opt.mkdir(parents=True)
+        (self.root / "opt/python@3.12/bin/python3.12").symlink_to(declared)
+        self.set_profile_python(declared)
+        result = self.run_installer("--apply", TARTCI_PYTHON=str(opt / "python3.12"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("TARTCI_PYTHON=", result.stderr)
+        env = plistlib.loads(next(self.agents.glob("*macos-fleet*.plist")).read_bytes())[
+            "EnvironmentVariables"]
+        self.assertEqual(env["TARTCI_PYTHON"], os.path.realpath(declared))
 
     def pin_mise(self, binary: Path, sha256: str) -> None:
         self.config.write_text(self.config.read_text()
@@ -825,6 +849,42 @@ class InstallMacosFleetTests(unittest.TestCase):
         self.assertIn("could not authenticate", result.stderr)
         self.assertNotIn("unbound variable", result.stderr)
 
+    def add_linux_lane(self) -> None:
+        block = re.search(r"^\[\[linux_lane\]\]\n(?:(?!^\[).*\n)*",
+                          (ROOT / "profiles/m5studio-macos-fleet.toml").read_text(), re.MULTILINE)
+        self.assertIsNotNone(block)
+        self.config.write_text(self.config.read_text() + "\n" + block.group(0))
+
+    def test_apply_with_an_enabled_linux_lane_writes_a_receipt(self) -> None:
+        # m5studio 2026-12-06: the receipt did not count the linux-fleet
+        # plist, so install --apply failed at write-receipt after the swap.
+        self.add_linux_lane()
+        result = self.run_installer("--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads((self.home / ".config/tartci/macos-fleet-install.json").read_text())
+        self.assertTrue(any("linux-fleet" in name for name in receipt["plists"]))
+
+    def test_preflight_refuses_a_rendered_plist_the_receipt_would_not_count(self) -> None:
+        # The same class of failure, caught before drain: a family the
+        # receipt does not count refuses --preflight, which self-update runs
+        # while the host is still serving.
+        self.add_linux_lane()
+        mutant_root = self.root / "mutant-families"
+        shutil.copytree(ROOT, mutant_root, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        lanes = mutant_root / "scripts/macos_fleet_lanes.py"
+        family = '    "com.danielraffel.tartci.tart-runner-linux-fleet.*.plist",\n'
+        self.assertIn(family, lanes.read_text())
+        lanes.write_text(lanes.read_text().replace(family, "", 1))
+        before = sorted(p.name for p in self.agents.iterdir())
+        result = self.run_installer("--preflight", installer_root=mutant_root)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("would not count", result.stderr)
+        self.assertIn("linux-fleet", result.stderr)
+        self.assertEqual(before, sorted(p.name for p in self.agents.iterdir()))
+        # Control, same instrument: the real families pass the preflight.
+        control = self.run_installer("--preflight")
+        self.assertEqual(control.returncode, 0, control.stderr)
+
     def test_mutant_removing_bound_assignment_fails_bound_fixture(self) -> None:
         mutant_root = self.root / "mutant-installer"
         shutil.copytree(
@@ -1120,6 +1180,38 @@ class InstallMacosFleetTests(unittest.TestCase):
         self.assertEqual(len(installed), 1)
         environment = plistlib.loads(installed[0].read_bytes())["EnvironmentVariables"]
         self.assertEqual(Path(environment["TARTCI_PYTHON"]).name, "python3.12")
+
+    def test_a_failing_rollback_step_still_restores_the_rest_and_releases_the_lock(self) -> None:
+        # m5studio 2026-12-06: one rollback step failed (rm -rf of a read-only
+        # launcher) and, under errexit, the trap stopped there: the previous
+        # plists stayed retired, the wrapper and receipt temporaries stayed
+        # behind, and the pool transition lock was orphaned (holder dead), so
+        # the self-update rollback and every pool on said "pool transition busy".
+        first = self.run_installer("--apply")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        before = {p.name: p.read_bytes() for p in self.agents.glob("*.plist")}
+        mutant_root = self.root / "mutant-rollback"
+        shutil.copytree(ROOT, mutant_root, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        installer = mutant_root / "scripts/install_macos_fleet.sh"
+        source = installer.read_text()
+        head = "rollback() {\n  local i target backup\n"
+        receipt_step = 'receipt_tmp="$(mktemp "$(dirname "$RECEIPT")/.macos-fleet-install.json.XXXXXX")"\n'
+        self.assertIn(head, source)
+        self.assertIn(receipt_step, source)
+        source = source.replace(head, head + "  false  # a rollback step that fails\n", 1)
+        source = source.replace(receipt_step, receipt_step + "exit 9  # fail after the swap\n", 1)
+        installer.write_text(source)
+        # Something must change for the rollback to have work: render a new
+        # plist body by changing the profile.
+        self.config.write_text(self.config.read_text().replace(
+            f'log_root = "{self.home}/logs"\n', f'log_root = "{self.home}/logs2"\n'))
+        failed = self.run_installer("--apply", installer_root=mutant_root)
+        self.assertEqual(failed.returncode, 9, failed.stderr)
+        self.assertFalse((self.home / ".config/tartci/pool-transition.lock").exists(),
+                         "the lock must be released even when a rollback step fails")
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.agents.glob("*.plist")})
+        self.assertEqual([], list((self.home / ".config/tartci").glob(".macos-fleet-install.json.*")))
+        self.assertEqual([], list(self.bin.glob(".tartci-wrapper.*")))
 
     def test_sigkill_after_receipt_is_fail_closed_and_reinstall_recovers(self) -> None:
         crashed = self.run_installer(
