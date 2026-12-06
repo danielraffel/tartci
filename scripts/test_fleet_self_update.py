@@ -6,6 +6,7 @@ from __future__ import annotations
 import testing_support  # noqa: E402
 testing_support.skip_module_without_tomllib()
 import contextlib
+import hashlib
 import datetime as dt
 import io
 import json
@@ -1236,6 +1237,52 @@ class QueueLightTests(Base):
         self.demand(2)
         self.assertSteppedAsideForQueue(self.apply())
         self.assertIn("2 queued gate jobs", self.receipt()["error"])
+
+    def pool_off(self) -> None:
+        config = self.home / ".config/tartci"
+        (config / "pool-state").write_text("off\n")
+        (config / "native-build-participation").write_text("0\n")
+
+    def left_off_by_failed_update(self) -> None:
+        self.pool_off()
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        su._write_json(self.cfg.state_dir / "last.json", {
+            "status": "failed", "host_off": True, "pool_state": "off",
+            "at": su._iso(NOW - 3600), "target": T_NEW})
+
+    def test_an_operator_off_host_still_honours_the_queue_gate(self) -> None:
+        # Control, same instrument: off by an operator (m5 away, a
+        # quiet-window drain), not by a failed update. The gate applies.
+        self.demand(17)
+        self.pool_off()
+        self.assertSteppedAsideForQueue(self.apply())
+
+    def test_a_host_already_off_skips_the_queue_gate(self) -> None:
+        # m5studio 2026-12-06: a host a failed update left off refused its
+        # recovery reinstall for 17 queued jobs it could not serve anyway.
+        self.demand(17)
+        self.left_off_by_failed_update()
+        self.apply()
+        self.assertFalse(self.receipt().get("stepped_aside"), self.receipt().get("error"))
+        self.assertIn("a failed update left this host off", self.queue_step())
+
+    def test_a_host_already_off_skips_the_queue_gate_in_a_plan(self) -> None:
+        self.demand(17)
+        self.left_off_by_failed_update()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.plan()
+        self.assertNotIn("gate queue is heavy", stdout.getvalue())
+
+    def test_a_reinstall_of_a_host_already_off_skips_the_queue_gate(self) -> None:
+        # The live m5studio recovery: `--reinstall-current --plan` refused
+        # for 17 queued jobs on a host that was already off.
+        self.demand(17)
+        self.left_off_by_failed_update()
+        self.sys.log_lines = ""   # the installed commit is current
+        su.plan_or_apply(self.cfg, self.sys, apply=True, target_ref="origin/main", reinstall=True)
+        self.assertFalse(self.receipt().get("stepped_aside"), self.receipt().get("error"))
+        self.assertIn("a failed update left this host off", self.queue_step())
 
     def test_a_light_queue_takes_the_turn(self) -> None:
         # Control for the heavy case, same instrument: one queued job is light.
@@ -5208,6 +5255,35 @@ class SealedRollbackTests(Base):
         self.assertFalse(lock.exists())
         self.assertEqual(seen["repairs"], 1)
 
+    def test_the_snapshot_records_the_previous_generations_plists(self) -> None:
+        # For diagnosis: m5studio's failed install re-rendered all 7 plists,
+        # and nothing recorded what the previous generation had installed.
+        import plistlib  # noqa: PLC0415
+        agents = self.home / "Library" / "LaunchAgents"
+        agents.mkdir(parents=True, exist_ok=True)
+        lanes = {"com.danielraffel.tartci.tart-runner-macos-fleet.m3.pulp-gate.plist": b"",
+                 "com.danielraffel.tartci.tart-runner-linux-fleet.m3.fh-ci.plist": b""}
+        for name in lanes:
+            body = plistlib.dumps({"Label": name[:-6]})
+            (agents / name).write_bytes(body)
+            lanes[name] = body
+        (agents / "com.example.unrelated.plist").write_bytes(b"x")
+        self.sys.broken_target = True
+        self.apply()
+        snapshots = list((self.cfg.state_dir / "rollback").glob("*/snapshot.json"))
+        self.assertEqual(len(snapshots), 1)
+        recorded = json.loads(snapshots[0].read_text())
+        self.assertEqual(recorded["plists"], {
+            name: hashlib.sha256(body).hexdigest() for name, body in lanes.items()})
+        self.assertRegex(recorded["profile_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_plist_families_match_the_receipts(self) -> None:
+        try:
+            import macos_fleet_lanes  # noqa: PLC0415
+        except ModuleNotFoundError:
+            self.skipTest("macos_fleet_lanes needs tomllib")
+        self.assertEqual(su.MANAGED_PLIST_GLOBS, macos_fleet_lanes.MANAGED_PLIST_GLOBS)
+
     def test_a_live_lock_holder_is_never_repaired(self) -> None:
         lock = self.home / ".config/tartci/pool-transition.lock"
         lock.mkdir(parents=True)
@@ -8412,9 +8488,18 @@ class RestoreSnapshotTests(unittest.TestCase):
         def __init__(self, test) -> None:
             self.test, self.calls, self.clock = test, [], NOW
             self.on_rc = 0
+            self.install_rc = 0
+            self.install_restores = True   # the rollback install rewrites the disk
+            self.installs: list[tuple[list[str], dict]] = []
 
         def now(self) -> float:
             return self.clock
+
+        def sleep(self, seconds: float) -> None:
+            self.clock += seconds
+
+        def run_critical(self, argv, *, cwd=None, env=None, timeout=900, record=None):
+            return self.run(argv, cwd=cwd, env=env, timeout=timeout)
 
         def process_start(self, pid):
             return None
@@ -8425,6 +8510,20 @@ class RestoreSnapshotTests(unittest.TestCase):
             if a[0] == "/usr/bin/ditto":
                 shutil.copytree(a[-2], a[-1], symlinks=True)
                 return su.Result(0, "", "")
+            if a[:2] == ["git", "-C"] and "checkout" in a:
+                return su.Result(0, "", "")
+            if a[:2] == ["./tartci", "support-manifest"]:
+                return su.Result(0, "", "")
+            if a[:3] == ["./tartci", "fleet-macos", "install"] and "--apply" in a:
+                self.installs.append((a, dict(env or {})))
+                if self.install_rc == 0 and self.install_restores:
+                    config = self.test.home / ".config/tartci"
+                    (config / "macos-fleet-install.json").write_text(
+                        json.dumps({"support": {"source_commit": INSTALLED}}))
+                    (config / "macos-fleet-profile.toml").write_bytes(
+                        Path(a[3]).read_bytes())
+                return su.Result(self.install_rc, "", "" if self.install_rc == 0 else
+                                 "fleet-macos: installed fleet plist set does not exactly match")
             if a[0] == str(self.test.cfg.shim) and a[1:3] == ["pool", "on"]:
                 return su.Result(self.on_rc, "on", "" if self.on_rc == 0 else "receipt mismatch")
             if a[0] == str(self.test.cfg.shim) and a[1:] == ["pool", "repair-lock"]:
@@ -8460,11 +8559,28 @@ class RestoreSnapshotTests(unittest.TestCase):
         (app / "Contents/Resources").mkdir(parents=True)
         (app / "Contents/Resources/bundle.json").write_text(json.dumps({"source_commit": INSTALLED}))
         (self.snap / "approved.sha256").write_text(self.PIN + "\n")
-        # The on-disk generation is the snapshot's: its receipt and profile.
+        # last.json and the failed attempt: the pool was on before it.
+        attempt = self.cfg.state_dir / "attempts" / "20261206T094613Z-0ec9ab6cf106.json"
+        attempt.parent.mkdir(parents=True, exist_ok=True)
+        self.attempt = attempt
+        attempt.write_text(json.dumps({"pool_prior": {
+            "state": "on", "held": False, "participating": True, "set_by": None}}))
+        (self.cfg.state_dir / "last.json").write_text(json.dumps({
+            "status": "failed", "host_off": True, "pool_state": "off",
+            "at": "2026-12-06T10:41:39Z", "receipt": str(attempt)}))
+        # The incident's disk: the failed install left its own profile and
+        # plists; the receipt is the previous generation's.
         (self.snap / "profile.toml").write_bytes((config / "macos-fleet-profile.toml").read_bytes())
+        (config / "macos-fleet-profile.toml").write_text(
+            (config / "macos-fleet-profile.toml").read_text() + "\n# the failed generation\n")
         (config / "macos-fleet-install.json").write_text(
             json.dumps({"support": {"source_commit": INSTALLED}}))
-        (self.snap / "snapshot.json").write_text(json.dumps({"previous": INSTALLED}))
+        self.python = Path(self.td.name) / "python3.12"
+        self.python.write_text("#!/bin/sh\n")
+        self.python.chmod(0o755)
+        (self.snap / "snapshot.json").write_text(json.dumps({
+            "previous": INSTALLED, "launcher_layout": "v1", "python": str(self.python),
+            "python_pin": str(self.python)}))
         helper = {"path": str(self.live), "approval_sha256_path": str(self.pin),
                   "team_id": "95CX6P84C4", "identifier": "com.danielraffel.tartci.launcher"}
         for name, value in (("launch_helper", lambda cfg: helper),
@@ -8533,27 +8649,74 @@ class RestoreSnapshotTests(unittest.TestCase):
         (self.snap / "approved.sha256").unlink()
         self.assertEqual(self.restore(snapshot=self.snap), su.EXIT_REFUSED)
 
-    def test_pool_on_is_not_run_when_the_disk_is_another_generation(self) -> None:
-        # Fable on tartci#1566 / m5studio: the failed generation's plists and
-        # profile stayed on disk; pool on would serve them with the old launcher.
-        for change in ("receipt", "profile"):
-            with self.subTest(change=change):
+    def test_reinstalls_the_snapshot_generation_before_pool_on(self) -> None:
+        # m5studio 2026-12-06 (live recovery): a launcher-only restore failed
+        # live-launcher-verify on the failed install's profile, and a
+        # profile-only one failed pool on on its re-rendered plists. The
+        # rollback install restores profile, plists and receipt together.
+        self.assertEqual(self.restore(), 0)
+        self.assertEqual(len(self.sys.installs), 1)
+        argv, env = self.sys.installs[0]
+        self.assertEqual(argv[3], str(self.snap.resolve() / "profile.toml"))
+        self.assertIn("--launch-helper-source", argv)
+        self.assertEqual(argv[argv.index("--launch-helper-source") + 1],
+                         str(self.snap.resolve() / "TartCILauncher.app"))
+        self.assertEqual(argv[argv.index("--launcher-layout") + 1], "v1")
+        self.assertEqual(env.get("TARTCI_ROLLBACK_PYTHON"), str(self.python))
+        self.assertIn(["git", "-C", str(self.cfg.checkout), "checkout", "--quiet", "--detach",
+                       "--force", INSTALLED], self.sys.calls)
+        # Installed from the snapshot commit, then pool on, in that order.
+        install_at = next(i for i, c in enumerate(self.sys.calls) if "install" in c)
+        on_at = self.sys.calls.index([str(self.cfg.shim), "pool", "on", "--restore-receipt"])
+        self.assertLess(install_at, on_at)
+        self.assertEqual((self.home / ".config/tartci/macos-fleet-profile.toml").read_bytes(),
+                         (self.snap / "profile.toml").read_bytes())
+
+    def test_never_turns_on_a_host_an_operator_turned_off(self) -> None:
+        for case in ("prior-off", "operator-off-no-failure"):
+            with self.subTest(case=case):
                 self.setUp()
-                config = self.home / ".config/tartci"
-                if change == "receipt":
-                    (config / "macos-fleet-install.json").write_text(
-                        json.dumps({"support": {"source_commit": "2" * 40}}))
+                if case == "prior-off":
+                    self.attempt.write_text(json.dumps({"pool_prior": {
+                        "state": "off", "held": True, "participating": False,
+                        "set_by": "operator"}}))
                 else:
-                    (config / "macos-fleet-profile.toml").write_text(
-                        (config / "macos-fleet-profile.toml").read_text() + "\n# newer\n")
-                stderr = io.StringIO()
-                with contextlib.redirect_stderr(stderr):
-                    self.assertEqual(self.restore(), su.EXIT_FAILED)
-                self.assertIn("pool on NOT run", stderr.getvalue())
-                self.assertIn("--reinstall-current", stderr.getvalue())
+                    (self.cfg.state_dir / "last.json").write_text(json.dumps(
+                        {"status": "updated", "host_off": False}))
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(self.restore(), 0)
+                self.assertIn("the pool stays off", stdout.getvalue())
                 self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"],
                                  self.sys.calls)
+                # Restored and reinstalled all the same.
+                self.assertEqual(len(self.sys.installs), 1)
                 self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
+
+    def test_a_failed_reinstall_keeps_the_host_off(self) -> None:
+        self.sys.install_rc = 1
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.restore(), su.EXIT_FAILED)
+        self.assertIn("the host stays off", stderr.getvalue())
+        self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"], self.sys.calls)
+        self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
+
+    def test_pool_on_is_not_run_when_the_disk_is_another_generation(self) -> None:
+        # Fable on tartci#1566: never pool on with another generation's
+        # plists or profile; here the reinstall did not rewrite them.
+        self.sys.install_restores = False
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.restore(), su.EXIT_FAILED)
+        self.assertIn("pool on NOT run", stderr.getvalue())
+        self.assertIn("--reinstall-current", stderr.getvalue())
+        self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"], self.sys.calls)
+
+    def test_refuses_a_snapshot_without_a_previous_commit(self) -> None:
+        (self.snap / "snapshot.json").write_text(json.dumps({"previous": "a643"}))
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.calls, [])
 
     def test_refuses_while_a_self_update_run_is_active(self) -> None:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)

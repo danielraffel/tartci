@@ -3211,6 +3211,31 @@ def python_shim_dir() -> str:
     return _PYTHON_SHIM_DIR
 
 
+MANAGED_PLIST_GLOBS = (
+    "com.danielraffel.tartci.tart-runner-macos-fleet.*.plist",
+    "com.danielraffel.tartci.tart-runner-linux-fleet.*.plist",
+)
+
+
+def installed_plist_digests(home: Path) -> dict[str, str]:
+    """name -> sha256 of every installed profile-rendered LaunchAgent."""
+    agents = home / "Library" / "LaunchAgents"
+    out = {}
+    for pattern in MANAGED_PLIST_GLOBS:
+        for path in sorted(agents.glob(pattern)):
+            digest = _file_sha256(path)
+            if digest:
+                out[path.name] = digest
+    return out
+
+
+def _file_sha256(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def installed_lane_python(home: Path) -> str | None:
     """The absolute TARTCI_PYTHON the installed fleet lanes run, or None."""
     import plistlib  # noqa: PLC0415
@@ -4726,7 +4751,17 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         if not light and capacity_cap > 0 and target != installed:
             capacity_waited, capacity_sha = capacity_behind(
                 cfg, sys_, installed, target, profile, sys_.now(), last_turn_at(cfg.state_dir))
-        if light:
+        if failed_update_left_off(cfg):
+            # A failed update left this host off (last.json host_off), so it
+            # serves nothing now, a drain idles no gate slot, and stepping
+            # aside only keeps it off longer. m5studio 2026-12-06:
+            # --reinstall-current refused for 17 queued jobs it could not
+            # serve anyway. An operator's off (m5 away, a quiet-window drain)
+            # is not this case: the gate still applies there.
+            receipt.step("queue-light", f"skipped: a failed update left this host off "
+                         f"(pool off, participation 0), so a drain idles no gate slot "
+                         f"({why_light})")
+        elif light:
             receipt.step("queue-light", why_light)
         elif max(waited, behind) >= cfg.queue_heavy_max_defer_seconds:
             clock = (f"deferred {waited / 3600:.1f} h for a heavy queue" if waited >= behind
@@ -5337,6 +5372,10 @@ class Run:
         previous_pin = pin.read_text().strip() if pin.is_file() else None
         _write_json(snap / "snapshot.json", {
             "previous": self.previous, "at": _iso(self.sys.now()),
+            # What the previous generation had installed, for diagnosing a
+            # failed install that re-rendered them (m5studio, 2026-12-06).
+            "plists": installed_plist_digests(self.cfg.home),
+            "profile_sha256": _file_sha256(self.cfg.installed_profile),
             "python": installed_lane_python(self.cfg.home), "python_pin": previous_pin,
             "launcher_layout": installed_layout(self.cfg) if self.helper is not None else None})
         self.snapshot = snap
@@ -6997,6 +7036,32 @@ def waiting_line(state_dir: Path, now: float | None = None) -> str | None:
             f"{_iso(float(ticket['since']))}): {ticket.get('reason')}")
 
 
+def failed_update_left_off(cfg: Config) -> bool:
+    """last.json says a failed update left this host off, it is still off, and
+    no Tart hold keeps it off on purpose. An operator's off is never this."""
+    import host_off  # noqa: PLC0415 - sibling module; owns the hold rule
+    last = _read_json(cfg.state_dir / "last.json") or {}
+    return (last.get("status") == "failed" and last.get("host_off") is True
+            and _pool_admission_closed(cfg.home) and host_off.held(cfg.state_dir) is None)
+
+
+def pool_was_on_before_failed_update(cfg: Config) -> tuple[bool, str]:
+    """Whether the failed update's receipt says the pool was on, and not held,
+    before it ran: only then may a recovery turn it on again."""
+    last = _read_json(cfg.state_dir / "last.json") or {}
+    if not failed_update_left_off(cfg):
+        return False, "last.json does not say a failed update left this host off"
+    attempt = _read_json(Path(str(last.get("receipt") or ""))) if last.get("receipt") else None
+    prior = (attempt or {}).get("pool_prior")
+    if not isinstance(prior, dict):
+        return False, "the failed update's receipt records no prior pool state"
+    if prior.get("state") != "on" or prior.get("held") or prior.get("participating") is False:
+        return False, (f"the pool was {prior.get('state')}"
+                       f"{' (held by ' + str(prior.get('set_by')) + ')' if prior.get('held') else ''}"
+                       " before the failed update")
+    return True, "the pool was on before the failed update"
+
+
 RESTORE_SNAPSHOT_FILES = ("TartCILauncher.app", "approved.sha256", "profile.toml", "snapshot.json")
 
 
@@ -7068,6 +7133,8 @@ def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
     missing = [name for name in RESTORE_SNAPSHOT_FILES if not (snap / name).exists()]
     if missing:
         return refuse(f"{snap} is not a rollback snapshot (missing {', '.join(missing)})")
+    if not is_full_object_id(str((_read_json(snap / "snapshot.json") or {}).get("previous") or "")):
+        return refuse(f"{snap / 'snapshot.json'} names no previous commit to reinstall")
     if not launcher_swap.bundle_valid(snap / "TartCILauncher.app"):
         return refuse(f"the snapshot bundle {snap / 'TartCILauncher.app'} has no executable")
     pin_path = Path(str(helper.get("approval_sha256_path") or ""))
@@ -7112,10 +7179,34 @@ def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
         return result
     record, restore_dir = result["record"], result["dir"]
     previous = record["previous"]
-    # pool on serves what is on disk. Only when the receipt and the profile
-    # are the restored generation's does that match the restored launcher;
-    # else (m5studio: the failed generation's plists and profile stayed)
-    # reinstall that generation instead.
+    # The launcher alone is not the generation: a failed install also
+    # re-rendered the plists and rewrote the installed profile (m5studio,
+    # 2026-12-06: a launcher-only restore then failed live-launcher-verify,
+    # and a profile-only one failed pool on on a re-rendered plist). Reinstall
+    # the snapshot's generation exactly as an update's rollback does: the
+    # snapshot profile, the snapshot commit's support cohort, the restored
+    # bundle and the previous interpreter, so profile, plists and receipt
+    # come back together.
+    run = Run.__new__(Run)
+    run.cfg, run.sys = cfg, sys_
+    run.receipt = Receipt(cfg, sys_, None, "plan")
+    run.previous, run.snapshot, run.helper = previous, snap, helper
+    run.pin_path = Path(str(helper["approval_sha256_path"]))
+    run.repository = None
+    receipt_commit = ((_read_json(cfg.install_receipt) or {}).get("support") or {}).get("source_commit")
+    run.previous_fleet_source = (installed_fleet_source_record(cfg)
+                                 if receipt_commit == previous else None)
+    try:
+        run._reinstall_previous()
+    except (Failed, Refused, OSError) as exc:
+        record["reinstall"] = {"ok": False, "error": str(exc)[:500]}
+        _write_json(restore_dir / "receipt.json", record)
+        print(f"self-update: restore-snapshot: the launcher is restored, but reinstalling "
+              f"{previous[:12]} failed: {str(exc)[:300]}; the host stays off", file=sys.stderr)
+        return EXIT_FAILED
+    record["reinstall"] = {"ok": True}
+    _write_json(restore_dir / "receipt.json", record)
+    print(f"self-update: restore-snapshot: reinstalled {previous[:12]} from the snapshot")
     receipt_commit = ((_read_json(cfg.install_receipt) or {}).get("support") or {}).get("source_commit")
     try:
         profile_matches = cfg.installed_profile.read_bytes() == (snap / "profile.toml").read_bytes()
@@ -7127,11 +7218,21 @@ def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
                "the installed profile is not the snapshot's profile")
         record["pool_on"] = {"skipped": why}
         _write_json(restore_dir / "receipt.json", record)
-        print(f"self-update: restore-snapshot: the launcher is restored; pool on NOT run: {why}\n"
+        print(f"self-update: restore-snapshot: the reinstall did not leave the snapshot's "
+              f"generation on disk; pool on NOT run: {why}\n"
               "  next: `tartci fleet-macos self-update --apply --reinstall-current` reinstalls the "
               "restored generation (its plists, profile and receipt), then turns the pool on",
               file=sys.stderr)
         return EXIT_FAILED
+    # Never turn on a host an operator turned off: only the service the failed
+    # update took away is given back.
+    was_on, why_on = pool_was_on_before_failed_update(cfg)
+    if not was_on:
+        record["pool_on"] = {"skipped": why_on}
+        _write_json(restore_dir / "receipt.json", record)
+        print(f"self-update: restore-snapshot: restored and reinstalled; the pool stays off: "
+              f"{why_on}. Run `tartci pool on` yourself if this host should serve.")
+        return 0
     on = installed_tartci(cfg, sys_, "pool", "on", "--restore-receipt")
     record["pool_on"] = {"rc": on.rc, "text": on.text[:500]}
     _write_json(restore_dir / "receipt.json", record)
