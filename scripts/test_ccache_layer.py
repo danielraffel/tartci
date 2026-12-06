@@ -1162,6 +1162,11 @@ class ProfileTests(unittest.TestCase):
                 rendered = fleet.rendered_plists(data)
                 self.assertTrue(rendered)
                 for name, body in rendered.items():
+                    if ".tart-runner-linux-fleet." in name:
+                        # An isolated Linux lane mounts no host cache at all.
+                        self.assertIn(b"<key>TARTCI_LINUX_HOST_CACHE</key>\n\t\t<string>0</string>",
+                                      body, name)
+                        continue
                     self.assertIn(b"<key>TARTCI_CCACHE_WRITE_ISOLATION</key>", body, name)
 
     def profile_with(self, value: str) -> Path:
