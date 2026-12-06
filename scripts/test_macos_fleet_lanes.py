@@ -3142,6 +3142,26 @@ class MacosFleetLaneTests(unittest.TestCase):
         host, lanes = self._trusted_release(cache_root="/Volumes/NoSuchVolume/ci/trusted")
         fleet.validate_lane_cache_roots(host, lanes)
 
+    def test_disk_probe_requires_cache_volume_to_match_vm_store(self) -> None:
+        host = {
+            "home": "/Users/x",
+            "tart_home": "/Volumes/Atelier/VMs",
+            "cache_root": "/Users/x/.cache/pulp-ci",
+        }
+        with self.assertRaisesRegex(ValueError, "disk probe paths.*cache_root"):
+            fleet.validate_disk_probe_volumes(host, [{"id": "pulp-gate"}])
+
+    def test_disk_probe_volume_allowlist_is_explicit(self) -> None:
+        host = {
+            "home": "/Users/x",
+            "tart_home": "/Volumes/Atelier/VMs",
+            "cache_root": "/Users/x/.cache/pulp-ci",
+        }
+        fleet.validate_disk_probe_volumes(host, [{
+            "id": "pulp-gate",
+            "disk_probe_allow_volumes": ["/"],
+        }])
+
     def test_lane_cache_root_through_a_symlink_is_refused(self) -> None:
         # A lane root reached through a link would mount the link's target,
         # e.g. the host-wide root every PR gate VM writes.
