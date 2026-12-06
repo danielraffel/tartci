@@ -9,7 +9,7 @@
       "profiles/m5-macos-fleet.toml",
       "profiles/m5studio-macos-fleet.toml"
     ],
-    "profiles_sha256": "31a775355bd14d957d2440b7b50afcecc64337513e9497f7808996a4de1e5bf5"
+    "profiles_sha256": "1984ba2d3d72e15c8e520459aa5451b4046885ca368cf03024a299acbfac2585"
   },
   "registrations": [
     {
@@ -377,25 +377,6 @@
       "lane": "pulp-gate",
       "repo": "Generous-Corp/pulp",
       "assignment_mode": "event-class-v2",
-      "class_label": "pulp-build-merge-group",
-      "labels": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "pulp-build",
-        "pulp-build-vm",
-        "pulp-build-merge-group"
-      ],
-      "workflows": [
-        "Build and Test"
-      ]
-    },
-    {
-      "profile": "m5-macos-fleet",
-      "host_id": "m5",
-      "lane": "pulp-gate",
-      "repo": "Generous-Corp/pulp",
-      "assignment_mode": "event-class-v2",
       "class_label": "pulp-build-pr-head",
       "labels": [
         "self-hosted",
@@ -407,82 +388,6 @@
       ],
       "workflows": [
         "Build and Test"
-      ]
-    },
-    {
-      "profile": "m5-macos-fleet",
-      "host_id": "m5",
-      "lane": "pulp-gate",
-      "repo": "Generous-Corp/pulp",
-      "assignment_mode": "event-class-v2",
-      "class_label": "pulp-release-tagged",
-      "labels": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "pulp-build",
-        "pulp-build-vm",
-        "pulp-release-tagged"
-      ],
-      "workflows": [
-        "Release CLI",
-        "Sign and Release"
-      ]
-    },
-    {
-      "profile": "m5-macos-fleet",
-      "host_id": "m5",
-      "lane": "pulp-gate",
-      "repo": "Generous-Corp/pulp",
-      "assignment_mode": "event-class-v2",
-      "class_label": "pulp-release-pr-gate",
-      "labels": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "pulp-build",
-        "pulp-build-vm",
-        "pulp-release-pr-gate"
-      ],
-      "workflows": [
-        "Release-path PR gate"
-      ]
-    },
-    {
-      "profile": "m5-macos-fleet",
-      "host_id": "m5",
-      "lane": "pulp-release",
-      "repo": "Generous-Corp/pulp",
-      "assignment_mode": "legacy",
-      "class_label": "pulp-release-tagged",
-      "labels": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "pulp-build-vm-release",
-        "pulp-release-tagged"
-      ],
-      "workflows": [
-        "Release CLI",
-        "Sign and Release"
-      ]
-    },
-    {
-      "profile": "m5-macos-fleet",
-      "host_id": "m5",
-      "lane": "pulp-release",
-      "repo": "Generous-Corp/pulp",
-      "assignment_mode": "legacy",
-      "class_label": "pulp-release-pr-gate",
-      "labels": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "pulp-build-vm-release",
-        "pulp-release-pr-gate"
-      ],
-      "workflows": [
-        "Release-path PR gate"
       ]
     },
     {
@@ -538,24 +443,6 @@
         "ARM64",
         "vellum-host-m5",
         "vellum-sterile-consumer"
-      ],
-      "workflows": [
-        "Locked macOS GPU proof"
-      ]
-    },
-    {
-      "profile": "m5-macos-fleet",
-      "host_id": "m5",
-      "lane": "vellum-gate",
-      "repo": "Generous-Corp/vellum",
-      "assignment_mode": "legacy",
-      "class_label": "vellum-build-macos-merge-group",
-      "labels": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "vellum-host-m5",
-        "vellum-build-macos-merge-group"
       ],
       "workflows": [
         "Locked macOS GPU proof"

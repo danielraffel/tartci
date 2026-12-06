@@ -141,21 +141,13 @@ class RegistrationRuleTests(unittest.TestCase):
                          ["self-hosted", "macOS", "ARM64", "pulp-build-vm",
                           "pulp-build-merge-group"])
 
-    def test_m5_release_lane_is_legacy_with_tier_label_appended(self) -> None:
-        rows = _rows(fleet.advertised_labels_snapshot([M5], None), "pulp-release")
-        release = ["self-hosted", "macOS", "ARM64", "pulp-build-vm-release"]
-        self.assertEqual(rows, [
-            {"profile": "m5-macos-fleet", "host_id": "m5", "lane": "pulp-release",
-             "repo": "Generous-Corp/pulp", "assignment_mode": "legacy",
-             "class_label": "pulp-release-tagged",
-             "labels": release + ["pulp-release-tagged"],
-             "workflows": ["Release CLI", "Sign and Release"]},
-            {"profile": "m5-macos-fleet", "host_id": "m5", "lane": "pulp-release",
-             "repo": "Generous-Corp/pulp", "assignment_mode": "legacy",
-             "class_label": "pulp-release-pr-gate",
-             "labels": release + ["pulp-release-pr-gate"],
-             "workflows": ["Release-path PR gate"]},
-        ])
+    def test_m5_registers_no_release_lane(self) -> None:
+        # m5 is PR-class-only: no release lane and no release or merge-group class.
+        snapshot = fleet.advertised_labels_snapshot([M5], None)
+        self.assertEqual(_rows(snapshot, "pulp-release"), [])
+        classes = {row["class_label"] for row in snapshot["registrations"]
+                   if row["lane"] == "pulp-gate"}
+        self.assertEqual(classes, {"pulp-build-pr-head"})
 
     def test_non_tier_lane_mints_for_lane_workflows(self) -> None:
         rows = _rows(fleet.advertised_labels_snapshot([M3], None), "forge-gate")
