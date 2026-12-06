@@ -38,6 +38,10 @@ SCHEMA = 1
 MAX_LISTED_JOBS = 10
 MAX_STARTED_JOBS = 20
 MERGE_GROUP = "merge_group"
+# A merge group's run age ranks merge-group lanes (oldest_run_created_at) only
+# up to this bound, the scan's --oldest-reserve-max-age default: an older run
+# is one GitHub never retired, and must not win every tie on its age.
+GROUP_AGE_MAX_SECS = 172800
 PULL_REQUEST = "pull_request"
 OTHER = "other"
 # Only these spellings are classes of their own; every other event (push,
@@ -117,8 +121,10 @@ class DemandDetail:
     """Thread-safe collector of (event class, created_at) for matched jobs."""
 
     def __init__(self, witness_only: bool = False,
-                 short_jobs: Optional[Iterable[Tuple[str, str]]] = None) -> None:
+                 short_jobs: Optional[Iterable[Tuple[str, str]]] = None,
+                 group_age_max_secs: int = GROUP_AGE_MAX_SECS) -> None:
         self.witness_only = witness_only
+        self.group_age_max_secs = int(group_age_max_secs or 0)
         self.short_jobs = list(short_jobs or [])
         self._lock = threading.Lock()
         self._classes: Dict[str, Dict[str, Any]] = {}
@@ -171,6 +177,11 @@ class DemandDetail:
             # ends, so the job's own age would rank the head behind newer groups
             # (scripts/slot_priority.py ranks merge-group lanes by this).
             group = parse_ts(run.get("created_at"))
+            # A group older than the bound is a run GitHub never retired, not
+            # the live queue head: its job's own age ranks it instead.
+            if group is not None and self.group_age_max_secs > 0 and (
+                    (_utcnow() - group).total_seconds() > self.group_age_max_secs):
+                group = None
             if cls == MERGE_GROUP and group is not None:
                 current = parse_ts(row.get("oldest_run_created_at"))
                 if current is None or group < current:

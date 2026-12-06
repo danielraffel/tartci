@@ -14,6 +14,11 @@ on it. Two things kept it queued for over an hour:
   on age against the Vellum merge-group lane (queued_at 07:25:03Z, pr-1028's
   GPU job).
 
+Review follow-ups covered here too: a merge_group run GitHub never retired
+must not hold the scan's quota (age bound, and its last job read) or win slot
+ties on its run age (the same bound in slot_demand and slot_priority), and a
+lower-class job regains rank 0 after four promotion bounds so it cannot starve.
+
 Each test here fails on the code before the fix (see the PR's revert checks).
 Compatible with the hosts' Python 3.9.
 """
@@ -114,6 +119,80 @@ class HeadScanTests(unittest.TestCase):
         self.assertEqual([int(run["id"]) for run in selected[:2]], [HEAD_RUN, PR1037_RUN])
 
 
+STALE_RUN = 47500000001  # a merge_group run GitHub never retired
+
+
+class StaleGroupScanTests(unittest.TestCase):
+    """Oldest-first must not let a dead or ancient merge_group run hold the quota."""
+
+    @staticmethod
+    def _jobs(run: Dict[str, Any]) -> List[Dict[str, Any]]:
+        if int(run["id"]) == STALE_RUN:
+            return [{"id": 1, "status": "completed"}]
+        if int(run["id"]) == HEAD_RUN:
+            return [{"id": 145960843337, "status": "completed"},
+                    {"id": HEAD_STERILE_JOB, "status": "queued"}]
+        return [{"id": int(run["id"]) * 10, "status": "queued"}]
+
+    def _refreshes(self, stale_created: str, count: int = 12) -> List[List[int]]:
+        scanner = m3_scanner()
+        runs = live_vellum_runs() + [_run(STALE_RUN, stale_created, "merge_group")]
+        state: Dict[str, Any] = {}
+        picks = []
+        for refresh in range(count):
+            scanner.now = int(REPLAY_AT.timestamp()) + 200 * refresh
+            selected, _ = scanner._candidate_runs([dict(r) for r in runs], state)
+            # What _discover does with each run whose jobs it read.
+            for run in selected:
+                scanner._note_merge_group_jobs(state, run, self._jobs(run))
+            picks.append([int(run["id"]) for run in selected])
+        return picks
+
+    def test_a_30h_old_dead_group_stops_holding_the_quota_after_one_read(self) -> None:
+        # 30 h is inside --oldest-reserve-max-age (48 h), so only its last job
+        # read (no queued or running job) can move it aside. The first refresh
+        # cannot know that yet; every refresh after it reads the head.
+        picks = self._refreshes("2026-12-05T02:23:04Z")
+        self.assertIn(STALE_RUN, picks[0])
+        for refresh, ids in enumerate(picks[1:], start=1):
+            with self.subTest(refresh=refresh):
+                self.assertIn(HEAD_RUN, ids)
+
+    def test_a_group_past_the_age_bound_never_takes_a_quota_slot(self) -> None:
+        # Three days old: past --oldest-reserve-max-age, so it is left to the
+        # rotation from the first refresh on.
+        picks = self._refreshes("2026-12-03T08:23:04Z")
+        for refresh, ids in enumerate(picks):
+            with self.subTest(refresh=refresh):
+                self.assertIn(HEAD_RUN, ids)
+
+    def test_an_idle_group_that_comes_back_is_read_again(self) -> None:
+        scanner = m3_scanner()
+        state: Dict[str, Any] = {}
+        head = _run(HEAD_RUN, HEAD_RUN_CREATED, "merge_group")
+        scanner._note_merge_group_jobs(state, head, [{"status": "completed"}])
+        self.assertIn(str(HEAD_RUN), state["merge_group_idle"])
+        # With a spare quota slot the idle head is still read ...
+        order = scanner._merge_group_order([head], [], state)
+        self.assertEqual([int(r["id"]) for r in order], [HEAD_RUN])
+        # ... and a read that shows its new job clears the record.
+        scanner._note_merge_group_jobs(state, head, [{"status": "queued"}])
+        self.assertNotIn(str(HEAD_RUN), state["merge_group_idle"])
+
+
+_SHIFT = dt.datetime.now(dt.timezone.utc) - REPLAY_AT
+
+
+def t(stamp: str) -> str:
+    """A replay timestamp moved so 08:23:04Z is now: the gaps stay exact,
+    and the age bounds (which read the wall clock) see today's ages."""
+    return slot_demand.iso(slot_demand.parse_ts(stamp) + _SHIFT)
+
+
+def now_epoch() -> float:
+    return (REPLAY_AT + _SHIFT).timestamp()
+
+
 def detail_file(path: Path, rows: List[Dict[str, Any]]) -> str:
     detail = slot_demand.DemandDetail()
     for run, job in rows:
@@ -124,24 +203,24 @@ def detail_file(path: Path, rows: List[Dict[str, Any]]) -> str:
 
 def head_detail(path: Path, head_visible: bool = True) -> str:
     """m3 studio-vellum-gate's merge-group scan: pr-1028's GPU job, and the head's sterile job."""
-    rows = [(_run(PR1028_RUN, "2026-12-06T07:24:52Z", "merge_group"),
-             {"id": PR1028_GPU_JOB, "created_at": "2026-12-06T07:25:03Z",
+    rows = [(_run(PR1028_RUN, t("2026-12-06T07:24:52Z"), "merge_group"),
+             {"id": PR1028_GPU_JOB, "created_at": t("2026-12-06T07:25:03Z"),
               "labels": [*BASE, MG_LABEL]})]
     if head_visible:
-        rows.append((_run(HEAD_RUN, HEAD_RUN_CREATED, "merge_group"),
-                     {"id": HEAD_STERILE_JOB, "created_at": HEAD_STERILE_CREATED,
+        rows.append((_run(HEAD_RUN, t(HEAD_RUN_CREATED), "merge_group"),
+                     {"id": HEAD_STERILE_JOB, "created_at": t(HEAD_STERILE_CREATED),
                       "name": "sterile-consumer", "labels": [*BASE, MG_LABEL]}))
     return detail_file(path, rows)
 
 
 def forge_detail(path: Path) -> str:
     return detail_file(path, [(
-        {"id": FORGE_RUN, "event": "pull_request", "created_at": "2026-12-06T06:50:00Z"},
-        {"id": FORGE_JOB, "created_at": FORGE_JOB_CREATED, "labels": ["forge-gate-fast"]},
+        {"id": FORGE_RUN, "event": "pull_request", "created_at": t("2026-12-06T06:50:00Z")},
+        {"id": FORGE_JOB, "created_at": t(FORGE_JOB_CREATED), "labels": ["forge-gate-fast"]},
     )])
 
 
-class HeadSlotTests(sp.Base):
+class SlotBase(sp.Base):
     def decide_from(self, lane: str, demand: str, *, repo: str, free: int = 1,
                     priority: str = "100") -> Dict[str, Any]:
         argv = [sys.executable, str(sp.SLOT), "decide", "--store-dir", str(self.store),
@@ -154,6 +233,8 @@ class HeadSlotTests(sp.Base):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)
 
+
+class HeadSlotTests(SlotBase):
     def test_replay_0823_the_freed_slot_goes_to_the_merge_queue(self) -> None:
         # The forge lane was waiting when the slot freed; its job had waited
         # 93 min, past the promotion bound. Both scan outcomes of the Vellum
@@ -179,18 +260,18 @@ class HeadSlotTests(sp.Base):
         # whose job is older (07:00:10Z) than the head's sterile job (07:38Z).
         # The head's group was created at 05:02:44Z, so it ranks first.
         other = detail_file(self.root / "pulp.json", [(
-            {"id": 1, "event": "merge_group", "created_at": "2026-12-06T07:00:00Z"},
-            {"id": 11, "created_at": "2026-12-06T07:00:10Z", "labels": ["pulp-build-merge-group"]},
+            {"id": 1, "event": "merge_group", "created_at": t("2026-12-06T07:00:00Z")},
+            {"id": 11, "created_at": t("2026-12-06T07:00:10Z"), "labels": ["pulp-build-merge-group"]},
         )])
         head_only = detail_file(self.root / "head.json", [(
-            _run(HEAD_RUN, HEAD_RUN_CREATED, "merge_group"),
-            {"id": HEAD_STERILE_JOB, "created_at": HEAD_STERILE_CREATED,
+            _run(HEAD_RUN, t(HEAD_RUN_CREATED), "merge_group"),
+            {"id": HEAD_STERILE_JOB, "created_at": t(HEAD_STERILE_CREATED),
              "labels": [*BASE, MG_LABEL]},
         )])
         self.decide_from("pulp-gate", other, repo="Generous-Corp/pulp", free=0)
         head = self.decide_from("studio-vellum-gate-01", head_only, repo="Generous-Corp/vellum",
                                 priority="vm")
-        self.assertEqual(head["self"]["queued_at"], HEAD_RUN_CREATED)
+        self.assertEqual(head["self"]["queued_at"], t(HEAD_RUN_CREATED))
         self.assertEqual(head["decision"], "claim", head)
         pulp = self.decide_from("pulp-gate", other, repo="Generous-Corp/pulp")
         self.assertEqual(pulp["decision"], "defer")
@@ -199,7 +280,7 @@ class HeadSlotTests(sp.Base):
     def test_control_with_no_merge_group_demand_the_promoted_pr_still_wins(self) -> None:
         forge = forge_detail(self.root / "forge.json")
         young = detail_file(self.root / "young.json", [(
-            {"id": 47625997913, "event": "pull_request", "created_at": "2026-12-06T08:04:41Z"},
+            {"id": 47625997913, "event": "pull_request", "created_at": t("2026-12-06T08:04:41Z")},
             {"id": 146007511493, "created_at": slot_demand.iso(
                 dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=600)),
              "labels": [*BASE, PR_LABEL]},
@@ -216,28 +297,93 @@ class HeadSlotTests(sp.Base):
             path.unlink()
 
 
+class StarvationBoundTests(sp.Base):
+    def rank(self, lane: str, event_class: str, labels: str, queued_ago: int) -> Any:
+        out = self.decide(lane, event_class=event_class, queued_ago=queued_ago, free=0,
+                          priority="120",
+                          extra=("--labels", labels, "--release-first", "1",
+                                 "--promote-after-secs", "2700"))
+        return out["self"]["effective_rank"]
+
+    def test_lower_classes_regain_rank_zero_after_four_promotion_bounds(self) -> None:
+        pr_gate = "self-hosted,macOS,ARM64,pulp-build,pulp-build-vm,pulp-release-pr-gate"
+        cases = [("pulp-release-pr-gate", "pull_request", pr_gate),
+                 ("untagged-release", "release", "self-hosted,macOS,ARM64,pulp-build"),
+                 ("push", "other", "self-hosted,x")]
+        for lane, cls, labels in cases:
+            with self.subTest(lane=lane):
+                self.assertEqual(self.rank(lane, cls, labels, 3 * 2700),
+                                 slot_priority.PROMOTED_RANK)
+                self.assertEqual(self.rank(lane, cls, labels, 4 * 2700 + 60), 0)
+
+    def test_a_starved_pr_beats_a_younger_merge_group_on_age(self) -> None:
+        self.decide("starved-pr", event_class="pull_request", queued_ago=4 * 2700 + 60,
+                    free=0, extra=("--promote-after-secs", "2700"))
+        mg = self.decide("mg", event_class="merge_group", queued_ago=600,
+                         extra=("--promote-after-secs", "2700"))
+        self.assertEqual(mg["decision"], "defer")
+        self.assertEqual(mg["winner"]["lane"], "starved-pr")
+
+    def test_a_tagged_release_keeps_its_rank_however_long_it_waits(self) -> None:
+        tagged = sp.RELEASE_LABELS
+        self.assertEqual(self.rank("pulp-release-slot", "other", tagged, 10 * 2700), -1)
+
+
+class StaleGroupSlotTests(SlotBase):
+    """A never-retired group (the 47611119768 shape: an old run with a fresh
+    queued job) must not win cross-repo ties on its run age."""
+
+    def _stale(self, **detail_args: Any) -> Dict[str, Any]:
+        detail = slot_demand.DemandDetail(**detail_args)
+        detail.add(_run(HEAD_RUN, slot_demand.iso(
+            dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)), "merge_group"),
+            {"id": HEAD_STERILE_JOB, "created_at": t(HEAD_STERILE_CREATED)})
+        return detail.as_dict()
+
+    def test_the_stale_group_ranks_by_its_job_and_loses_to_a_live_group(self) -> None:
+        stale = self.root / "stale.json"
+        stale.write_text(json.dumps(self._stale()))
+        live = detail_file(self.root / "live.json", [(
+            {"id": 1, "event": "merge_group", "created_at": t("2026-12-06T07:00:00Z")},
+            {"id": 11, "created_at": t("2026-12-06T07:00:10Z"), "labels": ["pulp-build-merge-group"]},
+        )])
+        self.decide_from("stale-lane", str(stale), repo="Generous-Corp/vellum", free=0)
+        pulp = self.decide_from("pulp-gate", live, repo="Generous-Corp/pulp")
+        self.assertEqual(pulp["decision"], "claim", pulp)
+
+    def test_the_writer_drops_the_stale_group_age(self) -> None:
+        row = self._stale()["classes"]["merge_group"]
+        self.assertNotIn("oldest_run_created_at", row)
+
+    def test_the_ranker_ignores_a_stale_group_age_from_an_unbounded_writer(self) -> None:
+        detail = self._stale(group_age_max_secs=0)
+        self.assertIn("oldest_run_created_at", detail["classes"]["merge_group"])
+        cls, queued = slot_priority.demand_from_detail(detail, 2700, now_epoch())
+        self.assertEqual((cls, queued), ("merge_group", t(HEAD_STERILE_CREATED)))
+
+
 class GroupAgeDetailTests(unittest.TestCase):
     def test_merge_group_queued_at_is_the_oldest_group_not_its_late_job(self) -> None:
         detail = slot_demand.DemandDetail()
-        detail.add(_run(PR1028_RUN, "2026-12-06T07:24:52Z", "merge_group"),
-                   {"created_at": "2026-12-06T07:25:03Z"})
-        detail.add(_run(HEAD_RUN, HEAD_RUN_CREATED, "merge_group"),
-                   {"created_at": HEAD_STERILE_CREATED})
+        detail.add(_run(PR1028_RUN, t("2026-12-06T07:24:52Z"), "merge_group"),
+                   {"created_at": t("2026-12-06T07:25:03Z")})
+        detail.add(_run(HEAD_RUN, t(HEAD_RUN_CREATED), "merge_group"),
+                   {"created_at": t(HEAD_STERILE_CREATED)})
         cls, queued = slot_priority.demand_from_detail(detail.as_dict(), 2700,
-                                                       REPLAY_AT.timestamp())
-        self.assertEqual((cls, queued), ("merge_group", HEAD_RUN_CREATED))
+                                                       now_epoch())
+        self.assertEqual((cls, queued), ("merge_group", t(HEAD_RUN_CREATED)))
 
     def test_a_lane_seeing_an_older_pr_job_still_ranks_as_that_pr(self) -> None:
         # Group age only reorders merge-group lanes: a lane whose labels match
         # an older PR job keeps that job's class and age, as before.
         detail = slot_demand.DemandDetail()
-        detail.add({"event": "pull_request", "created_at": "2026-12-06T04:00:00Z"},
-                   {"created_at": "2026-12-06T04:00:05Z"})
-        detail.add(_run(HEAD_RUN, HEAD_RUN_CREATED, "merge_group"),
-                   {"created_at": HEAD_STERILE_CREATED})
+        detail.add({"event": "pull_request", "created_at": t("2026-12-06T04:00:00Z")},
+                   {"created_at": t("2026-12-06T04:00:05Z")})
+        detail.add(_run(HEAD_RUN, t(HEAD_RUN_CREATED), "merge_group"),
+                   {"created_at": t(HEAD_STERILE_CREATED)})
         cls, queued = slot_priority.demand_from_detail(detail.as_dict(), 2700,
-                                                       REPLAY_AT.timestamp())
-        self.assertEqual((cls, queued), ("pull_request", "2026-12-06T04:00:05Z"))
+                                                       now_epoch())
+        self.assertEqual((cls, queued), ("pull_request", t("2026-12-06T04:00:05Z")))
 
 
 if __name__ == "__main__":

@@ -22,7 +22,8 @@ records an intent in the host's lease store and asks who should have it:
   * a job of a lower class that has waited `slot_priority_promote_after_secs`
     (default 2700) ranks ahead of every unpromoted lower-class job but behind
     a waiting merge-group job, so it cannot starve behind newer PR work, and
-    it cannot hold up the merge queue that gates every PR either;
+    it cannot hold up the merge queue that gates every PR either; after four
+    times that bound it ranks as merge-group, so no class starves for good;
   * with short-job-first on for a lane (`[[lane]] short_jobs` names the jobs,
     `short_job_first = "on"` turns it on), a lane whose scan saw one of its
     short jobs queued ranks ahead of the other lanes of its own effective
@@ -88,6 +89,11 @@ CLASS_RANK = {RELEASE_CLASS: -1, slot_demand.MERGE_GROUP: 0, slot_demand.OTHER: 
 # job promoted after 93 min took m3's freed slot while Vellum's queue head
 # (#1022, run 47611119768) waited behind it with every group after it.
 PROMOTED_RANK = 1
+# A lower-class job that has waited this many promotion bounds regains rank 0
+# and competes with merge-group jobs on age, so continuous merge-group demand
+# cannot starve PR, untagged release or `other` work for good. A tagged
+# release (-1) is never reached.
+STARVATION_BOUND_FACTOR = 4
 UNKNOWN_CLASS = "unknown"
 # Runner labels that only a tagged-release job carries (the event-class-v2
 # release class, scripts/macos_fleet_lanes.py V2_EXTRA_CLASS_WORKFLOWS). A lane
@@ -329,7 +335,9 @@ def demand_from_detail(detail: Optional[Dict[str, Any]], promote_after: int, now
         # (queue order), not by the dependent job a group created later.
         row = (detail.get("classes") or {}).get(slot_demand.MERGE_GROUP) or {}
         group = _epoch(row.get("oldest_run_created_at"))
-        if group is not None and group < oldest[0]:
+        # Past the bound (a detail written without it), job age ranks.
+        bound = slot_demand.GROUP_AGE_MAX_SECS
+        if group is not None and group < oldest[0] and now - group <= bound:
             return oldest[2], str(row.get("oldest_run_created_at"))
     return oldest[2], oldest[3]
 
@@ -337,12 +345,12 @@ def demand_from_detail(detail: Optional[Dict[str, Any]], promote_after: int, now
 def effective_rank(cls: str, queued_epoch: Optional[float], promote_after: int,
                    now: float) -> int:
     rank = CLASS_RANK.get(cls, CLASS_RANK[slot_demand.PULL_REQUEST])
-    if (
-        rank > PROMOTED_RANK
-        and promote_after > 0
-        and queued_epoch is not None
-        and now - queued_epoch >= promote_after
-    ):
+    if rank <= PROMOTED_RANK or promote_after <= 0 or queued_epoch is None:
+        return rank
+    waited = now - queued_epoch
+    if waited >= STARVATION_BOUND_FACTOR * promote_after:
+        return CLASS_RANK[slot_demand.MERGE_GROUP]
+    if waited >= promote_after:
         return PROMOTED_RANK
     return rank
 
