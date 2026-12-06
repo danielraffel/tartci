@@ -4899,7 +4899,10 @@ lanes change.
   and profile are still the failed generation's (their backups are in
   `~/Library/LaunchAgents/.tartci-retired/<UTC>-<pid>/`), run
   `tartci fleet-macos self-update --apply --reinstall-current`, which
-  reinstalls the restored generation and turns the pool on.
+  reinstalls the restored generation and turns the pool on. The installed
+  generation on such a host may predate this flag, and self-update cannot
+  deliver it while the installed commit is unknown: run it from a TartCI
+  checkout that has it (`./tartci fleet-macos self-update --restore-snapshot`).
 - **Who changed the pool.** Every `tartci pool on|off|drain|undrain`, and
   every `tartci launchd reload` except `--dry-run`, appends one JSON line to
   `~/Library/Logs/tartci/manual-changes.log`. A refused attempt is recorded

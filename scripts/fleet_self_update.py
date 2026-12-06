@@ -7043,11 +7043,14 @@ def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
         print(f"self-update: restore-snapshot REFUSED: {message}", file=sys.stderr)
         return EXIT_REFUSED
 
-    helper = launch_helper(cfg)
-    if helper is None or not helper.get("path"):
-        return refuse("this host's installed profile has no [launch_helper]; there is no launcher to restore")
-    if installed_layout(cfg) == "v2":
-        return refuse("launcher v2 hosts recover through the launch-set pointer, not a bundle snapshot")
+    try:
+        helper = launch_helper(cfg)
+        if helper is None or not helper.get("path"):
+            return refuse("this host's installed profile has no [launch_helper]; there is no launcher to restore")
+        if installed_layout(cfg) == "v2":
+            return refuse("launcher v2 hosts recover through the launch-set pointer, not a bundle snapshot")
+    except (Refused, NotManaged) as exc:
+        return refuse(str(exc))
     live = Path(helper["path"])
     try:
         installed, _ = installed_commit(cfg)

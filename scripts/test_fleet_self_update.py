@@ -8536,5 +8536,17 @@ class RestoreSnapshotTests(unittest.TestCase):
         self.assertIn("--reinstall-current", stderr.getvalue())
         self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
 
+
+class RestoreSnapshotCliTests(unittest.TestCase):
+    def test_cli_refuses_cleanly_without_an_installed_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ".config/tartci").mkdir(parents=True)
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"TARTCI_HOME": str(Path(td) / ".tartci")}), \
+                    contextlib.redirect_stderr(stderr):
+                rc = su.main(["--restore-snapshot", "--home", td])
+        self.assertEqual(rc, su.EXIT_REFUSED)
+        self.assertIn("restore-snapshot REFUSED", stderr.getvalue())
+
 if __name__ == "__main__":
     unittest.main()
