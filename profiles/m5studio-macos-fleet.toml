@@ -417,7 +417,10 @@ enabled = true
 repo = "danielraffel/fleet-handbook"
 workflow = "ci"
 labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
-golden = "pulp-linux-build:latest"
+# A clone of pulp-linux-build:latest whose authorized keys hold only the
+# supervisor's key (the shared golden's authorized_keys_ci also holds a
+# personal key) and whose SSH host keys are its own. Rebuild steps: tartci#1530.
+golden = "fleet-handbook-linux-build"
 runner_group_id = 1
 vm_cores = 2
 supervisors = 1
