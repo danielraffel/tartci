@@ -194,6 +194,13 @@ assignment_feed_rescue = true
 # this key. See docs/assignment-v2-rollout.md.
 assignment_idle_retarget_seconds = 120
 supervisors = 2
+# Canary on m1 (2026-12-06): release an unassigned VM after 120 s so the host's
+# two macOS slots return to the pool promptly when Pulp demand is elsewhere.
+# The runner's 900 s default dates to the initial pilot-safe VM runner. The
+# listener clock now starts at "Listening for Jobs", after the separate 180 s
+# startup cap, so 120 s leaves startup headroom while limiting wasted idle.
+# Rollback: remove this key and re-render.
+runner_idle_timeout_seconds = 120
 labels = ["self-hosted", "macOS", "ARM64", "pulp-build", "pulp-build-vm"]
 replaces_launchd_labels = ["com.danielraffel.pulp.tart-runner-macos-gate"]
 # Tear a VM down once its guest stops heartbeating for this long; a
@@ -259,6 +266,9 @@ priority = "vm"
 min_queued_age_seconds = 600
 labels = ["self-hosted", "macOS", "ARM64", "spectr-build", "spectr-build-vm", "spectr-gate-fast"]
 workflows = ["Spectr M5 Product Acceptance", "Spectr Release"]
+# Canary on m1 (2026-12-06), matching pulp-gate. The idle clock starts only
+# after the listener is ready, and rollback is removing this key and re-rendering.
+runner_idle_timeout_seconds = 120
 replaces_launchd_labels = []
 # Tear a VM down once its guest stops heartbeating for this long; a
 # frozen guest otherwise holds the slot until the 2 h job timeout.
