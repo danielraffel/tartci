@@ -280,6 +280,11 @@ class MacosFleetLaneTests(unittest.TestCase):
         merge_first, pr_first = lanes["vellum-gate"], lanes["vellum-gate-pr"]
         self.assertEqual(merge_first["supervisors"], 1)
         self.assertEqual(pr_first["supervisors"], 1)
+        # Each 7-core Vellum lease fits alone in m3's 12-core non-gate budget,
+        # so lease-fit keeps the two one-supervisor lanes from occupying both
+        # macOS slots while Pulp has gate demand.
+        self.assertEqual(merge_first["vm_cores"], 7)
+        self.assertEqual(pr_first["vm_cores"], 7)
         self.assertEqual(
             [tier["label"] for tier in merge_first["tier"]],
             ["vellum-sterile-consumer", "vellum-build-macos-merge-group", "vellum-build-macos"])
@@ -295,6 +300,42 @@ class MacosFleetLaneTests(unittest.TestCase):
                 "merge_group_grace_secs")
         strip = lambda lane: {k: v for k, v in lane.items() if k not in skip}
         self.assertEqual(strip(merge_first), strip(pr_first))
+
+    def test_m5studio_vellum_gate_yields_last_slot_to_pulp(self) -> None:
+        import plistlib
+
+        lane = next(
+            lane for lane in fleet.load(HOST_CONFIGS["m5studio"])["lane"]
+            if lane["id"] == "vellum-gate"
+        )
+        self.assertEqual(lane["supervisors"], 2)
+        self.assertEqual(
+            lane["last_slot_yield"],
+            {
+                "repo": "Generous-Corp/pulp",
+                "workflow": "Build and Test",
+                "labels": [
+                    "self-hosted",
+                    "macOS",
+                    "ARM64",
+                    "pulp-build",
+                    "pulp-build-vm",
+                    "pulp-gate-fast",
+                    "pulp-build-pr-head",
+                    "pulp-build-merge-group",
+                ],
+            },
+        )
+        rendered = fleet.rendered_plists(fleet.load(HOST_CONFIGS["m5studio"]))
+        envs = {
+            name: plistlib.loads(body)["EnvironmentVariables"]
+            for name, body in rendered.items()
+            if ".m5studio.vellum-gate" in name
+        }
+        self.assertEqual(len(envs), 2)
+        for env in envs.values():
+            self.assertEqual(env["TARTCI_YIELD_TO_REPO"], "Generous-Corp/pulp")
+            self.assertEqual(env["TARTCI_YIELD_LAST_SLOT_ONLY"], "1")
 
     def test_m3_vellum_lanes_share_one_forced_discovery_allowance(self) -> None:
         # forced_discoveries_per_hour is a fleet-wide Vellum share that
@@ -1374,7 +1415,7 @@ class MacosFleetLaneTests(unittest.TestCase):
                             "7"
                             if host_id == "studio"
                             and env["TARTCI_RUNNER_REPO"] == "Generous-Corp/pulp"
-                            else "4"
+                            else "7"
                             if host_id == "studio"
                             and env["TARTCI_RUNNER_REPO"] == "Generous-Corp/vellum"
                             else (
