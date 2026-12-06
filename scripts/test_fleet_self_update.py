@@ -6,6 +6,7 @@ from __future__ import annotations
 import testing_support  # noqa: E402
 testing_support.skip_module_without_tomllib()
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -149,6 +150,8 @@ class FakeSystem(su.System):
                                           "serving": {"blocked": False}}}
         self.guard_rcs = (2, 0)
         self.guard_diff_rc = 0
+        # commit -> the paths `git diff --name-only <c>^1 <c>` prints (deploy class)
+        self.diff_names: dict[str, list[str]] = {}
         self.settling_reads = 0        # status reads that still miss a first heartbeat
         self.settling_code = "heartbeat_missing"
         self.bundle_commit = None      # what the built bundle claims (default: target)
@@ -360,15 +363,21 @@ class FakeSystem(su.System):
                 if a[-1] == "origin/main":
                     return su.Result(1 if a[-2] in self.off_main else 0)
                 return su.Result(0 if self.ancestor else 1)
+            if "diff" in a and "--name-only" in a and a[-1] in self.diff_names:
+                return ok("".join(f"{path}\n" for path in self.diff_names[a[-1]]))
             if "diff" in a:
                 return su.Result(self.guard_diff_rc, "", "diff failed" if self.guard_diff_rc != 0 else "")
             if "log" in a:
                 # Honour `base..main` the way git does: commits newer than base.
-                base = next((x.split("..")[0] for x in a if ".." in x), None)
+                # Honour `base..end` the way git does: commits newer than base,
+                # up to and including end (absent from the list: from the top).
+                span = next((x for x in a if ".." in x), None)
+                base, end = span.split("..", 1) if span else (None, None)
                 lines = self.log_lines.splitlines(keepends=True)
                 cut = next((i for i, line in enumerate(lines) if base and line.startswith(base)),
                            len(lines))
-                return ok("".join(lines[:cut]))
+                start = next((i for i, line in enumerate(lines) if end and line.startswith(end)), 0)
+                return ok("".join(lines[start:cut]))
             if "show" in a:
                 return ok(json.dumps(self.published))
             if "remote" in a:
@@ -4451,6 +4460,220 @@ class HeavyQueueAfterHostFaultTests(Base):
         self.sys.store_result = {"ms": 4.0}
         self.demand(4)
         self.assertDrainedAnyway(self.apply())
+
+
+def _utc(hhmmss: str) -> float:
+    """A 2026-12-06 UTC wall-clock time from the fleet's self-update logs."""
+    return dt.datetime.strptime(f"2026-12-06T{hhmmss}Z", "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=dt.timezone.utc).timestamp()
+
+
+class CapacityDeployClassTests(Base):
+    """2026-12-06: merged profile fixes for the gate backlog (tartci#1536, the
+    Pulp slot reserve on m3 and m5studio) waited out the heavy-queue bound
+    that same backlog set. A capacity-class commit for this host drains after
+    `[self_update] capacity_max_defer_seconds` instead of 3 h; an ordinary
+    one still waits 3 h. Replayed on m3's real commit times and attempts."""
+    sealed = True  # m3's profile
+    demand = QueueLightTests.demand
+    receipt = QueueLightTests.receipt
+    queue_step = QueueLightTests.queue_step
+    assertSteppedAsideForQueue = QueueLightTests.assertSteppedAsideForQueue
+    assertDrainedAnyway = QueueLightTests.assertDrainedAnyway
+
+    E40 = "e40d91e6" + "0" * 32   # #1530, merged 05:09:34Z: m5studio's profile
+    M1 = "38852138" + "0" * 32    # #1541, merged 06:37:23Z: m1's profile
+    SLOT = "97613704" + "0" * 32  # #1536, merged 07:32:03Z: m3 and m5studio profiles
+    MERGED = {E40: "05:09:34", M1: "06:37:23", SLOT: "07:32:03"}
+    PATHS = {
+        E40: ["fleet/advertised-labels.json", "profiles/m5studio-macos-fleet.toml",
+              "scripts/test_ccache_layer.py", "scripts/test_linux_fleet_lane.py",
+              "scripts/test_macos_fleet_lanes.py"],
+        M1: ["fleet/advertised-labels.json", "profiles/m1-macos-fleet.toml",
+             "scripts/test_macos_fleet_lanes.py"],
+        SLOT: ["fleet/advertised-labels.json", "profiles/m3-macos-fleet.toml",
+               "profiles/m5studio-macos-fleet.toml", "scripts/test_gate_reserve_fit.py",
+               "scripts/test_macos_fleet_lanes.py", "scripts/test_system_python_tests_run.py"],
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sys.diff_names = {sha: list(paths) for sha, paths in self.PATHS.items()}
+        self.demand(20)  # m3's 08:33Z attempt: 20 queued gate jobs this host serves
+
+    def at(self, hhmmss: str, *commits: str, newer: str = "") -> None:
+        """Attempt at `hhmmss` with `commits` (newest first) undeployed."""
+        self.sys.clock = _utc(hhmmss)
+        self.sys.log_lines = newer + "".join(f"{sha} {int(_utc(self.MERGED[sha]))}\n"
+                                             for sha in commits)
+
+    def enable(self, seconds: int = 1800) -> None:
+        with self.cfg.installed_profile.open("a") as handle:
+            handle.write(f"\n[self_update]\ncapacity_max_defer_seconds = {seconds}\n")
+
+    def test_m3_0833_the_slot_reserve_drains_30_min_past_its_soak(self) -> None:
+        # Real: m3 stepped aside at 08:33:23Z (2.9 h behind, 20 queued) and
+        # its turn went to m1 at 08:40Z. #1536's soak ended 08:02:03Z.
+        self.enable()
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertDrainedAnyway(self.apply())
+        step = self.queue_step()
+        self.assertIn("97613704" + "0" * 4, step)
+        self.assertIn("deploy class capacity", step)
+        self.assertIn("waited 31 min past its soak", step)
+        self.assertEqual(self.SLOT, self.sys.checked_out)
+
+    def test_m3_0833_with_the_flag_off_steps_aside_as_it_did(self) -> None:
+        # Control, same instrument: no [self_update] in the installed profile.
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+    def test_inside_the_capacity_bound_it_still_steps_aside(self) -> None:
+        # The 08:22Z attempt (m5studio's, on the same commit): 20 min past soak.
+        self.enable()
+        self.at("08:22:02", self.SLOT, self.M1, self.E40)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("capacity change 97613704", self.receipt()["error"])
+        self.assertIn("drains after 30 min", self.receipt()["error"])
+
+    def test_an_ordinary_change_still_waits_the_3_h_bound(self) -> None:
+        # Negative control: the same commit also changes orchestration code.
+        self.enable()
+        self.sys.diff_names[self.SLOT].append("scripts/fleet_self_update.py")
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+    def test_the_ordinary_change_drains_at_the_3_h_bound(self) -> None:
+        # Same mix at 08:40:00Z: e40d91e6's soak ended 05:39:34Z, 3.0 h ago.
+        self.enable()
+        self.sys.diff_names[self.SLOT].append("scripts/fleet_self_update.py")
+        self.at("08:40:00", self.SLOT, self.M1, self.E40)
+        self.assertDrainedAnyway(self.apply())
+        self.assertIn("behind main since its last turn", self.queue_step())
+        self.assertNotIn("deploy class capacity", self.queue_step())
+
+    def test_another_hosts_profile_is_not_capacity_for_this_host(self) -> None:
+        # #1541 changed m1's profile only; m3 waits for its own bound.
+        self.enable()
+        self.at("08:33:23", self.M1)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+    def test_a_capacity_commit_past_the_target_does_not_count(self) -> None:
+        # A soaked capacity commit whose checks are red is not the target, and
+        # draining for it would install an older commit without it.
+        self.enable()
+        self.sys.checks[self.SLOT] = [{"name": "lint", "status": "completed",
+                                       "conclusion": "failure"}]
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+    def test_a_turn_restarts_the_capacity_clock(self) -> None:
+        # A host that took its turn at 08:20Z (a drain receipt) waits the
+        # bound again from then, as the 3 h clock does.
+        self.enable()
+        su._write_json(self.cfg.state_dir / "attempts" / "turn.json", {
+            "mode": "apply", "started_at": su._iso(_utc("08:05:00")),
+            "finished_at": su._iso(_utc("08:20:00")), "steps": [{"step": "drain"}]})
+        os.utime(self.cfg.state_dir / "attempts" / "turn.json", (0, 0))
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("(13 min so far)", self.receipt()["error"])
+
+
+    NEXT = "5eed0000" + "0" * 32  # a later edit to m3's profile, merged 08:40:00Z
+
+    def test_one_fast_path_drain_per_heavy_queue_window(self) -> None:
+        # Fable on #1558: a stream of profile commits must not keep the host
+        # draining. The 08:33 fast-path drain spends the window; the next
+        # capacity commit, 35 min past its soak at 09:45, waits the 3 h bound.
+        self.enable()
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertDrainedAnyway(self.apply())
+        self.MERGED = {**self.MERGED, self.NEXT: "08:40:00"}
+        self.sys.diff_names[self.NEXT] = ["profiles/m3-macos-fleet.toml"]
+        self.at("09:45:00", self.NEXT, self.SLOT, self.M1, self.E40)
+        self.sys.calls.clear()  # mutations of the first, fast-path turn
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("already drained on the capacity fast path", self.receipt()["error"])
+
+    def test_the_window_is_spent_only_by_a_fast_path_drain(self) -> None:
+        # Control, same instrument: a fast-path receipt older than the window,
+        # and a recent drain that was not on the fast path, leave it unspent.
+        self.enable()
+        for name, at, detail in (("old.json", "05:30:00", "x; deploy class capacity; y"),
+                                 ("plain.json", "07:40:00", "20 queued; 3.1 h behind main")):
+            su._write_json(self.cfg.state_dir / "attempts" / name, {
+                "mode": "apply", "started_at": su._iso(_utc(at)),
+                "finished_at": su._iso(_utc("07:45:00")),
+                "steps": [{"step": "queue-light", "detail": detail}]})
+            os.utime(self.cfg.state_dir / "attempts" / name, (0, 0))
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertDrainedAnyway(self.apply())
+        self.assertIn("deploy class capacity", self.queue_step())
+
+    def test_a_bound_below_the_soak_is_off(self) -> None:
+        # Fable on #1558: a bound under soak_seconds is refused at run time too.
+        self.enable(1800)
+        self.cfg.soak_seconds = 2400
+        self.at("08:50:00", self.SLOT, self.M1)  # SLOT 38 min past a 40 min soak
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+
+class DeployClassTests(unittest.TestCase):
+    PROFILE = "profiles/m3-macos-fleet.toml"
+
+    def test_classification(self) -> None:
+        import deploy_class as dc
+        self.assertTrue(dc.is_capacity([self.PROFILE, "fleet/advertised-labels.json"], self.PROFILE))
+        self.assertTrue(dc.is_capacity(["scripts/slot_priority.py", "docs/runbook.md"], None))
+        self.assertFalse(dc.is_capacity(["profiles/m1-macos-fleet.toml"], self.PROFILE))
+        self.assertFalse(dc.is_capacity([self.PROFILE], None), "profile from another source")
+        self.assertFalse(dc.is_capacity([self.PROFILE, "scripts/fleet_self_update.py"], self.PROFILE))
+        self.assertFalse(dc.is_capacity([self.PROFILE, "scripts/sub/test_x.py"], self.PROFILE))
+        self.assertFalse(dc.is_capacity(["scripts/test_slot_priority.py"], self.PROFILE))
+        self.assertFalse(dc.is_capacity([], self.PROFILE))
+
+    def test_profile_table(self) -> None:
+        import deploy_class as dc
+        self.assertEqual(0, dc.max_defer_seconds({}))
+        self.assertEqual(1800, dc.max_defer_seconds({"self_update": {dc.KEY: 1800}}))
+        self.assertEqual(0, dc.max_defer_seconds({"self_update": {dc.KEY: 0}}))
+        self.assertEqual([], dc.validate_table({dc.KEY: 0}), "0 is off, and valid")
+        # Fable on #1558: no tiny bound, which would drain for every profile commit.
+        for bad in ({dc.KEY: True}, {dc.KEY: -1}, {dc.KEY: "30m"}, {"other": 1}, "on",
+                    {dc.KEY: 1}, {dc.KEY: dc.MIN_SECONDS - 1}):
+            self.assertTrue(dc.validate_table(bad), bad)
+            self.assertEqual(0, dc.max_defer_seconds({"self_update": bad}), bad)
+
+    def test_the_docs_say_who_classifies_and_why_scheduler_files_count(self) -> None:
+        # Fable on #1558: on a sealed host the target classifies its own range,
+        # and the scheduler scripts run in the renderer and self-update.
+        import deploy_class as dc
+        self.assertIn("the target's own orchestrator", dc.__doc__)
+        self.assertIn("INSTALLED profile", dc.__doc__)
+        self.assertIn("The scheduler scripts are not inert", dc.__doc__)
+        runbook = (ROOT / "docs" / "runbook.md").read_text()
+        self.assertIn("the target's copy of\n  `scripts/deploy_class.py` classifies the range", runbook)
+        self.assertNotIn("is orchestration, so it takes effect from the update after the one that\n"
+                         "  installs it.", runbook)
+
+    @unittest.skipIf(su.tomllib is None, "the profile validator needs tomllib")
+    def test_the_profile_validator_accepts_the_table_and_refuses_a_bad_value(self) -> None:
+        # The later m3 canary PR adds this table; prepare's validate must take it.
+        import macos_fleet_lanes as lanes
+        base = (ROOT / self.PROFILE).read_text()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "m3-macos-fleet.toml"
+            path.write_text(base + "\n[self_update]\ncapacity_max_defer_seconds = 1800\n")
+            self.assertEqual(1800, lanes.load(path)["self_update"]["capacity_max_defer_seconds"])
+            path.write_text(base + "\n[self_update]\ncapacity_max_defer_seconds = 60\n")
+            with self.assertRaisesRegex(ValueError, "capacity_max_defer_seconds"):
+                lanes.load(path)
 
 
 class LauncherProbeStopTests(Base):

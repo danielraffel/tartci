@@ -70,6 +70,7 @@ from typing import Any, Callable
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import capacity_floor  # noqa: E402 - sibling module; owns the peer liveness judgement
+import deploy_class  # noqa: E402 - sibling module; capacity-class commits and their bound
 import gate_job_demand  # noqa: E402 - sibling module; queued self-hosted gate jobs
 import tartci_incident  # noqa: E402 - sibling module; the alert issue marker line
 import tart_pin  # noqa: E402 - sibling module; the pinned Tart and its drained upgrade
@@ -2973,6 +2974,56 @@ def behind_seconds(skew: dict, soak_seconds: int, now: float, last_turn: float =
     return max(0.0, now - max(oldest + soak_seconds, last_turn))
 
 
+# Commits examined for a capacity-class change, newest first; a host further
+# behind than this is already past the 3 h bound.
+CAPACITY_SCAN_MAX_COMMITS = 50
+
+
+def capacity_behind(cfg: Config, sys_: System, installed: str, target: str, profile: Path,
+                    now: float, last_turn: float = 0.0) -> tuple[float, str | None]:
+    """(seconds, commit): how long the oldest capacity-class commit this update
+    installs (installed..target, first parent) has waited past its soak,
+    counted from no earlier than this host's last turn. (0.0, None) when none
+    is capacity-class or anything could not be read: unread means ordinary.
+    """
+    try:
+        rel: str | None = profile.resolve().relative_to(cfg.checkout.resolve()).as_posix()
+    except (ValueError, OSError):
+        rel = None  # a profile from another fleet source: only scheduler scripts count
+    git = ["git", "-C", str(cfg.checkout)]
+    log = sys_.run([*git, "log", "--first-parent", "--format=%H %ct", f"{installed}..{target}"])
+    if log.rc != 0:
+        return 0.0, None
+    found: tuple[float, str | None] = (0.0, None)
+    for line in log.out.splitlines()[:CAPACITY_SCAN_MAX_COMMITS]:
+        parts = line.split()
+        if len(parts) != 2 or not is_full_object_id(parts[0]) or not parts[1].isdigit():
+            continue
+        sha, ts = parts[0], int(parts[1])
+        names = sys_.run([*git, "diff", "--name-only", "--no-renames", f"{sha}^1", sha])
+        if names.rc != 0 or not deploy_class.is_capacity(names.out.splitlines(), rel):
+            continue
+        waited = max(0.0, now - max(ts + cfg.soak_seconds, last_turn))
+        if found[1] is None or waited >= found[0]:
+            found = (waited, sha)
+    return found
+
+
+CAPACITY_FAST_PATH_MARK = "deploy class capacity"
+
+
+def last_capacity_drain_at(state_dir: Path) -> float:
+    """When this host last drained on the capacity fast path: the newest apply
+    receipt whose queue-light step names the class. 0.0 when it never has."""
+    return max((_ts(value.get("started_at") or "") or 0.0
+                for _, value in _attempts(state_dir)
+                if value.get("mode") == "apply"
+                and any(step.get("step") == "queue-light"
+                        and CAPACITY_FAST_PATH_MARK in str(step.get("detail") or "")
+                        for step in value.get("steps") or ())),
+               default=0.0)
+
+
 def last_turn_at(state_dir: Path) -> float:
     """When this host last took an update turn: the newest apply receipt that
     drained, as of when that turn ended (a turn can run for hours). A refusal
@@ -4617,6 +4668,26 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         # A same-generation reinstall does not move the host along main.
         behind = (0.0 if target == installed else
                   behind_seconds(skew, cfg.soak_seconds, sys_.now(), last_turn_at(cfg.state_dir)))
+        # A capacity-class change (deploy_class: this host's profile or the
+        # slot scheduler, nothing else) waits a shorter bound when the
+        # installed profile sets one. It fixes the backlog the wait protects:
+        # on 2026-12-06 the Pulp slot reserve (#1536) waited for the queue it
+        # was merged to drain. Soak, green checks, the turn, the drain and
+        # the wait for in-flight jobs are unchanged.
+        # The bound is read from the INSTALLED profile, so no commit turns
+        # the fast path on for itself; one below the soak is off. At most one
+        # fast-path drain per heavy-queue window, so a stream of profile
+        # commits cannot keep the host draining.
+        capacity_cap = deploy_class.max_defer_seconds(_toml(cfg.installed_profile))
+        if capacity_cap < cfg.soak_seconds:
+            capacity_cap = 0
+        capacity_waited, capacity_sha = 0.0, None
+        capacity_used = last_capacity_drain_at(cfg.state_dir)
+        capacity_spent = (capacity_used > 0
+                          and sys_.now() - capacity_used < cfg.queue_heavy_max_defer_seconds)
+        if not light and capacity_cap > 0 and target != installed:
+            capacity_waited, capacity_sha = capacity_behind(
+                cfg, sys_, installed, target, profile, sys_.now(), last_turn_at(cfg.state_dir))
         if light:
             receipt.step("queue-light", why_light)
         elif max(waited, behind) >= cfg.queue_heavy_max_defer_seconds:
@@ -4624,9 +4695,23 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                      else f"{behind / 3600:.1f} h behind main since its last turn")
             receipt.step("queue-light", f"{why_light}; {clock}, the most allowed "
                          f"({cfg.queue_heavy_max_defer_seconds // 3600} h), so it drains anyway")
+        elif capacity_sha is not None and capacity_waited >= capacity_cap and not capacity_spent:
+            receipt.step("queue-light", f"{why_light}; {capacity_sha[:12]} changes this host's "
+                         f"capacity or priority ({CAPACITY_FAST_PATH_MARK}) and has waited "
+                         f"{capacity_waited / 60:.0f} min past its soak, the most allowed for "
+                         f"that class ({capacity_cap // 60} min), so it drains anyway")
         else:
             refusal = (f"gate queue is heavy: {why_light}; draining now would idle this host's "
                        "gate slots while jobs wait")
+            if capacity_sha is not None and capacity_spent:
+                refusal += (f"; capacity change {capacity_sha[:12]} waits the "
+                            f"{cfg.queue_heavy_max_defer_seconds // 3600} h bound: this host "
+                            f"already drained on the capacity fast path at "
+                            f"{_iso(capacity_used)}")
+            elif capacity_sha is not None:
+                refusal += (f"; capacity change {capacity_sha[:12]} drains after "
+                            f"{capacity_cap // 60} min past its soak "
+                            f"({capacity_waited / 60:.0f} min so far)")
             if apply:
                 raise SteppedAside(f"{refusal}; stepped aside until the queue is light",
                                    quiet=True)
