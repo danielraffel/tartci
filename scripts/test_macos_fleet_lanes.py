@@ -1253,10 +1253,19 @@ class MacosFleetLaneTests(unittest.TestCase):
                         text=True, capture_output=True, check=False,
                     )
                     self.assertEqual(rendered.returncode, 0, rendered.stderr)
+                    # The macOS lanes. A [[linux_lane]] renders its own
+                    # isolated contract (test_linux_fleet_lane.py).
                     values = [
                         plistlib.loads(path.read_bytes())
                         for path in Path(td).glob("*.plist")
+                        if ".tart-runner-linux-fleet." not in path.name
                     ]
+                    self.assertEqual(
+                        sorted(path.name for path in Path(td).glob("*.tart-runner-linux-fleet.*.plist")),
+                        (["com.danielraffel.tartci.tart-runner-linux-fleet."
+                          "m5studio.fleet-handbook-ci.plist"]
+                         if host_id == "m5studio" else []),
+                    )
                     receipt_dirs = {
                         value["EnvironmentVariables"]["TARTCI_DISK_DENIAL_RECEIPT_DIR"]
                         for value in values
