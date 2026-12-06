@@ -575,14 +575,16 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check(data)
 
-    def test_m5studio_lane_is_declared_disabled_and_not_rendered(self) -> None:
+    def test_m5studio_lane_is_enabled_and_rendered(self) -> None:
         data = self.data()
         lane = data["linux_lane"][0]
         self.assertEqual(lane["repo"], "danielraffel/fleet-handbook")
         self.assertEqual(lane["workflow"], "ci")
         self.assertEqual(lane["labels"], LANE_LABELS.split(","))
-        self.assertFalse(lane["enabled"])
-        self.assertFalse(any("linux-fleet" in name for name in self.m.rendered_plists(data)))
+        self.assertTrue(lane["enabled"])
+        self.assertEqual(
+            [name for name in self.m.rendered_plists(data) if "linux-fleet" in name],
+            ["com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.plist"])
 
     def test_enabled_lane_renders_the_isolation_contract(self) -> None:
         data = self.data()
@@ -743,7 +745,7 @@ class QueueAlarmTests(unittest.TestCase):
             self.skipTest("3.11-only: the alarm reads profiles with tomllib")
         lanes = self.alarm_mod.declared_lanes([PROFILE])
         self.assertEqual([(lane["host"], lane["id"], lane["enabled"]) for lane in lanes],
-                         [("m5studio", "fleet-handbook-ci", False)])
+                         [("m5studio", "fleet-handbook-ci", True)])
 
 
 if __name__ == "__main__":
