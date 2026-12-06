@@ -418,18 +418,22 @@ runner_group_id = 8
 # ci.yml and by nothing else. review-verdict stays GitHub-hosted.
 # One supervisor for the first week (agent builds share this host's 6 non-gate
 # cores from 2026-12-01); a second slot only after the stop rule holds.
-# enabled = false until the owner steps in tartci#1438 are done: the
-# root-owned setuid Softnet copy, the bootpd lease backup, the re-baked golden
-# and a passing `--smoke`. Then set true, and self-update installs it.
+# Enabled after the tartci#1438 owner steps for the root-owned setuid Softnet
+# copy and the bootpd lease record (marker `.absent-pre-softnet`, 2026-12-05).
+# The supervisor still refuses any VM that fails its isolation proofs or
+# golden checks.
 # Rollback: revert fleet-handbook's ci.yml change FIRST, then enabled = false
 # (self-update retires the plists) and restore the bootpd lease.
 [[linux_lane]]
 id = "fleet-handbook-ci"
-enabled = false
+enabled = true
 repo = "danielraffel/fleet-handbook"
 workflow = "ci"
 labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
-golden = "pulp-linux-build:latest"
+# A clone of pulp-linux-build:latest whose authorized keys hold only the
+# supervisor's key (the shared golden's authorized_keys_ci also holds a
+# personal key) and whose SSH host keys are its own. Rebuild steps: tartci#1530.
+golden = "fleet-handbook-linux-build"
 runner_group_id = 1
 vm_cores = 2
 supervisors = 1
