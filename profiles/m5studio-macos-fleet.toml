@@ -319,6 +319,19 @@ ccache_write_isolation = true
 # replaces_launchd_labels so self-update retires it, then refresh the
 # advertised-label digest.
 supervisors = 2
+# A supervisor whose boot would take the host's last guest slot yields while
+# any Pulp gate job is queued. With no Pulp demand, Vellum borrows the slot.
+# This preserves work-conserving use of both host slots.
+last_slot_yield = { repo = "Generous-Corp/pulp", workflow = "Build and Test", labels = [
+  "self-hosted",
+  "macOS",
+  "ARM64",
+  "pulp-build",
+  "pulp-build-vm",
+  "pulp-gate-fast",
+  "pulp-build-pr-head",
+  "pulp-build-merge-group",
+] }
 min_queued_age_seconds = 0
 # Vellum's merge-group sterile job appears only when its GPU job ends, long
 # after the run was created, so the scan reads the newest 2 merge_group runs'
