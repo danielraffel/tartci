@@ -90,7 +90,7 @@ class SameBundleTests(unittest.TestCase):
         copy=body.index('/usr/bin/ditto --noqtn "$LAUNCH_HELPER_SOURCE/"')
         self.assertLess(decide,copy)
         self.assertIn("launcher_unchanged=1\n  else\n    launcher_candidate=",body)
-        swap=body.index('mv "$launcher_candidate" "$launcher_target"')
+        swap=body.index('scripts/launcher_swap.py" swap --target "$launcher_target"')
         guard=body.index('if [ -n "$launcher_target" ] && [ "$launcher_unchanged" = 1 ]; then')
         replace=body.index('elif [ -n "$launcher_target" ]; then', guard)
         self.assertLess(guard,replace); self.assertLess(replace,swap)

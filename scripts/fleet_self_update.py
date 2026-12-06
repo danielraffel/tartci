@@ -3211,6 +3211,31 @@ def python_shim_dir() -> str:
     return _PYTHON_SHIM_DIR
 
 
+MANAGED_PLIST_GLOBS = (
+    "com.danielraffel.tartci.tart-runner-macos-fleet.*.plist",
+    "com.danielraffel.tartci.tart-runner-linux-fleet.*.plist",
+)
+
+
+def installed_plist_digests(home: Path) -> dict[str, str]:
+    """name -> sha256 of every installed profile-rendered LaunchAgent."""
+    agents = home / "Library" / "LaunchAgents"
+    out = {}
+    for pattern in MANAGED_PLIST_GLOBS:
+        for path in sorted(agents.glob(pattern)):
+            digest = _file_sha256(path)
+            if digest:
+                out[path.name] = digest
+    return out
+
+
+def _file_sha256(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def installed_lane_python(home: Path) -> str | None:
     """The absolute TARTCI_PYTHON the installed fleet lanes run, or None."""
     import plistlib  # noqa: PLC0415
@@ -3228,6 +3253,44 @@ def installed_lane_python(home: Path) -> str | None:
 
 def python_pin_path(home: Path) -> Path:
     return Path(os.environ.get("TARTCI_PYTHON_PIN") or home / ".config" / "tartci" / "python.pin")
+
+
+def failure_excerpt(text: str, limit: int = 300) -> str:
+    """The part of a failed command's output that names the failure.
+
+    The installer prints notes first and its refusal last, so a head-only
+    excerpt recorded a note as the failure (m5studio, 2026-12-06: every
+    attempt read as an interpreter note while write-receipt had refused).
+    """
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]} ... {text[-half:]}"
+
+
+def pool_transition_lock(home: Path) -> Path:
+    """The pool transition lock (providers/common/pool.lib.sh)."""
+    return Path(os.environ.get("TARTCI_POOL_TRANSITION_LOCK")
+                or home / ".config" / "tartci" / "pool-transition.lock")
+
+
+def orphaned_lock_holder(home: Path, sys_: "System") -> int | None:
+    """The recorded holder of a pool transition lock whose holder is dead.
+
+    None when there is no lock, its holder is alive, or the pid is unreadable
+    (`pool repair-lock` refuses that case, so it is not ours to try).
+    """
+    lock = pool_transition_lock(home)
+    if lock.is_symlink() or not lock.is_dir():
+        return None
+    try:
+        pid = int((lock / "pid").read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0 or pid == os.getpid() or sys_.process_start(pid) is not None:
+        return None
+    return pid
 
 
 def census_env(repository: str | None = None) -> dict[str, str]:
@@ -4019,6 +4082,17 @@ def owner_belongs_to_lane(sys_: System, owner: int, lane_pid: int) -> bool:
     return False
 
 
+RESTORE_MARKER_NAME = "restore-active.json"
+
+
+def live_restore_marker(cfg: Config, sys_: System) -> dict | None:
+    """The marker of a running --restore-snapshot, or None. A dead holder's marker is stale."""
+    marker = _read_json(cfg.state_dir / RESTORE_MARKER_NAME)
+    if marker is not None and _alive(sys_, marker.get("pid"), marker.get("pid_start")):
+        return marker
+    return None
+
+
 def previous_run_state(cfg: Config, sys_: System) -> tuple[str | None, list[Path]]:
     """(refusal, interrupted receipts).
 
@@ -4027,6 +4101,10 @@ def previous_run_state(cfg: Config, sys_: System) -> tuple[str | None, list[Path
     "running" whose process is gone was killed (launchd SIGKILL after
     ExitTimeOut) and must be recovered.
     """
+    restoring = live_restore_marker(cfg, sys_)
+    if restoring is not None and restoring.get("pid") != os.getpid():
+        return (f"a --restore-snapshot is running (pid {restoring.get('pid')}); it owns the "
+                "shared checkout and the installed generation until it finishes"), []
     installer = _read_json(cfg.state_dir / "installer.json")
     if installer and isinstance(installer.get("pgid"), int) and sys_.group_alive(installer["pgid"]) \
             and _alive(sys_, installer["pgid"], installer.get("start")):
@@ -4214,7 +4292,11 @@ def rollback_target_error(cfg: Config, sys_: System, helper: dict, app: Path, pr
                           "--sha256", pin, "--profile-policy-sha256", policy.out.strip()],
                          cwd=str(cfg.checkout))
     if policy.rc != 0 or check.rc != 0:
-        return (check.text or policy.text)[:300]
+        # Never an empty string: a silent nonzero exit is still a failure, and
+        # callers test `is not None` (tartci#1566 HOLD 1566-r1-f2).
+        return ((check.text or policy.text)[:300]
+                or f"verification exited nonzero without a diagnostic (policy rc {policy.rc}, "
+                   f"verify rc {check.rc})")
     return None
 
 
@@ -4688,7 +4770,17 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         if not light and capacity_cap > 0 and target != installed:
             capacity_waited, capacity_sha = capacity_behind(
                 cfg, sys_, installed, target, profile, sys_.now(), last_turn_at(cfg.state_dir))
-        if light:
+        if failed_update_left_off(cfg):
+            # A failed update left this host off (last.json host_off), so it
+            # serves nothing now, a drain idles no gate slot, and stepping
+            # aside only keeps it off longer. m5studio 2026-12-06:
+            # --reinstall-current refused for 17 queued jobs it could not
+            # serve anyway. An operator's off (m5 away, a quiet-window drain)
+            # is not this case: the gate still applies there.
+            receipt.step("queue-light", f"skipped: a failed update left this host off "
+                         f"(pool off, participation 0), so a drain idles no gate slot "
+                         f"({why_light})")
+        elif light:
             receipt.step("queue-light", why_light)
         elif max(waited, behind) >= cfg.queue_heavy_max_defer_seconds:
             clock = (f"deferred {waited / 3600:.1f} h for a heavy queue" if waited >= behind
@@ -5299,6 +5391,10 @@ class Run:
         previous_pin = pin.read_text().strip() if pin.is_file() else None
         _write_json(snap / "snapshot.json", {
             "previous": self.previous, "at": _iso(self.sys.now()),
+            # What the previous generation had installed, for diagnosing a
+            # failed install that re-rendered them (m5studio, 2026-12-06).
+            "plists": installed_plist_digests(self.cfg.home),
+            "profile_sha256": _file_sha256(self.cfg.installed_profile),
             "python": installed_lane_python(self.cfg.home), "python_pin": previous_pin,
             "launcher_layout": installed_layout(self.cfg) if self.helper is not None else None})
         self.snapshot = snap
@@ -5668,6 +5764,29 @@ class Run:
             return []
         return [str(shipyard), "writer-domain-exec", "--path", str(self.cfg.shim), "--"]
 
+    def _repair_orphaned_lock(self, *, installed: bool) -> None:
+        """Recover a pool transition lock this run's own failed child orphaned.
+
+        The installer and `pool on` both take the lock. An installer that dies
+        holding it (its restore trap aborted on m5studio, 2026-12-06) made the
+        rollback's own install and every pool on fail "pool transition busy"
+        for the rest of the run. Only a lock whose recorded holder is dead is
+        touched, and only through `pool repair-lock`, which itself refuses
+        while admission is open, while a Runner.Worker or a Tart VM runs, or
+        when the lock changes under it.
+        """
+        holder = orphaned_lock_holder(self.cfg.home, self.sys)
+        if holder is None:
+            return
+        run = installed_tartci if installed else tartci
+        repaired = run(self.cfg, self.sys, "pool", "repair-lock")
+        self.receipt.step("lock-repair",
+                          (f"recovered the pool transition lock of dead pid {holder}"
+                           if repaired.rc == 0 else
+                           f"lock of dead pid {holder} not repaired (exit {repaired.rc}): "
+                           f"{repaired.text[:200]}"),
+                          ok=repaired.rc == 0)
+
     def _install(self, args: list[str], python: str | None = None) -> None:
         fence = self._writer_fence()
         env = census_env(self.repository)
@@ -5679,6 +5798,7 @@ class Run:
             if python.startswith("/"):
                 env["TARTCI_ROLLBACK_PYTHON"] = python
         for attempt in range(1, INSTALL_ATTEMPTS + 1):
+            self._repair_orphaned_lock(installed=False)
             result = self.sys.run_critical([*fence, "./tartci", *args, "--apply"],
                                            cwd=str(self.cfg.checkout), env=env,
                                            timeout=INSTALL_TIMEOUT,
@@ -5691,7 +5811,8 @@ class Run:
                 self.receipt.step("writer-lease", result.text[:300], ok=False)
                 raise WriterDomainBusy(f"{WRITER_DOMAIN_OVERLAP}: a Shipyard sandbox audit owns "
                                        f"the writer domain; install deferred: {result.text[:200]}")
-            self.receipt.step("install", f"attempt {attempt} failed: {result.text[:300]}", ok=False)
+            self.receipt.step("install", f"attempt {attempt} failed: {failure_excerpt(result.text)}",
+                              ok=False)
             if result.rc == EXIT_TIMED_OUT:
                 # Never install on top of an interrupted install: recovery reads
                 # what the installer's restore trap left and decides.
@@ -5734,6 +5855,7 @@ class Run:
                               f"{self.pool_prior.get('set_by')}", ok=False)
             return False
         for attempt in range(1, self.POOL_ON_ATTEMPTS + 1):
+            self._repair_orphaned_lock(installed=True)
             args = ["pool", "on"]
             if restore_receipt:
                 args.append("--restore-receipt")
@@ -6388,6 +6510,11 @@ def _announce(cfg: Config, sys_: System, me: str, target: str,
     # enough: a lower-id host announcing minutes after a peer had re-checked
     # and moved on also proceeded, and both drained.
     sys_.sleep(ANNOUNCE_SETTLE_SECONDS)
+    # A restore-snapshot that started after this run's first check owns the
+    # shared checkout and the generation: step aside before any change.
+    if live_restore_marker(cfg, sys_) is not None:
+        marker.unlink(missing_ok=True)
+        raise Refused("a --restore-snapshot is running on this host; retry after it finishes")
     for peer, ssh_target in published_peers(cfg, sys_).items():
         if peer == me:
             continue
@@ -6933,6 +7060,380 @@ def waiting_line(state_dir: Path, now: float | None = None) -> str | None:
             f"{_iso(float(ticket['since']))}): {ticket.get('reason')}")
 
 
+def failed_update_left_off(cfg: Config) -> bool:
+    """last.json says a failed update left this host off, it is still off, and
+    no Tart hold keeps it off on purpose. An operator's off is never this."""
+    import host_off  # noqa: PLC0415 - sibling module; owns the hold and mtime rules
+    last = _read_json(cfg.state_dir / "last.json") or {}
+    if not (last.get("status") == "failed" and last.get("host_off") is True
+            and _pool_admission_closed(cfg.home) and host_off.held(cfg.state_dir) is None):
+        return False
+    # A manual pool on never clears last.json's host_off, so an operator's
+    # later pool off would still read as the failed update's. host_off.status
+    # owns that rule: a pool-state file written after the episode is a person's.
+    return bool(host_off.status(cfg.state_dir, host_off.pool_state_file(cfg.home)).get("unexpected"))
+
+
+def pool_was_on_before_failed_update(cfg: Config) -> tuple[bool, str]:
+    """Whether the failed update's receipt says the pool was on, and not held,
+    before it ran: only then may a recovery turn it on again."""
+    last = _read_json(cfg.state_dir / "last.json") or {}
+    if not failed_update_left_off(cfg):
+        return False, "last.json does not say a failed update left this host off"
+    attempt = _read_json(Path(str(last.get("receipt") or ""))) if last.get("receipt") else None
+    prior = (attempt or {}).get("pool_prior")
+    if not isinstance(prior, dict):
+        return False, "the failed update's receipt records no prior pool state"
+    # Proof, not absence of disproof: a partial or malformed record (only
+    # state "on", a non-boolean participating or held) leaves the pool off.
+    if not (prior.get("state") == "on" and prior.get("participating") is True
+            and prior.get("held") is False):
+        return False, (f"the failed update's receipt does not prove the pool was on, participating "
+                       f"and unheld (state {prior.get('state')!r}, participating "
+                       f"{prior.get('participating')!r}, held {prior.get('held')!r}"
+                       f"{', set_by ' + str(prior.get('set_by')) if prior.get('held') else ''})")
+    return True, "the pool was on before the failed update"
+
+
+RESTORE_SNAPSHOT_FILES = ("TartCILauncher.app", "approved.sha256", "profile.toml", "snapshot.json")
+
+
+def _pool_admission_closed(home: Path) -> bool:
+    config = home / ".config" / "tartci"
+    try:
+        state = Path(os.environ.get("TARTCI_POOL_STATE_FILE") or config / "pool-state").read_text().strip()
+        participation = (config / "native-build-participation").read_text().strip()
+    except OSError:
+        return False
+    return state == "off" and participation == "0"
+
+
+def newest_rollback_snapshot(cfg: Config) -> Path | None:
+    root = cfg.state_dir / "rollback"
+    if not root.is_dir():
+        return None
+    snapshots = sorted((path for path in root.iterdir()
+                        if path.is_dir() and all((path / name).exists() for name in RESTORE_SNAPSHOT_FILES)),
+                       key=lambda path: path.name)
+    return snapshots[-1] if snapshots else None
+
+
+def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
+                     verifier=None) -> int:
+    """Serialize `_restore_snapshot_body` against every scheduled update.
+
+    The marker is taken before anything is read or selected and kept through
+    the swap, the reinstall and pool on. An update refuses while it is live
+    (previous_run_state, and again after its own announce), and the restore
+    refuses while an update is: checked after the marker exists, so the two
+    cannot both pass (tartci#1566 HOLD 1566-r1-f3).
+    """
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    marker = cfg.state_dir / RESTORE_MARKER_NAME
+    body = json.dumps({"pid": os.getpid(), "pid_start": sys_.process_start(os.getpid()),
+                       "at": _iso(sys_.now())})
+    for _attempt in range(2):
+        try:
+            # Exclusive create: two concurrent restores cannot both hold it.
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            held = live_restore_marker(cfg, sys_)
+            if held is not None or _attempt:
+                print("self-update: restore-snapshot REFUSED: another restore is running "
+                      f"(pid {(held or {}).get('pid')})", file=sys.stderr)
+                return EXIT_REFUSED
+            marker.unlink(missing_ok=True)  # a dead holder's marker
+            continue
+        with os.fdopen(fd, "w") as handle:
+            handle.write(body)
+        break
+    try:
+        blocked, interrupted = previous_run_state(cfg, sys_)
+        if blocked:
+            print(f"self-update: restore-snapshot REFUSED: {blocked}", file=sys.stderr)
+            return EXIT_REFUSED
+        if interrupted:
+            print("self-update: restore-snapshot REFUSED: an interrupted self-update run "
+                  f"({interrupted[0].name}) is not recovered yet; run `tartci fleet-macos "
+                  "self-update --apply` first", file=sys.stderr)
+            return EXIT_REFUSED
+        return _restore_snapshot_body(cfg, sys_, snapshot, verifier=verifier)
+    finally:
+        current = _read_json(marker) or {}
+        if current.get("pid") == os.getpid():
+            marker.unlink(missing_ok=True)
+
+
+def _pin_value(home: Path) -> str | None:
+    pin = python_pin_path(home)
+    try:
+        return pin.read_text().strip() or None
+    except OSError:
+        return None
+
+
+def snapshot_binding_error(snap: Path, record: dict, bundle: Path,
+                           cfg_home: Path) -> str | None:
+    """Why the snapshot.json that selects the code the reinstall executes does
+    not agree with the generation the verified launcher bundle proves, or None.
+
+    The bundle is verified against the approval pin; snapshot.json is not. The
+    reinstall checks out `previous` and runs its dispatcher, with the recorded
+    interpreter, so both are bound to verified data first: the commit to the
+    sealed bundle's source_commit, the interpreter to the verified profile's
+    host.python and to the recorded pin (tartci#1566 HOLD 1566-r1-f1).
+    """
+    previous = str(record.get("previous") or "")
+    sealed = (_read_json(bundle / "Contents" / "Resources" / "bundle.json") or {}).get("source_commit")
+    if sealed != previous:
+        return (f"snapshot.json names commit {previous[:12]}, but the verified launcher is sealed "
+                f"to {str(sealed)[:12] or 'no commit'}")
+    python, pin_value = record.get("python"), record.get("python_pin")
+    for name, value in (("python", python), ("python_pin", pin_value)):
+        if value is not None and (not isinstance(value, str) or not value.startswith("/")):
+            return f"snapshot.json {name} is not an absolute path: {value!r}"
+    if python is not None and pin_value is not None and os.path.realpath(python) != os.path.realpath(pin_value):
+        return f"snapshot.json python {python} is not its python_pin {pin_value}"
+    chosen = python or pin_value
+    if chosen is not None:
+        real = Path(os.path.realpath(chosen))
+        if not (real.is_file() and os.access(real, os.X_OK)):
+            return f"the snapshot interpreter {chosen} is not an executable file"
+        host = (_toml(snap / "profile.toml").get("host") or {})
+        declared = host.get("python") if isinstance(host, dict) else None
+        if isinstance(declared, str) and declared.startswith("/"):
+            if os.path.realpath(declared) != str(real):
+                return (f"the snapshot interpreter {chosen} is not the verified profile's "
+                        f"host.python {declared}")
+        else:
+            # The profile declares none: only an interpreter this host already
+            # runs (its pin, or an installed lane) may be named.
+            known = {os.path.realpath(v) for v in (installed_lane_python(cfg_home),
+                                                    _pin_value(cfg_home)) if v}
+            if str(real) not in known:
+                return (f"the snapshot interpreter {chosen} is not declared by the verified "
+                        "profile's host.python, nor this host's python pin or a lane's")
+    return None
+
+
+def _restore_snapshot_body(cfg: Config, sys_: System, snapshot: Path | None, *,
+                           verifier=None) -> int:
+    """Put a verified rollback snapshot's launcher back when the live one is broken.
+
+    The sanctioned recovery for a sealed-launcher host a failed self-update
+    left with an invalid launcher or an unknown installed commit (m5studio,
+    2026-12-06), where every other recovery refuses. It refuses unless:
+    the live launcher is invalid or names no installed commit; admission is
+    closed (pool off, participation 0); the snapshot holds a whole bundle,
+    its approval pin and profile; the current approval pin equals the
+    snapshot's; and the snapshot bundle verifies against that pin and the
+    installed profile's identifier and team ID (`codesign --verify --deep
+    --strict` and the designated requirement, through macos_launcher_identity).
+    The broken bundle is moved aside, never deleted; the snapshot is copied,
+    never moved; a receipt is written; then `pool on --restore-receipt`.
+    """
+    import launcher_swap  # noqa: PLC0415 - sibling module
+    verifier = verifier or rollback_target_error
+
+    def refuse(message: str) -> int:
+        print(f"self-update: restore-snapshot REFUSED: {message}", file=sys.stderr)
+        return EXIT_REFUSED
+
+    try:
+        helper = launch_helper(cfg)
+        if helper is None or not helper.get("path"):
+            return refuse("this host's installed profile has no [launch_helper]; there is no launcher to restore")
+        if installed_layout(cfg) == "v2":
+            return refuse("launcher v2 hosts recover through the launch-set pointer, not a bundle snapshot")
+    except (Refused, NotManaged) as exc:
+        return refuse(str(exc))
+    live = Path(helper["path"])
+    try:
+        installed, _ = installed_commit(cfg)
+    except (Refused, NotManaged):
+        installed = None
+    if launcher_swap.bundle_valid(live) and installed is not None:
+        return refuse(f"the live launcher {live} is valid and names {installed[:12]}; "
+                      "use `tartci fleet-macos self-update --apply` instead")
+    if not _pool_admission_closed(cfg.home):
+        return refuse("admission is open; run `tartci pool off` first")
+    snap = snapshot or newest_rollback_snapshot(cfg)
+    if snap is None:
+        return refuse(f"no rollback snapshot under {cfg.state_dir / 'rollback'}")
+    snap = snap.resolve()
+    missing = [name for name in RESTORE_SNAPSHOT_FILES if not (snap / name).exists()]
+    if missing:
+        return refuse(f"{snap} is not a rollback snapshot (missing {', '.join(missing)})")
+    snapshot_record = _read_json(snap / "snapshot.json") or {}
+    if not is_full_object_id(str(snapshot_record.get("previous") or "")):
+        return refuse(f"{snap / 'snapshot.json'} names no previous commit to reinstall")
+    if snapshot_record.get("launcher_layout") not in (None, "v1"):
+        return refuse(f"the snapshot is a launcher {snapshot_record.get('launcher_layout')} "
+                      "generation; --restore-snapshot restores v1 bundles only (a v2 host recovers "
+                      "through its launch-set pointer)")
+    if not launcher_swap.bundle_valid(snap / "TartCILauncher.app"):
+        return refuse(f"the snapshot bundle {snap / 'TartCILauncher.app'} has no executable")
+    pin_path = Path(str(helper.get("approval_sha256_path") or ""))
+    try:
+        current_pin = pin_path.read_text().strip()
+        snapshot_pin = (snap / "approved.sha256").read_text().strip()
+    except OSError as exc:
+        return refuse(f"approval pin unreadable: {exc}")
+    if not re.fullmatch(r"[0-9a-f]{64}", snapshot_pin) or current_pin != snapshot_pin:
+        return refuse(f"the approval pin {pin_path} ({current_pin[:12] or 'empty'}) is not the "
+                      f"snapshot's ({snapshot_pin[:12] or 'empty'}); restore the pin the snapshot "
+                      "was approved under first")
+    previous = (_read_json(snap / "snapshot.json") or {}).get("previous")
+    error = verifier(cfg, sys_, helper, snap / "TartCILauncher.app", snap / "profile.toml", snapshot_pin)
+    if error is not None:
+        return refuse(f"the snapshot launcher does not verify: {error or 'no diagnostic'}")
+    mismatch = snapshot_binding_error(snap, snapshot_record, snap / "TartCILauncher.app", cfg.home)
+    if mismatch:
+        return refuse(f"the snapshot is not one generation: {mismatch}")
+    marker = _read_json(cfg.state_dir / "active.json")
+    if marker is not None and _alive(sys_, marker.get("pid"), marker.get("pid_start")):
+        return refuse(f"a self-update run (pid {marker.get('pid')}) is active; let it finish "
+                      "or stop it first")
+    # Hold the pool transition lock across the swap, so no install, pool on
+    # or self-update transition runs while the launcher changes under it.
+    lock = pool_transition_lock(cfg.home)
+    if orphaned_lock_holder(cfg.home, sys_) is not None:
+        repaired = installed_tartci(cfg, sys_, "pool", "repair-lock")
+        print("self-update: restore-snapshot: orphaned pool transition lock "
+              + ("repaired" if repaired.rc == 0 else f"not repaired: {repaired.text[:200]}"))
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        return refuse(f"pool transition busy ({lock} is held)")
+    (lock / "pid").write_text(f"{os.getpid()}\n")
+    try:
+        result = _restore_snapshot_locked(cfg, sys_, helper, live, snap, snapshot_pin, verifier,
+                                          refuse)
+    finally:
+        if (lock / "pid").is_file() and (lock / "pid").read_text().strip() == str(os.getpid()):
+            (lock / "pid").unlink()
+            lock.rmdir()
+    if not isinstance(result, dict):
+        return result
+    record, restore_dir = result["record"], result["dir"]
+    previous = record["previous"]
+    # The launcher alone is not the generation: a failed install also
+    # re-rendered the plists and rewrote the installed profile (m5studio,
+    # 2026-12-06: a launcher-only restore then failed live-launcher-verify,
+    # and a profile-only one failed pool on on a re-rendered plist). Reinstall
+    # the snapshot's generation exactly as an update's rollback does: the
+    # snapshot profile, the snapshot commit's support cohort, the restored
+    # bundle and the previous interpreter, so profile, plists and receipt
+    # come back together.
+    run = Run.__new__(Run)
+    run.cfg, run.sys = cfg, sys_
+    run.receipt = Receipt(cfg, sys_, None, "plan")
+    run.previous, run.snapshot, run.helper = previous, snap, helper
+    run.pin_path = Path(str(helper["approval_sha256_path"]))
+    run.repository = None
+    receipt_commit = ((_read_json(cfg.install_receipt) or {}).get("support") or {}).get("source_commit")
+    run.previous_fleet_source = (installed_fleet_source_record(cfg)
+                                 if receipt_commit == previous else None)
+    try:
+        run._reinstall_previous()
+    except Exception as exc:  # noqa: BLE001 - after the swap, record any failure and stay off
+        record["reinstall"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}
+        _write_json(restore_dir / "receipt.json", record)
+        print(f"self-update: restore-snapshot: the launcher is restored, but reinstalling "
+              f"{previous[:12]} failed: {type(exc).__name__}: {str(exc)[:300]}; the host stays off",
+              file=sys.stderr)
+        return EXIT_FAILED
+    record["reinstall"] = {"ok": True}
+    _write_json(restore_dir / "receipt.json", record)
+    print(f"self-update: restore-snapshot: reinstalled {previous[:12]} from the snapshot")
+    receipt_commit = ((_read_json(cfg.install_receipt) or {}).get("support") or {}).get("source_commit")
+    try:
+        profile_matches = cfg.installed_profile.read_bytes() == (snap / "profile.toml").read_bytes()
+    except OSError:
+        profile_matches = False
+    if receipt_commit != previous or not profile_matches:
+        why = (f"the install receipt names {str(receipt_commit)[:12]}, not {str(previous)[:12]}"
+               if receipt_commit != previous else
+               "the installed profile is not the snapshot's profile")
+        record["pool_on"] = {"skipped": why}
+        _write_json(restore_dir / "receipt.json", record)
+        print(f"self-update: restore-snapshot: the reinstall did not leave the snapshot's "
+              f"generation on disk; pool on NOT run: {why}\n"
+              "  next: `tartci fleet-macos self-update --apply --reinstall-current` reinstalls the "
+              "restored generation (its plists, profile and receipt), then turns the pool on",
+              file=sys.stderr)
+        return EXIT_FAILED
+    # Never turn on a host an operator turned off: only the service the failed
+    # update took away is given back.
+    was_on, why_on = pool_was_on_before_failed_update(cfg)
+    if not was_on:
+        record["pool_on"] = {"skipped": why_on}
+        _write_json(restore_dir / "receipt.json", record)
+        print(f"self-update: restore-snapshot: restored and reinstalled; the pool stays off: "
+              f"{why_on}. Run `tartci pool on` yourself if this host should serve.")
+        return 0
+    on = installed_tartci(cfg, sys_, "pool", "on", "--restore-receipt")
+    record["pool_on"] = {"rc": on.rc, "text": on.text[:500]}
+    _write_json(restore_dir / "receipt.json", record)
+    if on.rc != 0:
+        print(f"self-update: restore-snapshot: the launcher is restored, but pool on refused "
+              f"(exit {on.rc}): {on.text[:300]}\n"
+              "  next: `tartci fleet-macos self-update --apply --reinstall-current` reinstalls the "
+              "restored generation (its plists, profile and receipt), then turns the pool on",
+              file=sys.stderr)
+        return EXIT_FAILED
+    print("self-update: restore-snapshot: pool on")
+    return 0
+
+
+def _restore_snapshot_locked(cfg: Config, sys_: System, helper: dict, live: Path, snap: Path,
+                             snapshot_pin: str, verifier, refuse):
+    """The copy, verify and swap of restore_snapshot, under the transition lock."""
+    import launcher_swap  # noqa: PLC0415 - sibling module
+    previous = (_read_json(snap / "snapshot.json") or {}).get("previous")
+    stamp = dt.datetime.fromtimestamp(sys_.now(), dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    restore_dir = cfg.state_dir / "restore" / stamp
+    restore_dir.mkdir(parents=True, exist_ok=False)
+    candidate = live.parent / f".TartCILauncher.app.restore-{stamp}"
+    copied = sys_.run(["/usr/bin/ditto", "--noqtn", str(snap / "TartCILauncher.app"), str(candidate)])
+    if copied.rc != 0:
+        launcher_swap.remove_tree(candidate)  # a failed copy can leave a partial candidate
+        return refuse(f"cannot copy the snapshot launcher: {copied.text[:300]}")
+    # Verify the bytes that go live, not only the snapshot they came from.
+    error = verifier(cfg, sys_, helper, candidate, snap / "profile.toml", snapshot_pin)
+    if error is None:
+        error = snapshot_binding_error(snap, _read_json(snap / "snapshot.json") or {}, candidate, cfg.home)
+    if error is not None:
+        launcher_swap.remove_tree(candidate)
+        return refuse(f"the copied launcher does not verify: {error or 'no diagnostic'}")
+    # Admission again, right before the swap: it was read before the copy.
+    if not _pool_admission_closed(cfg.home):
+        launcher_swap.remove_tree(candidate)
+        return refuse("admission opened while restoring; run `tartci pool off` first")
+    aside = restore_dir / "TartCILauncher.broken.app"
+    try:
+        swapped = launcher_swap.swap(live, candidate, aside)
+    except (OSError, SystemExit) as exc:
+        launcher_swap.restore(live, aside, restore_dir / "TartCILauncher.failed.app",
+                              _exists_path(aside) or launcher_swap.bundle_valid(live), candidate)
+        return refuse(f"could not put the snapshot launcher in place: {exc}")
+    record = {
+        "schema": "tartci.restore-snapshot/v1", "at": _iso(sys_.now()), "snapshot": str(snap),
+        "previous": previous, "live": str(live),
+        "broken_moved_to": str(aside) if swapped["had_previous"] else None,
+        "pin": snapshot_pin, "team_id": helper.get("team_id"), "mode": swapped["mode"],
+    }
+    _write_json(restore_dir / "receipt.json", record)
+    print(f"self-update: restore-snapshot: {live} restored from {snap} "
+          f"(generation {str(previous)[:12]}); receipt {restore_dir / 'receipt.json'}")
+    return {"record": record, "dir": restore_dir}
+
+
+def _exists_path(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="tartci fleet-macos self-update")
     parser.add_argument("--target", default=None)
@@ -6958,6 +7459,10 @@ def main(argv: list[str] | None = None) -> int:
                       help="clear a peer's away declaration on this host")
     mode.add_argument("--refresh-skew", action="store_true",
                       help="fetch main and record skew only (no other checks)")
+    mode.add_argument("--restore-snapshot", nargs="?", const="", default=None, metavar="PATH",
+                      help="when the live sealed launcher is invalid or names no installed "
+                      "commit: verify a rollback snapshot (default the newest), put its launcher "
+                      "back, and turn the pool on (docs/runbook.md)")
     parser.add_argument("--reinstall-current", action="store_true",
                         help="with --plan or --apply: reinstall the installed generation with the "
                         "current settings (to apply a settings change, such as a removed "
@@ -6989,6 +7494,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.status:
         print("\n".join(status_lines(cfg.state_dir)))
         return 0
+    if args.restore_snapshot is not None:
+        return restore_snapshot(cfg, sys_, Path(args.restore_snapshot) if args.restore_snapshot else None)
     if args.verify:
         try:
             running, source = installed_commit(cfg)

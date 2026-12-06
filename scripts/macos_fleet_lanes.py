@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -1926,6 +1927,33 @@ def rendered_plists(
     return result
 
 
+# Every LaunchAgent family a profile renders. The receipt compares the
+# installed set against the rendered set, so it must list the same families
+# rendered_plists emits: a family missing here makes every install of a profile
+# that renders it fail at write-receipt, after the drain and the launcher swap
+# (m5studio, 2026-12-06, when its [[linux_lane]] was enabled).
+MANAGED_PLIST_GLOBS = (
+    "com.danielraffel.tartci.tart-runner-macos-fleet.*.plist",
+    "com.danielraffel.tartci.tart-runner-linux-fleet.*.plist",
+)
+
+
+def installed_managed_names(agents_dir: Path) -> set[str]:
+    """Names of the installed profile-rendered LaunchAgents, every family."""
+    return {path.name for pattern in MANAGED_PLIST_GLOBS for path in agents_dir.glob(pattern)}
+
+
+def installed_managed_plists(agents_dir: Path) -> list[Path]:
+    """Installed profile-rendered plists, family by family (macOS lanes first)."""
+    return [path for pattern in MANAGED_PLIST_GLOBS for path in sorted(agents_dir.glob(pattern))]
+
+
+def unmanaged_rendered_names(rendered: Iterable[str]) -> list[str]:
+    """Rendered plist names no managed family covers (the receipt would refuse them)."""
+    return sorted(name for name in rendered
+                  if not any(fnmatch.fnmatchcase(name, pattern) for pattern in MANAGED_PLIST_GLOBS))
+
+
 def replacements(data: dict) -> list[str]:
     return [label for lane in data["lane"] for label in lane.get("replaces_launchd_labels", [])]
 
@@ -2172,7 +2200,7 @@ def write_receipt(
     launch_entrypoint = launch_entrypoint.resolve()
     previous_render_python = os.environ.get("TARTCI_RENDER_PYTHON")
     if previous_render_python is None:
-        for installed in sorted(agents_dir.glob("com.danielraffel.tartci.tart-runner-macos-fleet.*.plist")):
+        for installed in installed_managed_plists(agents_dir):
             try:
                 installed_env = plistlib.loads(installed.read_bytes()).get("EnvironmentVariables", {})
             except (OSError, plistlib.InvalidFileException):
@@ -2194,11 +2222,7 @@ def write_receipt(
         if installed.is_symlink() or not installed.is_file() or installed.read_bytes() != body:
             fail(f"installed plist does not match rendered profile: {installed}")
         digests[name] = hashlib.sha256(body).hexdigest()
-    installed_names = {
-        path.name for path in agents_dir.glob(
-            "com.danielraffel.tartci.tart-runner-macos-fleet.*.plist"
-        )
-    }
+    installed_names = installed_managed_names(agents_dir)
     if installed_names != set(expected):
         fail("installed fleet plist set does not exactly match the profile")
     for label in replacements(data):
@@ -2446,7 +2470,7 @@ def verify_receipt(
     # as unpinned rather than being silently rewritten during verification.
     previous_render_python = os.environ.get("TARTCI_RENDER_PYTHON")
     if previous_render_python is None:
-        for installed in sorted(agents_dir.glob("com.danielraffel.tartci.tart-runner-macos-fleet.*.plist")):
+        for installed in installed_managed_plists(agents_dir):
             try:
                 pinned = plistlib.loads(installed.read_bytes()).get("EnvironmentVariables", {}).get("TARTCI_PYTHON")
             except (OSError, plistlib.InvalidFileException):
@@ -2466,11 +2490,7 @@ def verify_receipt(
     recorded = receipt.get("plists")
     if not isinstance(recorded, dict) or set(recorded) != set(expected):
         fail("install receipt plist set does not match the profile")
-    installed_names = {
-        installed.name for installed in agents_dir.glob(
-            "com.danielraffel.tartci.tart-runner-macos-fleet.*.plist"
-        )
-    }
+    installed_names = installed_managed_names(agents_dir)
     if installed_names != set(expected):
         fail("installed fleet plist set does not exactly match the profile")
     for name, body in expected.items():
