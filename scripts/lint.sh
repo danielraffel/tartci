@@ -26,18 +26,22 @@ ok()   { printf '\033[32m✓ %s\033[0m\n' "$*"; }
 bad()  { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; fail=1; }
 
 # ── 1. Shell scripts ────────────────────────────────────────────────────────
-# Discover *.sh plus any extensionless file whose first line is a bash shebang
-# (3.2-safe: while-read into an array via `+=`, no mapfile).
-# The two find branches are disjoint — `*.sh` (has a dot) can never match the
-# extensionless `! -name '*.*'` branch — so no de-dup is needed. Read into the
-# array with an explicit while-loop (3.2-safe; no `mapfile`, no SC2207
-# command-substitution-into-array).
+# Discover tracked *.sh plus extensionless tracked shell scripts under
+# scripts/ and providers/.
 sh_files=()
 while IFS= read -r f; do sh_files+=("$f"); done < <(
   {
-    find . -path ./.git -prune -o -type f -name '*.sh' -print
-    find . -path ./.git -prune -o -type f ! -name '*.*' -print | while IFS= read -r f; do
-      head -1 "$f" 2>/dev/null | grep -qE '^#!.*\bbash\b' && printf '%s\n' "$f"
+    git ls-files '*.sh'
+    git ls-files scripts providers | while IFS= read -r f; do
+      case "$f" in
+        *.*) ;;
+        *)
+          first_line=$(sed -n '1p' "$f" 2>/dev/null || true)
+          case "$first_line" in
+            '#!'*'/bash'|'#!'*' bash'|'#!'*'/sh'|'#!'*' sh') printf '%s\n' "$f" ;;
+          esac
+          ;;
+      esac
     done
   } | sort
 )
@@ -49,11 +53,16 @@ if [ "${#sh_files[@]}" -gt 0 ]; then
   for f in ${sh_files[@]+"${sh_files[@]}"}; do
     bash -n "$f" 2>/dev/null || bad "bash -n: $f"
     if [ "$have_shellcheck" = 1 ]; then
-      shellcheck -S warning "$f" || bad "shellcheck: $f"
+      shellcheck --enable=SC2312 -S warning "$f" || bad "shellcheck: $f"
     fi
   done
 fi
 [ "$fail" = 0 ] && ok "shell: bash -n + shellcheck -S warning clean"
+if python3 scripts/shell_pipefail_lint.py; then
+  ok "shell: pipefail pipelines do not mask grep -q writer failures"
+else
+  bad "shell: grep -q pipelines above can mask writer failures under pipefail"
+fi
 
 # ── 2. Python ───────────────────────────────────────────────────────────────
 py_files=()
