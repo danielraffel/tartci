@@ -11,6 +11,10 @@ FAKE_TARTCI = r"""#!/bin/bash
 if [ "$2" = acquire ]; then
   printf '%s\n' "$*" >> "$FAKE_TARTCI_LOG"
   [ -z "${FAKE_ACQUIRE_STDERR:-}" ] || printf '%s\n' "$FAKE_ACQUIRE_STDERR" >&2
+  if [ -n "${FAKE_QUIET:-}" ]; then
+    printf '%s' '{"ok": false, "reason": "quiet_window", "message": "host is in a quiet window until 2099-01-01T00:00:00Z (measurement); retry after 2099-01-01T00:00:00Z"}'
+    exit 75
+  fi
   printf '{"ok": true, "lease": {"lease_size_cores": %s}}' "${FAKE_GRANT:-1}"
 fi
 exit 0
@@ -70,6 +74,12 @@ class LeasedBuildTests(unittest.TestCase):
         result = self.run_wrapper("--", "true", LEASED_BUILD_CLASS="check")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--cores 1 --min-cores 1", self.log.read_text())
+
+    def test_quiet_refusal_prints_deadline_and_exits_75(self) -> None:
+        result = self.run_wrapper("--wait-secs", "0", "--", "true", FAKE_QUIET="1")
+        self.assertEqual(result.returncode, 75)
+        self.assertIn("quiet window until 2099-01-01T00:00:00Z (measurement)", result.stderr)
+        self.assertIn("retry after 2099-01-01T00:00:00Z", result.stderr)
 
 
 if __name__ == "__main__":

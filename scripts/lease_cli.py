@@ -175,6 +175,10 @@ def parse_args(
         help="retry a denied acquire (locally, every 2 s) for up to this long",
     )
     acquire_parser.add_argument(
+        "--quiet-exempt", action="store_true",
+        help="allow this non-gate lease during a host quiet window and record the exemption",
+    )
+    acquire_parser.add_argument(
         "--memory-only",
         action="store_true",
         help=(
