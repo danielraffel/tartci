@@ -135,8 +135,18 @@ class LauncherSwapTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         # Nothing was removed: both bundles are whole, and an operator (or the
         # restore-snapshot command) can rename the previous one back.
-        self.assertTrue(launcher_swap.bundle_valid(self.aside))
         self.assertTrue(launcher_swap.bundle_valid(self.backup))
+        # tartci#1566 HOLD 1566-r1-f5: the live path is never left empty by an
+        # ordinary failure of the second rename; it holds a whole bundle.
+        self.assertTrue(launcher_swap.bundle_valid(self.target))
+        self.assertFalse(self.aside.exists())
+        # And a retry without the fault finishes the restore.
+        retry = self.run_cli("restore", "--target", str(self.target), "--backup",
+                             str(self.backup), "--aside", str(self.aside),
+                             "--had-previous", "1", TARTCI_TESTING="1",
+                             TARTCI_LAUNCHER_SWAP_NO_EXCHANGE="1")
+        self.assertEqual(retry.returncode, 0, retry.stdout)
+        self.assertEqual(tag_of(self.target), "old")
 
     def restore_with_candidate(self, **env: str) -> subprocess.CompletedProcess:
         return self.run_cli("restore", "--target", str(self.target), "--backup",

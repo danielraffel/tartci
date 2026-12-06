@@ -4911,6 +4911,17 @@ lanes change.
   the receipt and profile on disk are then the snapshot's and the failed
   update's receipt says the pool was on (not held) before it ran and nobody
   has changed the pool state since; a host an operator turned off stays off.
+  Before anything runs it publishes `restore-active.json` (its pid), which a
+  scheduled update's `previous_run_state` and its post-announce check refuse on,
+  and it keeps that marker through the reinstall and `pool on`; it refuses
+  itself while an update run, an installer or an unrecovered interrupted
+  receipt exists. It also refuses a snapshot whose `snapshot.json` disagrees
+  with the verified bundle: `previous` must equal the commit the bundle is
+  sealed to (`bundle.json` `source_commit`), and the interpreter must be an
+  absolute executable that matches the snapshot profile's `host.python` and
+  its own `python_pin`. A verifier that exits nonzero without output still
+  refuses, and `pool on` needs the receipt's `pool_prior` to say `on`,
+  `participating: true` and `held: false` explicitly.
   It restores v1 launcher snapshots only. Snapshots also
   record the plists (name and SHA-256) and profile digest the previous
   generation had installed, for diagnosis. The installed generation on such a

@@ -187,8 +187,17 @@ def _put_back(target: Path, previous: Path, aside: Path) -> None:
         if _exists(target):
             os.rename(str(target), str(aside))
         _die("restore-mid")
-        _fault("restore")
-        os.rename(str(previous), str(target))
+        try:
+            _fault("restore")
+            os.rename(str(previous), str(target))
+        except OSError:
+            # An ordinary failure of the second rename: put what was live
+            # back, so the live path is never left empty (a whole bundle,
+            # the failed one, is better than none), then report it.
+            if _exists(aside) and not _exists(target):
+                os.rename(str(aside), str(target))
+                _fsync_dir(target.parent)
+            raise
     _fsync_dir(target.parent)
     _fsync_dir(aside.parent)
 

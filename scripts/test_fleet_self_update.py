@@ -8590,6 +8590,10 @@ class RestoreSnapshotTests(unittest.TestCase):
         self.python = Path(self.td.name) / "python3.12"
         self.python.write_text("#!/bin/sh\n")
         self.python.chmod(0o755)
+        # The verified profile declares the interpreter the snapshot names.
+        snap_profile = (self.snap / "profile.toml").read_text()
+        (self.snap / "profile.toml").write_text(re.sub(
+            r'(?m)^python\s*=.*$', f'python = "{self.python}"', snap_profile))
         (self.snap / "snapshot.json").write_text(json.dumps({
             "previous": INSTALLED, "launcher_layout": "v1", "python": str(self.python),
             "python_pin": str(self.python)}))
@@ -8793,6 +8797,109 @@ class RestoreSnapshotTests(unittest.TestCase):
         self.assertFalse((self.live / "Contents/MacOS").exists())
         self.assertEqual([], list(self.live.parent.glob(".TartCILauncher.app.restore-*")))
         self.assertFalse((self.home / ".config/tartci/pool-transition.lock").exists())
+
+    # tartci#1566 HOLD 1566-r1-f1..f4 (infra-review2, head 98a16008).
+
+    def test_a_silent_failing_verifier_never_reaches_the_swap(self) -> None:
+        # f2: rollback_target_error returned "" when a subprocess exited
+        # nonzero without output, and `if error:` read that as success.
+        for stage in ("snapshot", "staged copy"):
+            with self.subTest(stage=stage):
+                self.setUp()
+
+                def silent(cfg, sys_, helper, app, profile, pin, stage=stage):
+                    staged = app.name.startswith(".TartCILauncher.app.restore")
+                    return "" if staged == (stage == "staged copy") else None
+                rc = su.restore_snapshot(self.cfg, self.sys, None, verifier=silent)
+                self.assertEqual(rc, su.EXIT_REFUSED)
+                self.assertFalse((self.live / "Contents/MacOS").exists())
+                self.assertEqual(self.sys.installs, [])
+                self.assertEqual([], list(self.live.parent.glob(".TartCILauncher.app.restore-*")))
+
+    def test_rollback_target_error_is_never_empty_on_a_silent_nonzero_exit(self) -> None:
+        class Silent(su.System):
+            def run(self, argv, *, cwd=None, env=None, timeout=900):
+                return su.Result(1, "", "")
+        helper = {"identifier": "x", "team_id": "y"}
+        error = su.rollback_target_error(self.cfg, Silent(), helper, self.snap / "TartCILauncher.app",
+                                         self.snap / "profile.toml", self.PIN)
+        self.assertTrue(error)
+
+    def test_refuses_a_snapshot_whose_commit_is_not_the_verified_bundles(self) -> None:
+        # f1: snapshot.json selects the code the reinstall runs; the verified
+        # bundle is sealed to one commit, and the two must agree first.
+        record = json.loads((self.snap / "snapshot.json").read_text())
+        record["previous"] = "2" * 40
+        (self.snap / "snapshot.json").write_text(json.dumps(record))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertIn("sealed", stderr.getvalue())
+        self.assertEqual(self.sys.calls, [])
+        self.assertEqual(self.sys.installs, [])
+        self.assertEqual(self.pin.read_text().strip(), self.PIN)
+
+    def test_refuses_an_interpreter_the_verified_profile_does_not_declare(self) -> None:
+        other = Path(self.td.name) / "evil-python"
+        other.write_text("#!/bin/sh\n")
+        other.chmod(0o755)
+        record = json.loads((self.snap / "snapshot.json").read_text())
+        record["python"] = record["python_pin"] = str(other)
+        (self.snap / "snapshot.json").write_text(json.dumps(record))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertIn("host.python", stderr.getvalue())
+        self.assertEqual(self.sys.calls, [])
+
+    def test_a_restore_is_visible_to_updates_until_it_finishes(self) -> None:
+        # f3: restore publishes a marker an update's previous_run_state and
+        # announce see, from before checkout selection until after pool on.
+        # A different live pid, as another process (an update) would see it.
+        marker = self.cfg.state_dir / su.RESTORE_MARKER_NAME
+        self.assertEqual(self.restore(), 0)
+        self.assertFalse(marker.exists())
+        # Seen from this process the marker is its own; check another pid's.
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"pid": 4242, "pid_start": "t"}))
+        self.sys.process_start = lambda pid: "t" if pid == 4242 else None
+        blocked, _ = su.previous_run_state(self.cfg, self.sys)
+        self.assertIn("--restore-snapshot is running", blocked)
+        marker.write_text(json.dumps({"pid": 4242, "pid_start": "dead"}))
+        self.assertIsNone(su.previous_run_state(self.cfg, self.sys)[0])
+
+    def test_restore_refuses_while_an_update_attempt_is_running(self) -> None:
+        attempt = self.cfg.state_dir / "attempts" / "20261206T120000Z-abc.json"
+        attempt.write_text(json.dumps({"mode": "apply", "status": "running", "pid": 4242,
+                                       "pid_start": "t"}))
+        self.sys.process_start = lambda pid: "t" if pid == 4242 else None
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+        self.assertFalse((self.cfg.state_dir / su.RESTORE_MARKER_NAME).exists())
+
+    def test_announce_steps_aside_for_a_running_restore(self) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / su.RESTORE_MARKER_NAME).write_text(
+            json.dumps({"pid": 4242, "pid_start": "t"}))
+        self.sys.process_start = lambda pid: "t" if pid == 4242 else None
+        with self.assertRaises(su.Refused):
+            su._announce(self.cfg, self.sys, "m3", INSTALLED)
+        self.assertFalse((self.cfg.state_dir / "active.json").exists())
+
+    def test_a_partial_or_malformed_prior_receipt_leaves_the_pool_off(self) -> None:
+        # f4: only state "on" (no participating/held), or non-boolean values.
+        for prior in ({"state": "on"}, {"state": "on", "participating": True},
+                      {"state": "on", "participating": True, "held": None},
+                      {"state": "on", "participating": "yes", "held": False},
+                      {"state": "on", "participating": 1, "held": False},
+                      {"state": "on", "participating": True, "held": 0}):
+            with self.subTest(prior=prior):
+                self.setUp()
+                self.attempt.write_text(json.dumps({"pool_prior": prior}))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(self.restore(), 0)
+                self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"],
+                                 self.sys.calls)
 
     def test_pool_on_refusal_names_the_next_command(self) -> None:
         self.sys.on_rc = 7
