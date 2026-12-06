@@ -405,8 +405,10 @@ runner_group_id = 8
 # ci.yml and by nothing else. review-verdict stays GitHub-hosted.
 # One supervisor for the first week (agent builds share this host's 6 non-gate
 # cores from 2026-12-01); a second slot only after the stop rule holds.
-# Enabled once the owner steps in tartci#1438 were done (the root-owned setuid
-# Softnet copy and the bootpd lease record) and `--smoke` passed on m5s.
+# Enabled after the tartci#1438 owner steps for the root-owned setuid Softnet
+# copy and the bootpd lease record (marker `.absent-pre-softnet`, 2026-12-05).
+# The supervisor still refuses any VM that fails its isolation proofs or
+# golden checks.
 # Rollback: revert fleet-handbook's ci.yml change FIRST, then enabled = false
 # (self-update retires the plists) and restore the bootpd lease.
 [[linux_lane]]
