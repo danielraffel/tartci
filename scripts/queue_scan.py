@@ -54,9 +54,33 @@ class GitHubApiError(RuntimeError):
         self.returncode = returncode
 
 
-# Discovery-state key: merge_group run id -> when its last job read showed no
-# queued or running job (queue_scan.QueueScanner._merge_group_order).
+# Discovery-state key: merge_group run id -> {"at": when its last job read
+# showed no queued or running job, "count": such reads in a row}
+# (queue_scan.QueueScanner._merge_group_order).
 MERGE_GROUP_IDLE_KEY = "merge_group_idle"
+# A run read idle once goes back in queue order after this long: a read that
+# lands between a group's first job completing and its dependent job being
+# listed sees no live job, and the head must not wait for the rotation. A run
+# read idle again is re-read only when a quota slot is spare, at most every
+# RECHECK * 2**(count-1) seconds, capped, so a run GitHub never retired stops
+# costing the live head its slot.
+MERGE_GROUP_IDLE_RECHECK_SECS = 300
+MERGE_GROUP_IDLE_RECHECK_CAP_SECS = 3600
+# A run whose last job completed this recently is not idle: its dependent job
+# may not be listed yet.
+MERGE_GROUP_IDLE_GRACE_SECS = 600
+
+
+def _idle_record(value: Any) -> tuple[int, int] | None:
+    """(at, count) of a merge_group idle record; a bare time is one read."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value, 1
+    if isinstance(value, dict) and isinstance(value.get("at"), int):
+        count = value.get("count")
+        return value["at"], count if isinstance(count, int) and count > 0 else 1
+    return None
 
 
 def _created_key(run: dict[str, Any]) -> str:
@@ -471,8 +495,11 @@ class QueueScanner:
         every refresh, so a run older than --oldest-reserve-max-age is left to
         the rotation, and a run whose last job read showed no queued or
         running job goes after every other group: it takes a quota slot only
-        when one is spare, and the rotation (or that spare slot) re-reads it,
-        so a group that comes back to life is not lost for good.
+        when one is spare, and the rotation (or that spare slot) re-reads it.
+        A run read idle only once returns to queue order after
+        MERGE_GROUP_IDLE_RECHECK_SECS, so a head read in the gap before its
+        dependent job is listed is back within minutes; a run read idle again
+        is re-read, after the live groups, on a doubling interval.
         """
         now = int(getattr(self, "now", 0) or 0)
         max_age = int(getattr(self.args, "oldest_reserve_max_age", 0) or 0)
@@ -483,10 +510,25 @@ class QueueScanner:
             if run.get("event") == "merge_group" and run not in served
             and not (now and max_age and _age_seconds(_created_key(run), now) > max_age)
         ]
-        return (
-            [run for run in groups if str(int(run["id"])) not in idle]
-            + [run for run in groups if str(int(run["id"])) in idle]
-        )
+        front: list[dict[str, Any]] = []
+        due: list[dict[str, Any]] = []
+        back: list[dict[str, Any]] = []
+        for run in groups:
+            record = _idle_record(idle.get(str(int(run["id"]))))
+            if record is None:
+                front.append(run)
+                continue
+            at, count = record
+            if count <= 1 and now - at >= MERGE_GROUP_IDLE_RECHECK_SECS:
+                front.append(run)
+            elif now - at >= min(
+                MERGE_GROUP_IDLE_RECHECK_SECS * 2 ** (count - 1),
+                MERGE_GROUP_IDLE_RECHECK_CAP_SECS,
+            ):
+                due.append(run)
+            else:
+                back.append(run)
+        return front + due + back
 
     def _note_merge_group_jobs(
         self, state: dict[str, Any], run: dict[str, Any], jobs: list[Any]
@@ -496,18 +538,30 @@ class QueueScanner:
             return
         idle_raw = state.get(MERGE_GROUP_IDLE_KEY)
         idle = dict(idle_raw) if isinstance(idle_raw, dict) else {}
-        live = any(
-            isinstance(job, dict) and str(job.get("status", "")).lower() != "completed"
-            for job in jobs
-        )
+        now = int(getattr(self, "now", 0) or 0)
+
+        def active(job: Any) -> bool:
+            if not isinstance(job, dict):
+                return False
+            if str(job.get("status", "")).lower() != "completed":
+                return True
+            completed = job.get("completed_at")
+            return bool(completed) and (
+                _age_seconds(str(completed), now) < MERGE_GROUP_IDLE_GRACE_SECS
+            )
+
+        live = any(active(job) for job in jobs)
         key = str(int(run["id"]))
         if live:
             idle.pop(key, None)
         else:
-            idle[key] = int(getattr(self, "now", 0) or 0)
+            previous = _idle_record(idle.get(key))
+            idle[key] = {"at": now, "count": (previous[1] if previous else 0) + 1}
         cap = int(getattr(self.args, "page_offset_cap", 64) or 64)
         if len(idle) > cap:
-            idle = dict(sorted(idle.items(), key=lambda item: item[1])[-cap:])
+            idle = dict(sorted(
+                idle.items(), key=lambda item: (_idle_record(item[1]) or (0, 0))[0]
+            )[-cap:])
         state[MERGE_GROUP_IDLE_KEY] = idle
 
     def _oldest_reservable(self, backlog: list[dict[str, Any]]) -> dict[str, Any] | None:
