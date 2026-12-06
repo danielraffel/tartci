@@ -319,6 +319,19 @@ ccache_write_isolation = true
 # replaces_launchd_labels so self-update retires it, then refresh the
 # advertised-label digest.
 supervisors = 2
+# A supervisor whose boot would take the host's last guest slot yields while
+# any Pulp gate job is queued. With no Pulp demand, Vellum borrows the slot.
+# This preserves work-conserving use of both host slots.
+last_slot_yield = { repo = "Generous-Corp/pulp", workflow = "Build and Test", labels = [
+  "self-hosted",
+  "macOS",
+  "ARM64",
+  "pulp-build",
+  "pulp-build-vm",
+  "pulp-gate-fast",
+  "pulp-build-pr-head",
+  "pulp-build-merge-group",
+] }
 min_queued_age_seconds = 0
 # Vellum's merge-group sterile job appears only when its GPU job ends, long
 # after the run was created, so the scan reads the newest 2 merge_group runs'
@@ -378,17 +391,20 @@ label = "vellum-sterile-consumer"
 workflow = "Locked macOS GPU proof"
 runner_group_id = 8
 
-# Owner decision 2026-11-28 (Daniel): m5studio serves Vellum PR-class proofs
-# before merge-group, so PR proofs are not starved behind continuous
-# merge-group demand; m3 and m1 stay merge-group-first. Rollback: put the
-# merge-group tier back above the PR tier and re-install.
+# Merge-group first, temporary (pulp lead / pipeline on-call, 2026-12-06,
+# supersedes the 2026-11-28 PR-first decision 9b765796 under Daniel's
+# 2026-12-06 standing direction). Reason: merge-group is the bottleneck while
+# the rc027 stack drains (3 groups waiting on 2 merge-group-first slots).
+# Stop rule: revert when Vellum PR-proof queue age exceeds 90 min, or when the
+# rc027 set has landed, whichever comes first. Rollback: restore PR-first tier
+# order and regenerate fleet/advertised-labels.json.
 [[lane.tier]]
-label = "vellum-build-macos"
+label = "vellum-build-macos-merge-group"
 workflow = "Locked macOS GPU proof"
 runner_group_id = 8
 
 [[lane.tier]]
-label = "vellum-build-macos-merge-group"
+label = "vellum-build-macos"
 workflow = "Locked macOS GPU proof"
 runner_group_id = 8
 
@@ -405,18 +421,22 @@ runner_group_id = 8
 # ci.yml and by nothing else. review-verdict stays GitHub-hosted.
 # One supervisor for the first week (agent builds share this host's 6 non-gate
 # cores from 2026-12-01); a second slot only after the stop rule holds.
-# enabled = false until the owner steps in tartci#1438 are done: the
-# root-owned setuid Softnet copy, the bootpd lease backup, the re-baked golden
-# and a passing `--smoke`. Then set true, and self-update installs it.
+# Enabled after the tartci#1438 owner steps for the root-owned setuid Softnet
+# copy and the bootpd lease record (marker `.absent-pre-softnet`, 2026-12-05).
+# The supervisor still refuses any VM that fails its isolation proofs or
+# golden checks.
 # Rollback: revert fleet-handbook's ci.yml change FIRST, then enabled = false
 # (self-update retires the plists) and restore the bootpd lease.
 [[linux_lane]]
 id = "fleet-handbook-ci"
-enabled = false
+enabled = true
 repo = "danielraffel/fleet-handbook"
 workflow = "ci"
 labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
-golden = "pulp-linux-build:latest"
+# A clone of pulp-linux-build:latest whose authorized keys hold only the
+# supervisor's key (the shared golden's authorized_keys_ci also holds a
+# personal key) and whose SSH host keys are its own. Rebuild steps: tartci#1530.
+golden = "fleet-handbook-linux-build"
 runner_group_id = 1
 vm_cores = 2
 supervisors = 1

@@ -1334,6 +1334,7 @@ class ReleaseClassTests(RunnerFixture, unittest.TestCase):
         self.assertEqual(self._select()[2], "2")
 
 
+@unittest.skip("m5 is PR-class-only: it serves no release classes, so there is no release-first slot")
 class M5ReleaseFirstIdleRetargetTests(RunnerFixture, unittest.TestCase):
     """Idle retarget on the shipped m5 pulp-gate slots.
 
@@ -1496,12 +1497,12 @@ class ShippedFleetReleaseFirstSlotTests(RunnerFixture, unittest.TestCase):
     change to any host's shipped order is a change to these verdicts. Tiers are
     read from each host's rendered class labels (merge-group 0, PR-head 1,
     release-tagged 2 and release PR gate 3 on a host serving both gate
-    classes; a host serving fewer shifts them). The release-first slot is slot 2 on m1 and m5 and slot 1 on m3, whose slot
+    classes; a host serving fewer shifts them). The release-first slot is slot 2 on m1 and slot 1 on m3 (m5 serves PR-head only), whose slot
     2 keeps the PR-first canary; the other slot on each host is the control on
     every identical queue.
     """
 
-    HOSTS = {"m1": ("m1", 2), "m3": ("studio", 1), "m5": ("m5", 2)}
+    HOSTS = {"m1": ("m1", 2), "m3": ("studio", 1)}
     FLEET = ROOT / "scripts" / "macos_fleet_lanes.py"
     SHAPING = M5ReleaseFirstIdleRetargetTests.SHAPING
     _on_slot = M5ReleaseFirstIdleRetargetTests._on_slot

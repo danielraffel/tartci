@@ -106,6 +106,9 @@ CODES: tuple[str, ...] = (
     "launcher_layout_unreadable",
     "launcher_layout_v1",
     "launcher_layout_v2",
+    "entrypoint_shadow",
+    "entrypoints_unshadowed",
+    "entrypoint_shadow_unknown",
     "launcher_opt_in_missing",
     "launcher_opt_in_refused",
     "lease_fit_ok",
@@ -1111,6 +1114,23 @@ def check_launcher_layout(value: dict | None) -> Finding:
                                     if value.get("opt_in") == "present" else ""), facts)
 
 
+def check_entrypoint_shadow(value: dict | None) -> Finding:
+    """Whether an earlier PATH directory hides an installed TartCI command."""
+    value = value or {}
+    shadows = value.get("shadows") or []
+    facts = {"shadows": shadows, "home": value.get("home"), "path": value.get("path")}
+    if value.get("error"):
+        return Finding("entrypoint_shadow", UNKNOWN, "entrypoint_shadow_unknown",
+                       f"could not inspect PATH shadows: {value['error']}", facts)
+    if shadows:
+        detail = "; ".join(
+            f"{row.get('name')}: {row.get('shadow')} shadows {row.get('installed')}"
+            for row in shadows)
+        return Finding("entrypoint_shadow", PROBLEM, "entrypoint_shadow", detail, facts)
+    return Finding("entrypoint_shadow", OK, "entrypoints_unshadowed",
+                   "installed TartCI entrypoints are first on PATH", facts)
+
+
 def launchd_registrations(run: Callable[[list[str]], tuple[int, str, str]] | None = None
                           ) -> tuple[list[dict] | None, str]:
     """(rows, error) for every loaded job with a tartci label, read from launchd."""
@@ -2010,6 +2030,14 @@ def collect(*, home: Path, agents_dir: Path | None = None,
     except Exception:  # noqa: BLE001 - reported as unreadable
         launcher_value = None
     findings.append(check_launcher_layout(launcher_value))
+    try:
+        import entrypoint_shadow
+        shadow_value = {"home": str(home), "path": os.environ.get("PATH", ""),
+                        "shadows": entrypoint_shadow.shadows(home)}
+    except Exception as exc:  # noqa: BLE001 - reported as unreadable
+        shadow_value = {"home": str(home), "path": os.environ.get("PATH", ""),
+                        "error": str(exc)}
+    findings.append(check_entrypoint_shadow(shadow_value))
     if reclaim_value is None:
         try:
             import reclaim_status

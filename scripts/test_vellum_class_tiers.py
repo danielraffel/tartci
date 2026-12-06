@@ -31,8 +31,9 @@ import macos_fleet_lanes as fleet  # noqa: E402
 PROFILES = {h: ROOT / "profiles" / f"{h}-macos-fleet.toml" for h in ("m1", "m3", "m5", "m5studio")}
 RUNNER = ROOT / "providers/tart-macos/runner.sh"
 REFRESH_HOSTS = ("m3", "m5", "m5studio")
-# Owner decision 2026-11-28: m5studio serves PR-class before merge-group.
-PR_FIRST_HOSTS = ("m5studio",)
+# m5studio served PR-class first from 2026-11-28; it is merge-group first again
+# (temporary, 2026-12-06, rc027 drain). Add it back here to restore PR-first.
+PR_FIRST_HOSTS: tuple = ()
 # Owner decision 2026-11-28: m3 yields PR-class slots to merge-group and carries
 # the larger forced-discovery share that covers its peak holds.
 YIELD_HOSTS = ("m3",)
@@ -58,9 +59,10 @@ class ProfileTests(unittest.TestCase):
         for host in PROFILES:
             with self.subTest(host=host):
                 lane = vellum_lane(host)
-                if host == "m1":
+                if host in ("m1", "m5"):
                     # m1 serves no merge-group proof (2026-11-30): its ~75 min GPU
-                    # proof blocks every queue entry behind it.
+                    # proof blocks every queue entry behind it. m5 is a PR-class-only
+                    # overflow host.
                     classes = (PR_HEAD,)
                 elif host in PR_FIRST_HOSTS:
                     classes = (PR_HEAD, MERGE_GROUP)
@@ -84,6 +86,10 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(lane["job_claim_labels"], ["self-hosted", "macOS", "ARM64"])
                 self.assertNotIn("workflows", lane)
 
+    def test_m5studio_serves_merge_group_before_pr_head(self) -> None:
+        self.assertEqual([t["label"] for t in vellum_lane("m5studio")["tier"]],
+                         [STERILE, MERGE_GROUP, PR_HEAD])
+
     def test_rendered_lane_registers_one_class_per_tier(self) -> None:
         import plistlib
         rendered = fleet.rendered_plists(fleet.load(PROFILES["m5studio"]))
@@ -92,8 +98,8 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(env["TARTCI_RUNNER_LABELS"],
                          "self-hosted,macOS,ARM64,vellum-host-m5studio")
         self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_TIERS"].splitlines(),
-                         [f"{STERILE}|{WORKFLOW}", f"{PR_HEAD}|{WORKFLOW}",
-                          f"{MERGE_GROUP}|{WORKFLOW}"])
+                         [f"{STERILE}|{WORKFLOW}", f"{MERGE_GROUP}|{WORKFLOW}",
+                          f"{PR_HEAD}|{WORKFLOW}"])
         self.assertEqual(env["TARTCI_JOB_CLAIM_LABELS"], "self-hosted,macOS,ARM64")
         self.assertEqual(env["TARTCI_REFRESH_AFTER_EVERY_SERVE"], "1")
 

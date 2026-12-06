@@ -695,10 +695,10 @@ class VmSlotLendingTests(LeaseCliTestCase):
 
 
 class ReleaseClassLeaseAdmissionTests(LeaseCliTestCase):
-    """Release classes on m5's pulp-gate slots cannot evict or starve slot 1.
+    """Release classes on m5studio's pulp-gate slots cannot evict or starve slot 1.
 
     The lease priorities come from the shell helper applied to the labels the
-    rendered m5 profile registers, so this pins the shipped path end to end.
+    rendered m5studio profile registers, so this pins the shipped path end to end.
     The host is sized for exactly two gate guests (the macOS guest cap is 2 and
     each supervisor slot holds at most one lease). Admission is one-shot: there
     is no waiter queue and no preemption, and a priority at or above the gate
@@ -719,9 +719,9 @@ class ReleaseClassLeaseAdmissionTests(LeaseCliTestCase):
         import macos_fleet_lanes as fleet
 
         rendered = fleet.rendered_plists(
-            fleet.load(self.ROOT / "profiles" / "m5-macos-fleet.toml"))
+            fleet.load(self.ROOT / "profiles" / "m5studio-macos-fleet.toml"))
         slot2 = [body for name, body in rendered.items()
-                 if name.endswith(".m5.pulp-gate.slot2.plist")]
+                 if name.endswith(".m5studio.pulp-gate.slot2.plist")]
         self.assertEqual(len(slot2), 1)
         env = plistlib.loads(slot2[0])["EnvironmentVariables"]
         self.assertEqual(env["TARTCI_ASSIGNMENT_V2_CLASS_LABELS"], ",".join(self.CLASSES))

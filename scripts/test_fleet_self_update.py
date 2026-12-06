@@ -6,6 +6,8 @@ from __future__ import annotations
 import testing_support  # noqa: E402
 testing_support.skip_module_without_tomllib()
 import contextlib
+import hashlib
+import datetime as dt
 import io
 import json
 import os
@@ -149,6 +151,8 @@ class FakeSystem(su.System):
                                           "serving": {"blocked": False}}}
         self.guard_rcs = (2, 0)
         self.guard_diff_rc = 0
+        # commit -> the paths `git diff --name-only <c>^1 <c>` prints (deploy class)
+        self.diff_names: dict[str, list[str]] = {}
         self.settling_reads = 0        # status reads that still miss a first heartbeat
         self.settling_code = "heartbeat_missing"
         self.bundle_commit = None      # what the built bundle claims (default: target)
@@ -360,15 +364,21 @@ class FakeSystem(su.System):
                 if a[-1] == "origin/main":
                     return su.Result(1 if a[-2] in self.off_main else 0)
                 return su.Result(0 if self.ancestor else 1)
+            if "diff" in a and "--name-only" in a and a[-1] in self.diff_names:
+                return ok("".join(f"{path}\n" for path in self.diff_names[a[-1]]))
             if "diff" in a:
                 return su.Result(self.guard_diff_rc, "", "diff failed" if self.guard_diff_rc != 0 else "")
             if "log" in a:
                 # Honour `base..main` the way git does: commits newer than base.
-                base = next((x.split("..")[0] for x in a if ".." in x), None)
+                # Honour `base..end` the way git does: commits newer than base,
+                # up to and including end (absent from the list: from the top).
+                span = next((x for x in a if ".." in x), None)
+                base, end = span.split("..", 1) if span else (None, None)
                 lines = self.log_lines.splitlines(keepends=True)
                 cut = next((i for i, line in enumerate(lines) if base and line.startswith(base)),
                            len(lines))
-                return ok("".join(lines[:cut]))
+                start = next((i for i, line in enumerate(lines) if end and line.startswith(end)), 0)
+                return ok("".join(lines[start:cut]))
             if "show" in a:
                 return ok(json.dumps(self.published))
             if "remote" in a:
@@ -1227,6 +1237,61 @@ class QueueLightTests(Base):
         self.demand(2)
         self.assertSteppedAsideForQueue(self.apply())
         self.assertIn("2 queued gate jobs", self.receipt()["error"])
+
+    def pool_off(self) -> None:
+        config = self.home / ".config/tartci"
+        (config / "pool-state").write_text("off\n")
+        (config / "native-build-participation").write_text("0\n")
+
+    def left_off_by_failed_update(self) -> None:
+        self.pool_off()
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        su._write_json(self.cfg.state_dir / "last.json", {
+            "status": "failed", "host_off": True, "pool_state": "off",
+            "at": su._iso(NOW - 3600), "target": T_NEW})
+
+    def test_an_operator_off_after_a_failed_update_still_honours_the_queue_gate(self) -> None:
+        # Fable on 497cdd0e: last.json keeps host_off after a manual pool on;
+        # a later operator pool off (pool-state newer) is not the failure's.
+        self.demand(17)
+        self.left_off_by_failed_update()
+        pool_state = self.home / ".config/tartci/pool-state"
+        os.utime(pool_state, (NOW, NOW))
+        self.assertSteppedAsideForQueue(self.apply())
+
+    def test_an_operator_off_host_still_honours_the_queue_gate(self) -> None:
+        # Control, same instrument: off by an operator (m5 away, a
+        # quiet-window drain), not by a failed update. The gate applies.
+        self.demand(17)
+        self.pool_off()
+        self.assertSteppedAsideForQueue(self.apply())
+
+    def test_a_host_already_off_skips_the_queue_gate(self) -> None:
+        # m5studio 2026-12-06: a host a failed update left off refused its
+        # recovery reinstall for 17 queued jobs it could not serve anyway.
+        self.demand(17)
+        self.left_off_by_failed_update()
+        self.apply()
+        self.assertFalse(self.receipt().get("stepped_aside"), self.receipt().get("error"))
+        self.assertIn("a failed update left this host off", self.queue_step())
+
+    def test_a_host_already_off_skips_the_queue_gate_in_a_plan(self) -> None:
+        self.demand(17)
+        self.left_off_by_failed_update()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.plan()
+        self.assertNotIn("gate queue is heavy", stdout.getvalue())
+
+    def test_a_reinstall_of_a_host_already_off_skips_the_queue_gate(self) -> None:
+        # The live m5studio recovery: `--reinstall-current --plan` refused
+        # for 17 queued jobs on a host that was already off.
+        self.demand(17)
+        self.left_off_by_failed_update()
+        self.sys.log_lines = ""   # the installed commit is current
+        su.plan_or_apply(self.cfg, self.sys, apply=True, target_ref="origin/main", reinstall=True)
+        self.assertFalse(self.receipt().get("stepped_aside"), self.receipt().get("error"))
+        self.assertIn("a failed update left this host off", self.queue_step())
 
     def test_a_light_queue_takes_the_turn(self) -> None:
         # Control for the heavy case, same instrument: one queued job is light.
@@ -4453,6 +4518,220 @@ class HeavyQueueAfterHostFaultTests(Base):
         self.assertDrainedAnyway(self.apply())
 
 
+def _utc(hhmmss: str) -> float:
+    """A 2026-12-06 UTC wall-clock time from the fleet's self-update logs."""
+    return dt.datetime.strptime(f"2026-12-06T{hhmmss}Z", "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=dt.timezone.utc).timestamp()
+
+
+class CapacityDeployClassTests(Base):
+    """2026-12-06: merged profile fixes for the gate backlog (tartci#1536, the
+    Pulp slot reserve on m3 and m5studio) waited out the heavy-queue bound
+    that same backlog set. A capacity-class commit for this host drains after
+    `[self_update] capacity_max_defer_seconds` instead of 3 h; an ordinary
+    one still waits 3 h. Replayed on m3's real commit times and attempts."""
+    sealed = True  # m3's profile
+    demand = QueueLightTests.demand
+    receipt = QueueLightTests.receipt
+    queue_step = QueueLightTests.queue_step
+    assertSteppedAsideForQueue = QueueLightTests.assertSteppedAsideForQueue
+    assertDrainedAnyway = QueueLightTests.assertDrainedAnyway
+
+    E40 = "e40d91e6" + "0" * 32   # #1530, merged 05:09:34Z: m5studio's profile
+    M1 = "38852138" + "0" * 32    # #1541, merged 06:37:23Z: m1's profile
+    SLOT = "97613704" + "0" * 32  # #1536, merged 07:32:03Z: m3 and m5studio profiles
+    MERGED = {E40: "05:09:34", M1: "06:37:23", SLOT: "07:32:03"}
+    PATHS = {
+        E40: ["fleet/advertised-labels.json", "profiles/m5studio-macos-fleet.toml",
+              "scripts/test_ccache_layer.py", "scripts/test_linux_fleet_lane.py",
+              "scripts/test_macos_fleet_lanes.py"],
+        M1: ["fleet/advertised-labels.json", "profiles/m1-macos-fleet.toml",
+             "scripts/test_macos_fleet_lanes.py"],
+        SLOT: ["fleet/advertised-labels.json", "profiles/m3-macos-fleet.toml",
+               "profiles/m5studio-macos-fleet.toml", "scripts/test_gate_reserve_fit.py",
+               "scripts/test_macos_fleet_lanes.py", "scripts/test_system_python_tests_run.py"],
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sys.diff_names = {sha: list(paths) for sha, paths in self.PATHS.items()}
+        self.demand(20)  # m3's 08:33Z attempt: 20 queued gate jobs this host serves
+
+    def at(self, hhmmss: str, *commits: str, newer: str = "") -> None:
+        """Attempt at `hhmmss` with `commits` (newest first) undeployed."""
+        self.sys.clock = _utc(hhmmss)
+        self.sys.log_lines = newer + "".join(f"{sha} {int(_utc(self.MERGED[sha]))}\n"
+                                             for sha in commits)
+
+    def enable(self, seconds: int = 1800) -> None:
+        with self.cfg.installed_profile.open("a") as handle:
+            handle.write(f"\n[self_update]\ncapacity_max_defer_seconds = {seconds}\n")
+
+    def test_m3_0833_the_slot_reserve_drains_30_min_past_its_soak(self) -> None:
+        # Real: m3 stepped aside at 08:33:23Z (2.9 h behind, 20 queued) and
+        # its turn went to m1 at 08:40Z. #1536's soak ended 08:02:03Z.
+        self.enable()
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertDrainedAnyway(self.apply())
+        step = self.queue_step()
+        self.assertIn("97613704" + "0" * 4, step)
+        self.assertIn("deploy class capacity", step)
+        self.assertIn("waited 31 min past its soak", step)
+        self.assertEqual(self.SLOT, self.sys.checked_out)
+
+    def test_m3_0833_with_the_flag_off_steps_aside_as_it_did(self) -> None:
+        # Control, same instrument: no [self_update] in the installed profile.
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+    def test_inside_the_capacity_bound_it_still_steps_aside(self) -> None:
+        # The 08:22Z attempt (m5studio's, on the same commit): 20 min past soak.
+        self.enable()
+        self.at("08:22:02", self.SLOT, self.M1, self.E40)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("capacity change 97613704", self.receipt()["error"])
+        self.assertIn("drains after 30 min", self.receipt()["error"])
+
+    def test_an_ordinary_change_still_waits_the_3_h_bound(self) -> None:
+        # Negative control: the same commit also changes orchestration code.
+        self.enable()
+        self.sys.diff_names[self.SLOT].append("scripts/fleet_self_update.py")
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+    def test_the_ordinary_change_drains_at_the_3_h_bound(self) -> None:
+        # Same mix at 08:40:00Z: e40d91e6's soak ended 05:39:34Z, 3.0 h ago.
+        self.enable()
+        self.sys.diff_names[self.SLOT].append("scripts/fleet_self_update.py")
+        self.at("08:40:00", self.SLOT, self.M1, self.E40)
+        self.assertDrainedAnyway(self.apply())
+        self.assertIn("behind main since its last turn", self.queue_step())
+        self.assertNotIn("deploy class capacity", self.queue_step())
+
+    def test_another_hosts_profile_is_not_capacity_for_this_host(self) -> None:
+        # #1541 changed m1's profile only; m3 waits for its own bound.
+        self.enable()
+        self.at("08:33:23", self.M1)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+    def test_a_capacity_commit_past_the_target_does_not_count(self) -> None:
+        # A soaked capacity commit whose checks are red is not the target, and
+        # draining for it would install an older commit without it.
+        self.enable()
+        self.sys.checks[self.SLOT] = [{"name": "lint", "status": "completed",
+                                       "conclusion": "failure"}]
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+    def test_a_turn_restarts_the_capacity_clock(self) -> None:
+        # A host that took its turn at 08:20Z (a drain receipt) waits the
+        # bound again from then, as the 3 h clock does.
+        self.enable()
+        su._write_json(self.cfg.state_dir / "attempts" / "turn.json", {
+            "mode": "apply", "started_at": su._iso(_utc("08:05:00")),
+            "finished_at": su._iso(_utc("08:20:00")), "steps": [{"step": "drain"}]})
+        os.utime(self.cfg.state_dir / "attempts" / "turn.json", (0, 0))
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("(13 min so far)", self.receipt()["error"])
+
+
+    NEXT = "5eed0000" + "0" * 32  # a later edit to m3's profile, merged 08:40:00Z
+
+    def test_one_fast_path_drain_per_heavy_queue_window(self) -> None:
+        # Fable on #1558: a stream of profile commits must not keep the host
+        # draining. The 08:33 fast-path drain spends the window; the next
+        # capacity commit, 35 min past its soak at 09:45, waits the 3 h bound.
+        self.enable()
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertDrainedAnyway(self.apply())
+        self.MERGED = {**self.MERGED, self.NEXT: "08:40:00"}
+        self.sys.diff_names[self.NEXT] = ["profiles/m3-macos-fleet.toml"]
+        self.at("09:45:00", self.NEXT, self.SLOT, self.M1, self.E40)
+        self.sys.calls.clear()  # mutations of the first, fast-path turn
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("already drained on the capacity fast path", self.receipt()["error"])
+
+    def test_the_window_is_spent_only_by_a_fast_path_drain(self) -> None:
+        # Control, same instrument: a fast-path receipt older than the window,
+        # and a recent drain that was not on the fast path, leave it unspent.
+        self.enable()
+        for name, at, detail in (("old.json", "05:30:00", "x; deploy class capacity; y"),
+                                 ("plain.json", "07:40:00", "20 queued; 3.1 h behind main")):
+            su._write_json(self.cfg.state_dir / "attempts" / name, {
+                "mode": "apply", "started_at": su._iso(_utc(at)),
+                "finished_at": su._iso(_utc("07:45:00")),
+                "steps": [{"step": "queue-light", "detail": detail}]})
+            os.utime(self.cfg.state_dir / "attempts" / name, (0, 0))
+        self.at("08:33:23", self.SLOT, self.M1, self.E40)
+        self.assertDrainedAnyway(self.apply())
+        self.assertIn("deploy class capacity", self.queue_step())
+
+    def test_a_bound_below_the_soak_is_off(self) -> None:
+        # Fable on #1558: a bound under soak_seconds is refused at run time too.
+        self.enable(1800)
+        self.cfg.soak_seconds = 2400
+        self.at("08:50:00", self.SLOT, self.M1)  # SLOT 38 min past a 40 min soak
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+
+class DeployClassTests(unittest.TestCase):
+    PROFILE = "profiles/m3-macos-fleet.toml"
+
+    def test_classification(self) -> None:
+        import deploy_class as dc
+        self.assertTrue(dc.is_capacity([self.PROFILE, "fleet/advertised-labels.json"], self.PROFILE))
+        self.assertTrue(dc.is_capacity(["scripts/slot_priority.py", "docs/runbook.md"], None))
+        self.assertFalse(dc.is_capacity(["profiles/m1-macos-fleet.toml"], self.PROFILE))
+        self.assertFalse(dc.is_capacity([self.PROFILE], None), "profile from another source")
+        self.assertFalse(dc.is_capacity([self.PROFILE, "scripts/fleet_self_update.py"], self.PROFILE))
+        self.assertFalse(dc.is_capacity([self.PROFILE, "scripts/sub/test_x.py"], self.PROFILE))
+        self.assertFalse(dc.is_capacity(["scripts/test_slot_priority.py"], self.PROFILE))
+        self.assertFalse(dc.is_capacity([], self.PROFILE))
+
+    def test_profile_table(self) -> None:
+        import deploy_class as dc
+        self.assertEqual(0, dc.max_defer_seconds({}))
+        self.assertEqual(1800, dc.max_defer_seconds({"self_update": {dc.KEY: 1800}}))
+        self.assertEqual(0, dc.max_defer_seconds({"self_update": {dc.KEY: 0}}))
+        self.assertEqual([], dc.validate_table({dc.KEY: 0}), "0 is off, and valid")
+        # Fable on #1558: no tiny bound, which would drain for every profile commit.
+        for bad in ({dc.KEY: True}, {dc.KEY: -1}, {dc.KEY: "30m"}, {"other": 1}, "on",
+                    {dc.KEY: 1}, {dc.KEY: dc.MIN_SECONDS - 1}):
+            self.assertTrue(dc.validate_table(bad), bad)
+            self.assertEqual(0, dc.max_defer_seconds({"self_update": bad}), bad)
+
+    def test_the_docs_say_who_classifies_and_why_scheduler_files_count(self) -> None:
+        # Fable on #1558: on a sealed host the target classifies its own range,
+        # and the scheduler scripts run in the renderer and self-update.
+        import deploy_class as dc
+        self.assertIn("the target's own orchestrator", dc.__doc__)
+        self.assertIn("INSTALLED profile", dc.__doc__)
+        self.assertIn("The scheduler scripts are not inert", dc.__doc__)
+        runbook = (ROOT / "docs" / "runbook.md").read_text()
+        self.assertIn("the target's copy of\n  `scripts/deploy_class.py` classifies the range", runbook)
+        self.assertNotIn("is orchestration, so it takes effect from the update after the one that\n"
+                         "  installs it.", runbook)
+
+    @unittest.skipIf(su.tomllib is None, "the profile validator needs tomllib")
+    def test_the_profile_validator_accepts_the_table_and_refuses_a_bad_value(self) -> None:
+        # The later m3 canary PR adds this table; prepare's validate must take it.
+        import macos_fleet_lanes as lanes
+        base = (ROOT / self.PROFILE).read_text()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "m3-macos-fleet.toml"
+            path.write_text(base + "\n[self_update]\ncapacity_max_defer_seconds = 1800\n")
+            self.assertEqual(1800, lanes.load(path)["self_update"]["capacity_max_defer_seconds"])
+            path.write_text(base + "\n[self_update]\ncapacity_max_defer_seconds = 60\n")
+            with self.assertRaisesRegex(ValueError, "capacity_max_defer_seconds"):
+                lanes.load(path)
+
+
 class LauncherProbeStopTests(Base):
     """After installing a NEW sealed launcher, a failed volume probe stops the
     update with the host OFF instead of rolling back: a rollback replaces the
@@ -4945,6 +5224,91 @@ class SealedRollbackTests(Base):
         self.assertEqual(self.apply(), su.EXIT_FAILED)
         self.assertIn("ROLLBACK FAILED", self.last()["error"])
         self.assertNotIn("rollback installed and pool on", self.last()["error"])
+
+    def test_rollback_recovers_a_lock_orphaned_by_its_own_failed_install(self) -> None:
+        # m5studio 2026-12-06: the first install --apply died holding the pool
+        # transition lock (its restore trap aborted), so every later install
+        # attempt, the rollback install and every pool on failed "pool
+        # transition busy", and the host was left OFF.
+        lock = self.home / ".config/tartci/pool-transition.lock"
+        real_run = self.sys.run
+        seen = {"installs": 0, "repairs": 0}
+
+        def run(argv, *, cwd=None, env=None, timeout=900):
+            a = list(argv)
+            is_install = "install" in a and "--apply" in a
+            is_on = a[0] == str(self.cfg.shim) and a[1:3] == ["pool", "on"]
+            if a[-2:] == ["pool", "repair-lock"]:
+                seen["repairs"] += 1
+                self.sys.calls.append((a, cwd))
+                (lock / "pid").unlink()
+                lock.rmdir()
+                return su.Result(0, "repaired orphaned pool transition lock", "")
+            if (is_install or is_on) and lock.exists():
+                self.sys.calls.append((a, cwd))
+                return su.Result(4, "", "pool transition busy; fleet install made no change")
+            if is_install:
+                seen["installs"] += 1
+                if seen["installs"] == 1:
+                    # The failing installer's trap aborts and leaves its lock.
+                    lock.mkdir(parents=True)
+                    (lock / "pid").write_text("987654321\n")
+            return real_run(argv, cwd=cwd, env=env, timeout=timeout)
+
+        self.sys.run = run
+        self.sys.broken_target = True
+        self.assertEqual(self.apply(), su.EXIT_FAILED)
+        self.assertEqual(self.last()["status"], "rolled_back", self.last().get("error"))
+        self.assertEqual(self.sys.pool_state, "on")
+        self.assertEqual(self.sys.running(), INSTALLED)
+        self.assertFalse(lock.exists())
+        self.assertEqual(seen["repairs"], 1)
+
+    def test_the_snapshot_records_the_previous_generations_plists(self) -> None:
+        # For diagnosis: m5studio's failed install re-rendered all 7 plists,
+        # and nothing recorded what the previous generation had installed.
+        import plistlib  # noqa: PLC0415
+        agents = self.home / "Library" / "LaunchAgents"
+        agents.mkdir(parents=True, exist_ok=True)
+        lanes = {"com.danielraffel.tartci.tart-runner-macos-fleet.m3.pulp-gate.plist": b"",
+                 "com.danielraffel.tartci.tart-runner-linux-fleet.m3.fh-ci.plist": b""}
+        for name in lanes:
+            body = plistlib.dumps({"Label": name[:-6]})
+            (agents / name).write_bytes(body)
+            lanes[name] = body
+        (agents / "com.example.unrelated.plist").write_bytes(b"x")
+        self.sys.broken_target = True
+        self.apply()
+        snapshots = list((self.cfg.state_dir / "rollback").glob("*/snapshot.json"))
+        self.assertEqual(len(snapshots), 1)
+        recorded = json.loads(snapshots[0].read_text())
+        self.assertEqual(recorded["plists"], {
+            name: hashlib.sha256(body).hexdigest() for name, body in lanes.items()})
+        self.assertRegex(recorded["profile_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_plist_families_match_the_receipts(self) -> None:
+        try:
+            import macos_fleet_lanes  # noqa: PLC0415
+        except ModuleNotFoundError:
+            self.skipTest("macos_fleet_lanes needs tomllib")
+        self.assertEqual(su.MANAGED_PLIST_GLOBS, macos_fleet_lanes.MANAGED_PLIST_GLOBS)
+
+    def test_a_live_lock_holder_is_never_repaired(self) -> None:
+        lock = self.home / ".config/tartci/pool-transition.lock"
+        lock.mkdir(parents=True)
+        (lock / "pid").write_text(f"{os.getppid()}\n")
+        self.sys.procs = {**getattr(self.sys, "procs", {}), os.getppid(): "alive"}
+        self.assertIsNone(su.orphaned_lock_holder(self.home, self.sys))
+        (lock / "pid").write_text("987654321\n")
+        self.assertEqual(su.orphaned_lock_holder(self.home, self.sys), 987654321)
+        (lock / "pid").write_text("garbage\n")
+        self.assertIsNone(su.orphaned_lock_holder(self.home, self.sys))
+
+    def test_failure_excerpt_keeps_the_refusal_at_the_end(self) -> None:
+        text = ("fleet install: NOTE: " + "x" * 400 + "\n"
+                "fleet-macos: installed fleet plist set does not exactly match the profile")
+        self.assertIn("does not exactly match", su.failure_excerpt(text))
+        self.assertEqual(su.failure_excerpt("short"), "short")
 
     def test_sealed_rollback_restores_bundle_and_pin_together(self) -> None:
         self.sys.broken_target = True
@@ -8120,6 +8484,457 @@ class ScanBlindDemandTests(Base):
         with mock.patch.object(su, "scan_blind_lanes", side_effect=OSError("logs unreadable")):
             self.assertSteppedAside(self.apply())
 
+
+
+class RestoreSnapshotTests(unittest.TestCase):
+    """`self-update --restore-snapshot`: m5studio 2026-12-06 was left with
+    TartCILauncher.app/Contents/Resources only, and every documented recovery
+    refused with "installed commit unknown"."""
+
+    PIN = "a" * 64
+
+    class Sys(su.System):
+        def __init__(self, test) -> None:
+            self.test, self.calls, self.clock = test, [], NOW
+            self.on_rc = 0
+            self.install_rc = 0
+            self.install_restores = True   # the rollback install rewrites the disk
+            self.installs: list[tuple[list[str], dict]] = []
+
+        def now(self) -> float:
+            return self.clock
+
+        def sleep(self, seconds: float) -> None:
+            self.clock += seconds
+
+        def run_critical(self, argv, *, cwd=None, env=None, timeout=900, record=None):
+            return self.run(argv, cwd=cwd, env=env, timeout=timeout)
+
+        def process_start(self, pid):
+            return None
+
+        def run(self, argv, *, cwd=None, env=None, timeout=900):
+            a = list(argv)
+            self.calls.append(a)
+            if a[0] == "/usr/bin/ditto":
+                shutil.copytree(a[-2], a[-1], symlinks=True)
+                return su.Result(0, "", "")
+            if a[:2] == ["git", "-C"] and "checkout" in a:
+                return su.Result(0, "", "")
+            if a[:2] == ["./tartci", "support-manifest"]:
+                return su.Result(0, "", "")
+            if a[:3] == ["./tartci", "fleet-macos", "install"] and "--apply" in a:
+                self.installs.append((a, dict(env or {})))
+                if self.install_rc == 0 and self.install_restores:
+                    config = self.test.home / ".config/tartci"
+                    (config / "macos-fleet-install.json").write_text(
+                        json.dumps({"support": {"source_commit": INSTALLED}}))
+                    (config / "macos-fleet-profile.toml").write_bytes(
+                        Path(a[3]).read_bytes())
+                return su.Result(self.install_rc, "", "" if self.install_rc == 0 else
+                                 "fleet-macos: installed fleet plist set does not exactly match")
+            if a[0] == str(self.test.cfg.shim) and a[1:3] == ["pool", "on"]:
+                return su.Result(self.on_rc, "on", "" if self.on_rc == 0 else "receipt mismatch")
+            if a[0] == str(self.test.cfg.shim) and a[1:] == ["pool", "repair-lock"]:
+                lock = self.test.home / ".config/tartci/pool-transition.lock"
+                (lock / "pid").unlink()
+                lock.rmdir()
+                return su.Result(0, "repaired", "")
+            raise AssertionError(f"unexpected {a}")
+
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.home = make_home(Path(self.td.name), sealed=True)
+        env = mock.patch.dict(os.environ, {"TARTCI_HOME": str(self.home / ".tartci")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.cfg = su.Config(home=self.home, poll_seconds=45, wait_seconds=600)
+        config = self.home / ".config/tartci"
+        self.pin = config / "m3-launcher-approved.sha256"
+        self.pin.write_text(self.PIN + "\n")
+        (config / "pool-state").write_text("off\n")
+        (config / "native-build-participation").write_text("0\n")
+        self.live = self.home / "libexec/TartCILauncher.app"
+        # The incident's shape: Contents/Resources/support left, no MacOS,
+        # no bundle.json.
+        shutil.rmtree(self.live)
+        (self.live / "Contents/Resources/support").mkdir(parents=True)
+        self.snap = self.cfg.state_dir / "rollback" / "20261206T095028Z-a643eff3edb3"
+        app = self.snap / "TartCILauncher.app"
+        (app / "Contents/MacOS").mkdir(parents=True)
+        (app / "Contents/MacOS/tartci-launcher").write_text("#!/bin/sh\n")
+        (app / "Contents/MacOS/tartci-launcher").chmod(0o755)
+        (app / "Contents/Resources").mkdir(parents=True)
+        (app / "Contents/Resources/bundle.json").write_text(json.dumps({"source_commit": INSTALLED}))
+        (self.snap / "approved.sha256").write_text(self.PIN + "\n")
+        # last.json and the failed attempt: the pool was on before it.
+        attempt = self.cfg.state_dir / "attempts" / "20261206T094613Z-0ec9ab6cf106.json"
+        attempt.parent.mkdir(parents=True, exist_ok=True)
+        self.attempt = attempt
+        attempt.write_text(json.dumps({"pool_prior": {
+            "state": "on", "held": False, "participating": True, "set_by": None}}))
+        (self.cfg.state_dir / "last.json").write_text(json.dumps({
+            "status": "failed", "host_off": True, "pool_state": "off",
+            "at": "2026-12-06T10:41:39Z", "receipt": str(attempt)}))
+        # The update itself turned the pool off, before it recorded host_off.
+        self.episode = 1796553699.0  # 2026-12-06T10:41:39Z
+        os.utime(config / "pool-state", (self.episode - 600, self.episode - 600))
+        # The incident's disk: the failed install left its own profile and
+        # plists; the receipt is the previous generation's.
+        (self.snap / "profile.toml").write_bytes((config / "macos-fleet-profile.toml").read_bytes())
+        (config / "macos-fleet-profile.toml").write_text(
+            (config / "macos-fleet-profile.toml").read_text() + "\n# the failed generation\n")
+        (config / "macos-fleet-install.json").write_text(
+            json.dumps({"support": {"source_commit": INSTALLED}}))
+        self.python = Path(self.td.name) / "python3.12"
+        self.python.write_text("#!/bin/sh\n")
+        self.python.chmod(0o755)
+        # The verified profile declares the interpreter the snapshot names.
+        snap_profile = (self.snap / "profile.toml").read_text()
+        (self.snap / "profile.toml").write_text(re.sub(
+            r'(?m)^python\s*=.*$', f'python = "{self.python}"', snap_profile))
+        (self.snap / "snapshot.json").write_text(json.dumps({
+            "previous": INSTALLED, "launcher_layout": "v1", "python": str(self.python),
+            "python_pin": str(self.python)}))
+        helper = {"path": str(self.live), "approval_sha256_path": str(self.pin),
+                  "team_id": "95CX6P84C4", "identifier": "com.danielraffel.tartci.launcher"}
+        for name, value in (("launch_helper", lambda cfg: helper),
+                            ("installed_layout", lambda cfg: "v1")):
+            patcher = mock.patch.object(su, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sys = self.Sys(self)
+        self.verified: list[Path] = []
+
+    def verifier(self, error=None):
+        def check(cfg, sys_, helper, app, profile, pin):
+            self.verified.append(app)
+            self.assertEqual(pin, self.PIN)
+            self.assertEqual(helper["team_id"], "95CX6P84C4")
+            return error
+        return check
+
+    def restore(self, snapshot=None, error=None) -> int:
+        return su.restore_snapshot(self.cfg, self.sys, snapshot, verifier=self.verifier(error))
+
+    def test_restores_a_verified_snapshot_and_turns_the_pool_on(self) -> None:
+        lock = self.home / ".config/tartci/pool-transition.lock"
+        lock.mkdir()
+        (lock / "pid").write_text("987654321\n")
+        self.assertEqual(self.restore(), 0)
+        self.assertEqual(su.installed_commit(self.cfg)[0], INSTALLED)
+        self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
+        # The snapshot is copied, not moved; the broken bundle is kept aside.
+        self.assertTrue((self.snap / "TartCILauncher.app/Contents/MacOS").is_dir())
+        receipts = list((self.cfg.state_dir / "restore").glob("*/receipt.json"))
+        self.assertEqual(len(receipts), 1)
+        record = json.loads(receipts[0].read_text())
+        self.assertEqual(record["snapshot"], str(self.snap.resolve()))
+        self.assertEqual(record["pool_on"]["rc"], 0)
+        self.assertTrue((Path(record["broken_moved_to"]) / "Contents/Resources/support").is_dir())
+        # Both the snapshot and the copy that went live were verified.
+        self.assertEqual(len(self.verified), 2)
+        self.assertFalse(lock.exists())
+        self.assertIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"], self.sys.calls)
+
+    def test_refuses_when_the_live_launcher_is_valid(self) -> None:
+        shutil.rmtree(self.live)
+        shutil.copytree(self.snap / "TartCILauncher.app", self.live)
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.calls, [])
+
+    def test_refuses_while_admission_is_open(self) -> None:
+        (self.home / ".config/tartci/pool-state").write_text("on\n")
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+
+    def test_refuses_a_snapshot_under_a_different_pin(self) -> None:
+        self.pin.write_text("b" * 64 + "\n")
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.verified, [])
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+
+    def test_refuses_a_snapshot_that_does_not_verify(self) -> None:
+        self.assertEqual(self.restore(error="codesign --verify failed: team mismatch"),
+                         su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+        self.assertEqual(self.sys.calls, [])
+
+    def test_refuses_a_path_that_is_not_a_snapshot(self) -> None:
+        (self.snap / "approved.sha256").unlink()
+        self.assertEqual(self.restore(snapshot=self.snap), su.EXIT_REFUSED)
+
+    def test_reinstalls_the_snapshot_generation_before_pool_on(self) -> None:
+        # m5studio 2026-12-06 (live recovery): a launcher-only restore failed
+        # live-launcher-verify on the failed install's profile, and a
+        # profile-only one failed pool on on its re-rendered plists. The
+        # rollback install restores profile, plists and receipt together.
+        self.assertEqual(self.restore(), 0)
+        self.assertEqual(len(self.sys.installs), 1)
+        argv, env = self.sys.installs[0]
+        self.assertEqual(argv[3], str(self.snap.resolve() / "profile.toml"))
+        self.assertIn("--launch-helper-source", argv)
+        self.assertEqual(argv[argv.index("--launch-helper-source") + 1],
+                         str(self.snap.resolve() / "TartCILauncher.app"))
+        self.assertEqual(argv[argv.index("--launcher-layout") + 1], "v1")
+        self.assertEqual(env.get("TARTCI_ROLLBACK_PYTHON"), str(self.python))
+        self.assertIn(["git", "-C", str(self.cfg.checkout), "checkout", "--quiet", "--detach",
+                       "--force", INSTALLED], self.sys.calls)
+        # Installed from the snapshot commit, then pool on, in that order.
+        install_at = next(i for i, c in enumerate(self.sys.calls) if "install" in c)
+        on_at = self.sys.calls.index([str(self.cfg.shim), "pool", "on", "--restore-receipt"])
+        self.assertLess(install_at, on_at)
+        self.assertEqual((self.home / ".config/tartci/macos-fleet-profile.toml").read_bytes(),
+                         (self.snap / "profile.toml").read_bytes())
+
+    def test_never_turns_on_a_host_an_operator_turned_off(self) -> None:
+        for case in ("prior-off", "operator-off-no-failure"):
+            with self.subTest(case=case):
+                self.setUp()
+                if case == "prior-off":
+                    self.attempt.write_text(json.dumps({"pool_prior": {
+                        "state": "off", "held": True, "participating": False,
+                        "set_by": "operator"}}))
+                else:
+                    (self.cfg.state_dir / "last.json").write_text(json.dumps(
+                        {"status": "updated", "host_off": False}))
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(self.restore(), 0)
+                self.assertIn("the pool stays off", stdout.getvalue())
+                self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"],
+                                 self.sys.calls)
+                # Restored and reinstalled all the same.
+                self.assertEqual(len(self.sys.installs), 1)
+                self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
+
+    def test_an_operator_off_after_the_episode_is_not_turned_on(self) -> None:
+        # Fable on 497cdd0e: a manual pool on never clears last.json's
+        # host_off, so an operator's later pool off still read as the failed
+        # update's, and restore-snapshot ran pool on.
+        pool_state = self.home / ".config/tartci/pool-state"
+        os.utime(pool_state, (self.episode + 3600, self.episode + 3600))
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(self.restore(), 0)
+        self.assertIn("the pool stays off", stdout.getvalue())
+        self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"], self.sys.calls)
+
+    def test_refuses_a_v2_snapshot_before_any_change(self) -> None:
+        # Fable on 497cdd0e: a v2 snapshot reached the reinstall adapter,
+        # which raised AttributeError after the swap and pin rewrite.
+        record = json.loads((self.snap / "snapshot.json").read_text())
+        record["launcher_layout"] = "v2"
+        (self.snap / "snapshot.json").write_text(json.dumps(record))
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.calls, [])
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+
+    def test_an_unexpected_reinstall_error_is_recorded_and_keeps_the_host_off(self) -> None:
+        with mock.patch.object(su.Run, "_reinstall_previous",
+                               side_effect=AttributeError("'Run' object has no attribute 'install_args'")):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(self.restore(), su.EXIT_FAILED)
+        self.assertIn("AttributeError", stderr.getvalue())
+        record = json.loads(next((self.cfg.state_dir / "restore").glob("*/receipt.json")).read_text())
+        self.assertFalse(record["reinstall"]["ok"])
+        self.assertIn("AttributeError", record["reinstall"]["error"])
+        self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"], self.sys.calls)
+
+    def test_a_failed_reinstall_keeps_the_host_off(self) -> None:
+        self.sys.install_rc = 1
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.restore(), su.EXIT_FAILED)
+        self.assertIn("the host stays off", stderr.getvalue())
+        self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"], self.sys.calls)
+        self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
+
+    def test_pool_on_is_not_run_when_the_disk_is_another_generation(self) -> None:
+        # Fable on tartci#1566: never pool on with another generation's
+        # plists or profile; here the reinstall did not rewrite them.
+        self.sys.install_restores = False
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.restore(), su.EXIT_FAILED)
+        self.assertIn("pool on NOT run", stderr.getvalue())
+        self.assertIn("--reinstall-current", stderr.getvalue())
+        self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"], self.sys.calls)
+
+    def test_refuses_a_snapshot_without_a_previous_commit(self) -> None:
+        (self.snap / "snapshot.json").write_text(json.dumps({"previous": "a643"}))
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.calls, [])
+
+    def test_refuses_while_a_self_update_run_is_active(self) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / "active.json").write_text(json.dumps(
+            {"pid": 4242, "pid_start": "Sun Dec  6 01:45:58 2026"}))
+        self.sys.process_start = lambda pid: "Sun Dec  6 01:45:58 2026" if pid == 4242 else None
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+
+    def test_refuses_while_the_transition_lock_is_live(self) -> None:
+        lock = self.home / ".config/tartci/pool-transition.lock"
+        lock.mkdir()
+        (lock / "pid").write_text("4242\n")
+        self.sys.process_start = lambda pid: "alive" if pid == 4242 else None
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+        self.assertEqual((lock / "pid").read_text(), "4242\n")
+
+    def test_admission_is_read_again_right_before_the_swap(self) -> None:
+        pool_state = self.home / ".config/tartci/pool-state"
+
+        def opens_admission(cfg, sys_, helper, app, profile, pin):
+            if app.name.startswith(".TartCILauncher.app.restore"):
+                pool_state.write_text("on\n")  # someone ran pool on meanwhile
+            return None
+        rc = su.restore_snapshot(self.cfg, self.sys, None, verifier=opens_admission)
+        self.assertEqual(rc, su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+        self.assertEqual([], list(self.live.parent.glob(".TartCILauncher.app.restore-*")))
+        self.assertFalse((self.home / ".config/tartci/pool-transition.lock").exists())
+
+    # tartci#1566 HOLD 1566-r1-f1..f4 (infra-review2, head 98a16008).
+
+    def test_a_silent_failing_verifier_never_reaches_the_swap(self) -> None:
+        # f2: rollback_target_error returned "" when a subprocess exited
+        # nonzero without output, and `if error:` read that as success.
+        for stage in ("snapshot", "staged copy"):
+            with self.subTest(stage=stage):
+                self.setUp()
+
+                def silent(cfg, sys_, helper, app, profile, pin, stage=stage):
+                    staged = app.name.startswith(".TartCILauncher.app.restore")
+                    return "" if staged == (stage == "staged copy") else None
+                rc = su.restore_snapshot(self.cfg, self.sys, None, verifier=silent)
+                self.assertEqual(rc, su.EXIT_REFUSED)
+                self.assertFalse((self.live / "Contents/MacOS").exists())
+                self.assertEqual(self.sys.installs, [])
+                self.assertEqual([], list(self.live.parent.glob(".TartCILauncher.app.restore-*")))
+
+    def test_rollback_target_error_is_never_empty_on_a_silent_nonzero_exit(self) -> None:
+        class Silent(su.System):
+            def run(self, argv, *, cwd=None, env=None, timeout=900):
+                return su.Result(1, "", "")
+        helper = {"identifier": "x", "team_id": "y"}
+        error = su.rollback_target_error(self.cfg, Silent(), helper, self.snap / "TartCILauncher.app",
+                                         self.snap / "profile.toml", self.PIN)
+        self.assertTrue(error)
+
+    def test_refuses_a_snapshot_whose_commit_is_not_the_verified_bundles(self) -> None:
+        # f1: snapshot.json selects the code the reinstall runs; the verified
+        # bundle is sealed to one commit, and the two must agree first.
+        record = json.loads((self.snap / "snapshot.json").read_text())
+        record["previous"] = "2" * 40
+        (self.snap / "snapshot.json").write_text(json.dumps(record))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertIn("sealed", stderr.getvalue())
+        self.assertEqual(self.sys.calls, [])
+        self.assertEqual(self.sys.installs, [])
+        self.assertEqual(self.pin.read_text().strip(), self.PIN)
+
+    def test_refuses_an_interpreter_the_verified_profile_does_not_declare(self) -> None:
+        other = Path(self.td.name) / "evil-python"
+        other.write_text("#!/bin/sh\n")
+        other.chmod(0o755)
+        record = json.loads((self.snap / "snapshot.json").read_text())
+        record["python"] = record["python_pin"] = str(other)
+        (self.snap / "snapshot.json").write_text(json.dumps(record))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertIn("host.python", stderr.getvalue())
+        self.assertEqual(self.sys.calls, [])
+
+    def test_a_restore_is_visible_to_updates_until_it_finishes(self) -> None:
+        # f3: restore publishes a marker an update's previous_run_state and
+        # announce see, from before checkout selection until after pool on.
+        # A different live pid, as another process (an update) would see it.
+        marker = self.cfg.state_dir / su.RESTORE_MARKER_NAME
+        self.assertEqual(self.restore(), 0)
+        self.assertFalse(marker.exists())
+        # Seen from this process the marker is its own; check another pid's.
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"pid": 4242, "pid_start": "t"}))
+        self.sys.process_start = lambda pid: "t" if pid == 4242 else None
+        blocked, _ = su.previous_run_state(self.cfg, self.sys)
+        self.assertIn("--restore-snapshot is running", blocked)
+        marker.write_text(json.dumps({"pid": 4242, "pid_start": "dead"}))
+        self.assertIsNone(su.previous_run_state(self.cfg, self.sys)[0])
+
+    def test_an_undeclared_host_python_needs_a_known_interpreter(self) -> None:
+        text = re.sub(r'(?m)^python\s*=.*\n', '', (self.snap / "profile.toml").read_text())
+        (self.snap / "profile.toml").write_text(text)
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.calls, [])
+
+    def test_two_restores_cannot_both_take_the_marker(self) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / su.RESTORE_MARKER_NAME).write_text(
+            json.dumps({"pid": 4242, "pid_start": "t"}))
+        self.sys.process_start = lambda pid: "t" if pid == 4242 else None
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.calls, [])
+        self.assertTrue((self.cfg.state_dir / su.RESTORE_MARKER_NAME).exists())
+
+    def test_restore_refuses_while_an_update_attempt_is_running(self) -> None:
+        attempt = self.cfg.state_dir / "attempts" / "20261206T120000Z-abc.json"
+        attempt.write_text(json.dumps({"mode": "apply", "status": "running", "pid": 4242,
+                                       "pid_start": "t"}))
+        self.sys.process_start = lambda pid: "t" if pid == 4242 else None
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+        self.assertFalse((self.cfg.state_dir / su.RESTORE_MARKER_NAME).exists())
+
+    def test_announce_steps_aside_for_a_running_restore(self) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / su.RESTORE_MARKER_NAME).write_text(
+            json.dumps({"pid": 4242, "pid_start": "t"}))
+        self.sys.process_start = lambda pid: "t" if pid == 4242 else None
+        with self.assertRaises(su.Refused):
+            su._announce(self.cfg, self.sys, "m3", INSTALLED)
+        self.assertFalse((self.cfg.state_dir / "active.json").exists())
+
+    def test_a_partial_or_malformed_prior_receipt_leaves_the_pool_off(self) -> None:
+        # f4: only state "on" (no participating/held), or non-boolean values.
+        for prior in ({"state": "on"}, {"state": "on", "participating": True},
+                      {"state": "on", "participating": True, "held": None},
+                      {"state": "on", "participating": "yes", "held": False},
+                      {"state": "on", "participating": 1, "held": False},
+                      {"state": "on", "participating": True, "held": 0}):
+            with self.subTest(prior=prior):
+                self.setUp()
+                self.attempt.write_text(json.dumps({"pool_prior": prior}))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(self.restore(), 0)
+                self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"],
+                                 self.sys.calls)
+
+    def test_pool_on_refusal_names_the_next_command(self) -> None:
+        self.sys.on_rc = 7
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.restore(), su.EXIT_FAILED)
+        self.assertIn("--reinstall-current", stderr.getvalue())
+        self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
+
+
+class RestoreSnapshotCliTests(unittest.TestCase):
+    def test_cli_refuses_cleanly_without_an_installed_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ".config/tartci").mkdir(parents=True)
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"TARTCI_HOME": str(Path(td) / ".tartci")}), \
+                    contextlib.redirect_stderr(stderr):
+                rc = su.main(["--restore-snapshot", "--home", td])
+        self.assertEqual(rc, su.EXIT_REFUSED)
+        self.assertIn("restore-snapshot REFUSED", stderr.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

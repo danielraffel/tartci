@@ -293,6 +293,21 @@
       "remedy": "Nothing to do.",
       "do_not": "Do not edit the pointer or the launch set by hand; an install publishes both."
     },
+    "entrypoint_shadow": {
+      "summary": "A PATH entry before ~/.local/bin hides an installed TartCI command.",
+      "why": "A hand-placed leased-build, agent-hygiene or tartci can run an older command than the installed generation.",
+      "remedy": "Remove the shadowing file, or put ~/.local/bin first on PATH."
+    },
+    "entrypoints_unshadowed": {
+      "summary": "Installed TartCI entrypoints are first on PATH.",
+      "why": "The installed generation is the command selected by PATH.",
+      "remedy": "Nothing to do."
+    },
+    "entrypoint_shadow_unknown": {
+      "summary": "The doctor could not inspect PATH shadows.",
+      "why": "An unreadable PATH or installed entrypoint cannot establish which command runs.",
+      "remedy": "Inspect PATH and ~/.local/bin entrypoints manually, then rerun `tartci doctor fleet`."
+    },
     "launcher_opt_in_missing": {
       "summary": "The host runs launcher v2 but its opt-in file is gone.",
       "why": "A layout never flips back silently, so the next install refuses rather than reinstalling v1.",
