@@ -1250,6 +1250,15 @@ class QueueLightTests(Base):
             "status": "failed", "host_off": True, "pool_state": "off",
             "at": su._iso(NOW - 3600), "target": T_NEW})
 
+    def test_an_operator_off_after_a_failed_update_still_honours_the_queue_gate(self) -> None:
+        # Fable on 497cdd0e: last.json keeps host_off after a manual pool on;
+        # a later operator pool off (pool-state newer) is not the failure's.
+        self.demand(17)
+        self.left_off_by_failed_update()
+        pool_state = self.home / ".config/tartci/pool-state"
+        os.utime(pool_state, (NOW, NOW))
+        self.assertSteppedAsideForQueue(self.apply())
+
     def test_an_operator_off_host_still_honours_the_queue_gate(self) -> None:
         # Control, same instrument: off by an operator (m5 away, a
         # quiet-window drain), not by a failed update. The gate applies.
@@ -8568,6 +8577,9 @@ class RestoreSnapshotTests(unittest.TestCase):
         (self.cfg.state_dir / "last.json").write_text(json.dumps({
             "status": "failed", "host_off": True, "pool_state": "off",
             "at": "2026-12-06T10:41:39Z", "receipt": str(attempt)}))
+        # The update itself turned the pool off, before it recorded host_off.
+        self.episode = 1796553699.0  # 2026-12-06T10:41:39Z
+        os.utime(config / "pool-state", (self.episode - 600, self.episode - 600))
         # The incident's disk: the failed install left its own profile and
         # plists; the receipt is the previous generation's.
         (self.snap / "profile.toml").write_bytes((config / "macos-fleet-profile.toml").read_bytes())
@@ -8692,6 +8704,40 @@ class RestoreSnapshotTests(unittest.TestCase):
                 # Restored and reinstalled all the same.
                 self.assertEqual(len(self.sys.installs), 1)
                 self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
+
+    def test_an_operator_off_after_the_episode_is_not_turned_on(self) -> None:
+        # Fable on 497cdd0e: a manual pool on never clears last.json's
+        # host_off, so an operator's later pool off still read as the failed
+        # update's, and restore-snapshot ran pool on.
+        pool_state = self.home / ".config/tartci/pool-state"
+        os.utime(pool_state, (self.episode + 3600, self.episode + 3600))
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(self.restore(), 0)
+        self.assertIn("the pool stays off", stdout.getvalue())
+        self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"], self.sys.calls)
+
+    def test_refuses_a_v2_snapshot_before_any_change(self) -> None:
+        # Fable on 497cdd0e: a v2 snapshot reached the reinstall adapter,
+        # which raised AttributeError after the swap and pin rewrite.
+        record = json.loads((self.snap / "snapshot.json").read_text())
+        record["launcher_layout"] = "v2"
+        (self.snap / "snapshot.json").write_text(json.dumps(record))
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.calls, [])
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+
+    def test_an_unexpected_reinstall_error_is_recorded_and_keeps_the_host_off(self) -> None:
+        with mock.patch.object(su.Run, "_reinstall_previous",
+                               side_effect=AttributeError("'Run' object has no attribute 'install_args'")):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(self.restore(), su.EXIT_FAILED)
+        self.assertIn("AttributeError", stderr.getvalue())
+        record = json.loads(next((self.cfg.state_dir / "restore").glob("*/receipt.json")).read_text())
+        self.assertFalse(record["reinstall"]["ok"])
+        self.assertIn("AttributeError", record["reinstall"]["error"])
+        self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"], self.sys.calls)
 
     def test_a_failed_reinstall_keeps_the_host_off(self) -> None:
         self.sys.install_rc = 1

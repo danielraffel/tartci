@@ -7039,10 +7039,15 @@ def waiting_line(state_dir: Path, now: float | None = None) -> str | None:
 def failed_update_left_off(cfg: Config) -> bool:
     """last.json says a failed update left this host off, it is still off, and
     no Tart hold keeps it off on purpose. An operator's off is never this."""
-    import host_off  # noqa: PLC0415 - sibling module; owns the hold rule
+    import host_off  # noqa: PLC0415 - sibling module; owns the hold and mtime rules
     last = _read_json(cfg.state_dir / "last.json") or {}
-    return (last.get("status") == "failed" and last.get("host_off") is True
-            and _pool_admission_closed(cfg.home) and host_off.held(cfg.state_dir) is None)
+    if not (last.get("status") == "failed" and last.get("host_off") is True
+            and _pool_admission_closed(cfg.home) and host_off.held(cfg.state_dir) is None):
+        return False
+    # A manual pool on never clears last.json's host_off, so an operator's
+    # later pool off would still read as the failed update's. host_off.status
+    # owns that rule: a pool-state file written after the episode is a person's.
+    return bool(host_off.status(cfg.state_dir, host_off.pool_state_file(cfg.home)).get("unexpected"))
 
 
 def pool_was_on_before_failed_update(cfg: Config) -> tuple[bool, str]:
@@ -7133,8 +7138,13 @@ def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
     missing = [name for name in RESTORE_SNAPSHOT_FILES if not (snap / name).exists()]
     if missing:
         return refuse(f"{snap} is not a rollback snapshot (missing {', '.join(missing)})")
-    if not is_full_object_id(str((_read_json(snap / "snapshot.json") or {}).get("previous") or "")):
+    snapshot_record = _read_json(snap / "snapshot.json") or {}
+    if not is_full_object_id(str(snapshot_record.get("previous") or "")):
         return refuse(f"{snap / 'snapshot.json'} names no previous commit to reinstall")
+    if snapshot_record.get("launcher_layout") not in (None, "v1"):
+        return refuse(f"the snapshot is a launcher {snapshot_record.get('launcher_layout')} "
+                      "generation; --restore-snapshot restores v1 bundles only (a v2 host recovers "
+                      "through its launch-set pointer)")
     if not launcher_swap.bundle_valid(snap / "TartCILauncher.app"):
         return refuse(f"the snapshot bundle {snap / 'TartCILauncher.app'} has no executable")
     pin_path = Path(str(helper.get("approval_sha256_path") or ""))
@@ -7198,11 +7208,12 @@ def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
                                  if receipt_commit == previous else None)
     try:
         run._reinstall_previous()
-    except (Failed, Refused, OSError) as exc:
-        record["reinstall"] = {"ok": False, "error": str(exc)[:500]}
+    except Exception as exc:  # noqa: BLE001 - after the swap, record any failure and stay off
+        record["reinstall"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}
         _write_json(restore_dir / "receipt.json", record)
         print(f"self-update: restore-snapshot: the launcher is restored, but reinstalling "
-              f"{previous[:12]} failed: {str(exc)[:300]}; the host stays off", file=sys.stderr)
+              f"{previous[:12]} failed: {type(exc).__name__}: {str(exc)[:300]}; the host stays off",
+              file=sys.stderr)
         return EXIT_FAILED
     record["reinstall"] = {"ok": True}
     _write_json(restore_dir / "receipt.json", record)

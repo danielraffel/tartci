@@ -3216,7 +3216,8 @@ fleet`), and check GitHub's job history against it with
   drained, `waiting.json` is withdrawn so a peer with a lighter queue can go,
   and the receipt's `queue-light` step names the count. A host that serves no
   published gate registration is always light. A host a failed update left
-  off (`last.json` `host_off`, pool off, participation 0, no Tart hold) skips
+  off (`last.json` `host_off` with no pool-state change since, pool off,
+  participation 0, no Tart hold) skips
   the gate, since a drain idles no slot there; a host an operator turned off
   still honours it.
   After
@@ -4908,8 +4909,9 @@ lanes change.
   launcher layout and `TARTCI_ROLLBACK_PYTHON`), which restores the profile,
   plists and receipt together. It runs `pool on --restore-receipt` only when
   the receipt and profile on disk are then the snapshot's and the failed
-  update's receipt says the pool was on (not held) before it ran; a host an
-  operator turned off stays off. Snapshots also
+  update's receipt says the pool was on (not held) before it ran and nobody
+  has changed the pool state since; a host an operator turned off stays off.
+  It restores v1 launcher snapshots only. Snapshots also
   record the plists (name and SHA-256) and profile digest the previous
   generation had installed, for diagnosis. The installed generation on such a
   host may predate this flag, and self-update cannot deliver it while the
