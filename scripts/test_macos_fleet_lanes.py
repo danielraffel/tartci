@@ -1210,6 +1210,10 @@ class MacosFleetLaneTests(unittest.TestCase):
                 pulp_lane = next(
                     lane for lane in data["lane"] if lane["id"] == "pulp-gate"
                 )
+                self.assertEqual(
+                    pulp_lane.get("runner_idle_timeout_seconds"),
+                    120 if host_id == "m1" else None,
+                )
                 self.assertEqual("pulp-gate-fast" in pulp_labels, expected[host_id][2])
                 # Every host declares the release classes, after the gate tiers.
                 release_tiers = [
@@ -1244,6 +1248,10 @@ class MacosFleetLaneTests(unittest.TestCase):
                 )
                 spectr_lane = next(
                     lane for lane in data["lane"] if lane["id"] == "spectr-gate"
+                )
+                self.assertEqual(
+                    spectr_lane.get("runner_idle_timeout_seconds"),
+                    120 if host_id == "m1" else None,
                 )
                 self.assertEqual(spectr_lane["registration_scope"], "repository")
                 expected_spectr_labels = [
@@ -2010,6 +2018,15 @@ class MacosFleetLaneTests(unittest.TestCase):
                 {repo: str(group_id) for repo, group_id in RUNNER_GROUP_IDS.items()},
             )
             pulp = next(value for value in values if value["EnvironmentVariables"]["TARTCI_RUNNER_REPO"].endswith("/pulp"))
+            self.assertEqual(pulp["EnvironmentVariables"]["TARTCI_RUNNER_IDLE_TIMEOUT_SECS"], "120")
+            pulp_slot2 = next(
+                value for value in values
+                if value["EnvironmentVariables"].get("TARTCI_RUNNER_REPO", "").endswith("/pulp")
+                and value["EnvironmentVariables"].get("TARTCI_RUNNER_SLOT") == "2"
+            )
+            self.assertEqual(pulp_slot2["EnvironmentVariables"]["TARTCI_RUNNER_IDLE_TIMEOUT_SECS"], "120")
+            spectr = next(value for value in values if value["EnvironmentVariables"]["TARTCI_RUNNER_REPO"].endswith("/spectr"))
+            self.assertEqual(spectr["EnvironmentVariables"]["TARTCI_RUNNER_IDLE_TIMEOUT_SECS"], "120")
             self.assertNotIn("pulp-gate-fast", pulp["EnvironmentVariables"]["TARTCI_RUNNER_LABELS"])
             self.assertNotIn("TARTCI_VM_LEASE_PRIORITY", pulp["EnvironmentVariables"])
             self.assertNotIn("TARTCI_MACOS_VM_CORES", pulp["EnvironmentVariables"])
