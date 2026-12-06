@@ -19,7 +19,7 @@ tartci_provider_state_dir(){
   local provider="$1"
   case "$provider" in
     tart-macos) printf '%s' "${TARTCI_MACOS_STATE_DIR:-${TARTCI_STATE_DIR:-$TARTCI_STATE_ROOT/macos}}" ;;
-    tart-linux) printf '%s' "${TARTCI_LINUX_STATE_DIR:-$TARTCI_STATE_ROOT/linux}" ;;
+    tart-linux) printf '%s' "${TARTCI_LINUX_STATE_DIR:-${TARTCI_STATE_DIR:-$TARTCI_STATE_ROOT/linux}}" ;;
     qemu-windows) printf '%s' "${TARTCI_WIN_STATE_DIR:-$TARTCI_STATE_ROOT/windows}" ;;
     *) printf '%s' "$TARTCI_STATE_ROOT/$provider" ;;
   esac
