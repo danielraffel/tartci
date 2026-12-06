@@ -58,9 +58,10 @@ class ProfileTests(unittest.TestCase):
         for host in PROFILES:
             with self.subTest(host=host):
                 lane = vellum_lane(host)
-                if host == "m1":
+                if host in ("m1", "m5"):
                     # m1 serves no merge-group proof (2026-11-30): its ~75 min GPU
-                    # proof blocks every queue entry behind it.
+                    # proof blocks every queue entry behind it. m5 is a PR-class-only
+                    # overflow host.
                     classes = (PR_HEAD,)
                 elif host in PR_FIRST_HOSTS:
                     classes = (PR_HEAD, MERGE_GROUP)

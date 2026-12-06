@@ -66,8 +66,11 @@ class RunnerNameTests(unittest.TestCase):
                          ("lane", "studio", "pulp-gate"))
         self.assertEqual(so.attribute_runner("m5-pulp-gate-slot2-02-9-3", self.regs, self.persistent),
                          ("lane", "m5", "pulp-gate"))
+        # m5 serves PR-head only and has no release lane, so its old name is unknown.
         self.assertEqual(so.attribute_runner("m5-pulp-release-01-1-1", self.regs, self.persistent),
-                         ("lane", "m5", "pulp-release"))
+                         ("unknown", None, None))
+        self.assertEqual(so.attribute_runner("m5studio-pulp-gate-01-1-1", self.regs, self.persistent),
+                         ("lane", "m5studio", "pulp-gate"))
 
     def test_persistent_and_unknown_names(self) -> None:
         self.assertEqual(so.attribute_runner("pulp-preamble-m5", self.regs, self.persistent),
@@ -89,10 +92,10 @@ class RecordedFixtureTests(unittest.TestCase):
         self.assertEqual(result["jobs_considered"], 3)
         self.assertEqual(verdict(result, "m5", "pulp-gate", "pulp-build-pr-head")["verdict"], so.IDLE)
         # Demand existed and another host served it: NOT_OBSERVED, attributed.
-        # Read on m5, which declares merge-group whether or not m1 does.
-        m5 = verdict(result, "m5", "pulp-gate", "pulp-build-merge-group")
-        self.assertEqual(m5["verdict"], so.NOT_OBSERVED)
-        self.assertEqual(m5["served_by"], {"studio/pulp-gate": 1})
+        # Read on m5studio, which declares merge-group whether or not m1 or m5 do.
+        m5s = verdict(result, "m5studio", "pulp-gate", "pulp-build-merge-group")
+        self.assertEqual(m5s["verdict"], so.NOT_OBSERVED)
+        self.assertEqual(m5s["served_by"], {"studio/pulp-gate": 1})
         self.assertEqual(result["undeclared"], [])
 
     @testing_support.requires_tomllib
@@ -125,14 +128,14 @@ class ClassifierTests(unittest.TestCase):
         self.assertIn("labels outside", result["undeclared"][0]["why"])
 
     def test_unserved_release_demand_is_not_observed(self) -> None:
-        release = ["self-hosted", "macOS", "ARM64", "pulp-build-vm-release", "pulp-release-tagged"]
+        release = ["self-hosted", "macOS", "ARM64", "pulp-build", "pulp-build-vm", "pulp-release-tagged"]
         jobs = [job(None, release, workflow="Release CLI", conclusion="cancelled")]
-        row = verdict(so.classify(PUBLISHED, REPO, jobs), "m5", "pulp-release", "pulp-release-tagged")
+        row = verdict(so.classify(PUBLISHED, REPO, jobs), "m5studio", "pulp-gate", "pulp-release-tagged")
         self.assertEqual(row["verdict"], so.NOT_OBSERVED)
         self.assertEqual(row["served_by"], {"<never assigned>": 1})
-        # Control: the same demand served by m5's lane is OBSERVED.
-        jobs = [job("m5-pulp-release-01-7-1", release, workflow="Release CLI")]
-        row = verdict(so.classify(PUBLISHED, REPO, jobs), "m5", "pulp-release", "pulp-release-tagged")
+        # Control: the same demand served by m5studio's lane is OBSERVED.
+        jobs = [job("m5studio-pulp-gate-01-7-1", release, workflow="Release CLI")]
+        row = verdict(so.classify(PUBLISHED, REPO, jobs), "m5studio", "pulp-gate", "pulp-release-tagged")
         self.assertEqual(row["verdict"], so.OBSERVED)
 
     def test_skipped_jobs_are_not_demand_and_workflow_must_match(self) -> None:
