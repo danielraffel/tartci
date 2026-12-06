@@ -130,12 +130,64 @@ class LauncherSwapTests(unittest.TestCase):
         result = self.run_cli("restore", "--target", str(self.target), "--backup",
                               str(self.backup), "--aside", str(self.aside),
                               "--had-previous", "1", TARTCI_TESTING="1",
-                              TARTCI_LAUNCHER_SWAP_FAULT="restore")
+                              TARTCI_LAUNCHER_SWAP_FAULT="restore",
+                              TARTCI_LAUNCHER_SWAP_NO_EXCHANGE="1")
         self.assertNotEqual(result.returncode, 0)
         # Nothing was removed: both bundles are whole, and an operator (or the
         # restore-snapshot command) can rename the previous one back.
         self.assertTrue(launcher_swap.bundle_valid(self.aside))
         self.assertTrue(launcher_swap.bundle_valid(self.backup))
+
+    def restore_with_candidate(self, **env: str) -> subprocess.CompletedProcess:
+        return self.run_cli("restore", "--target", str(self.target), "--backup",
+                            str(self.backup), "--aside", str(self.aside),
+                            "--had-previous", "1", "--candidate", str(self.candidate), **env)
+
+    def test_a_swap_killed_after_its_exchange_is_exchanged_back(self) -> None:
+        # Fable on tartci#1566: the candidate path then holds the PREVIOUS
+        # bundle; the old rollback reported ok and cleanup deleted it.
+        if sys.platform != "darwin":
+            self.skipTest("renamex_np exchange is macOS-only")
+        died = self.swap(TARTCI_TESTING="1", TARTCI_LAUNCHER_SWAP_DIE="after-exchange")
+        self.assertEqual(died.returncode, 137)
+        self.assertEqual(tag_of(self.target), "new")
+        self.assertEqual(tag_of(self.candidate), "old")
+        result = self.restore_with_candidate()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(tag_of(self.target), "old")
+        self.assertFalse(self.candidate.exists())
+
+    def test_a_swap_killed_between_renames_restores_and_drops_the_new_bundle(self) -> None:
+        died = self.swap(TARTCI_TESTING="1", TARTCI_LAUNCHER_SWAP_DIE="after-backup",
+                         TARTCI_LAUNCHER_SWAP_NO_EXCHANGE="1")
+        self.assertEqual(died.returncode, 137)
+        self.assertFalse(self.target.exists())
+        result = self.restore_with_candidate()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(tag_of(self.target), "old")
+        self.assertFalse(self.candidate.exists())
+
+    def test_a_refused_swap_leaves_both_bundles(self) -> None:
+        self.backup.mkdir()  # the swap refuses before touching anything
+        self.assertNotEqual(self.swap().returncode, 0)
+        self.backup.rmdir()
+        result = self.restore_with_candidate()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(tag_of(self.target), "old")
+
+    def test_restore_never_leaves_the_live_path_empty(self) -> None:
+        # Fable on tartci#1566: rename-aside then rename-back had a moment
+        # with no bundle; one exchange has none.
+        if sys.platform != "darwin":
+            self.skipTest("renamex_np exchange is macOS-only")
+        self.assertEqual(self.swap().returncode, 0)
+        died = self.run_cli("restore", "--target", str(self.target), "--backup",
+                            str(self.backup), "--aside", str(self.aside),
+                            "--had-previous", "1", TARTCI_TESTING="1",
+                            TARTCI_LAUNCHER_SWAP_DIE="restore-mid")
+        self.assertEqual(died.returncode, 137)
+        self.assertTrue(launcher_swap.bundle_valid(self.target))
+        self.assertEqual(tag_of(self.target), "old")
 
     def test_first_install_rollback_retires_the_new_bundle(self) -> None:
         make_writable(self.target)

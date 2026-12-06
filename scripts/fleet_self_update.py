@@ -7084,37 +7084,54 @@ def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
     error = verifier(cfg, sys_, helper, snap / "TartCILauncher.app", snap / "profile.toml", snapshot_pin)
     if error:
         return refuse(f"the snapshot launcher does not verify: {error}")
-    stamp = dt.datetime.fromtimestamp(sys_.now(), dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    restore_dir = cfg.state_dir / "restore" / stamp
-    restore_dir.mkdir(parents=True, exist_ok=False)
-    candidate = live.parent / f".TartCILauncher.app.restore-{stamp}"
-    copied = sys_.run(["/usr/bin/ditto", "--noqtn", str(snap / "TartCILauncher.app"), str(candidate)])
-    if copied.rc != 0:
-        return refuse(f"cannot copy the snapshot launcher: {copied.text[:300]}")
-    # Verify the bytes that go live, not only the snapshot they came from.
-    error = verifier(cfg, sys_, helper, candidate, snap / "profile.toml", snapshot_pin)
-    if error:
-        launcher_swap.remove_tree(candidate)
-        return refuse(f"the copied launcher does not verify: {error}")
-    aside = restore_dir / "TartCILauncher.broken.app"
-    try:
-        swapped = launcher_swap.swap(live, candidate, aside)
-    except (OSError, SystemExit) as exc:
-        launcher_swap.remove_tree(candidate)
-        return refuse(f"could not put the snapshot launcher in place: {exc}")
-    record = {
-        "schema": "tartci.restore-snapshot/v1", "at": _iso(sys_.now()), "snapshot": str(snap),
-        "previous": previous, "live": str(live), "broken_moved_to": str(aside) if swapped["had_previous"] else None,
-        "pin": snapshot_pin, "team_id": helper.get("team_id"), "mode": swapped["mode"],
-    }
-    _write_json(restore_dir / "receipt.json", record)
-    print(f"self-update: restore-snapshot: {live} restored from {snap} "
-          f"(generation {str(previous)[:12]}); receipt {restore_dir / 'receipt.json'}")
-    holder = orphaned_lock_holder(cfg.home, sys_)
-    if holder is not None:
+    marker = _read_json(cfg.state_dir / "active.json")
+    if marker is not None and _alive(sys_, marker.get("pid"), marker.get("pid_start")):
+        return refuse(f"a self-update run (pid {marker.get('pid')}) is active; let it finish "
+                      "or stop it first")
+    # Hold the pool transition lock across the swap, so no install, pool on
+    # or self-update transition runs while the launcher changes under it.
+    lock = pool_transition_lock(cfg.home)
+    if orphaned_lock_holder(cfg.home, sys_) is not None:
         repaired = installed_tartci(cfg, sys_, "pool", "repair-lock")
-        print(f"self-update: restore-snapshot: lock of dead pid {holder} "
+        print("self-update: restore-snapshot: orphaned pool transition lock "
               + ("repaired" if repaired.rc == 0 else f"not repaired: {repaired.text[:200]}"))
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        return refuse(f"pool transition busy ({lock} is held)")
+    (lock / "pid").write_text(f"{os.getpid()}\n")
+    try:
+        result = _restore_snapshot_locked(cfg, sys_, helper, live, snap, snapshot_pin, verifier,
+                                          refuse)
+    finally:
+        if (lock / "pid").is_file() and (lock / "pid").read_text().strip() == str(os.getpid()):
+            (lock / "pid").unlink()
+            lock.rmdir()
+    if not isinstance(result, dict):
+        return result
+    record, restore_dir = result["record"], result["dir"]
+    previous = record["previous"]
+    # pool on serves what is on disk. Only when the receipt and the profile
+    # are the restored generation's does that match the restored launcher;
+    # else (m5studio: the failed generation's plists and profile stayed)
+    # reinstall that generation instead.
+    receipt_commit = ((_read_json(cfg.install_receipt) or {}).get("support") or {}).get("source_commit")
+    try:
+        profile_matches = cfg.installed_profile.read_bytes() == (snap / "profile.toml").read_bytes()
+    except OSError:
+        profile_matches = False
+    if receipt_commit != previous or not profile_matches:
+        why = (f"the install receipt names {str(receipt_commit)[:12]}, not {str(previous)[:12]}"
+               if receipt_commit != previous else
+               "the installed profile is not the snapshot's profile")
+        record["pool_on"] = {"skipped": why}
+        _write_json(restore_dir / "receipt.json", record)
+        print(f"self-update: restore-snapshot: the launcher is restored; pool on NOT run: {why}\n"
+              "  next: `tartci fleet-macos self-update --apply --reinstall-current` reinstalls the "
+              "restored generation (its plists, profile and receipt), then turns the pool on",
+              file=sys.stderr)
+        return EXIT_FAILED
     on = installed_tartci(cfg, sys_, "pool", "on", "--restore-receipt")
     record["pool_on"] = {"rc": on.rc, "text": on.text[:500]}
     _write_json(restore_dir / "receipt.json", record)
@@ -7127,6 +7144,50 @@ def restore_snapshot(cfg: Config, sys_: System, snapshot: Path | None, *,
         return EXIT_FAILED
     print("self-update: restore-snapshot: pool on")
     return 0
+
+
+def _restore_snapshot_locked(cfg: Config, sys_: System, helper: dict, live: Path, snap: Path,
+                             snapshot_pin: str, verifier, refuse):
+    """The copy, verify and swap of restore_snapshot, under the transition lock."""
+    import launcher_swap  # noqa: PLC0415 - sibling module
+    previous = (_read_json(snap / "snapshot.json") or {}).get("previous")
+    stamp = dt.datetime.fromtimestamp(sys_.now(), dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    restore_dir = cfg.state_dir / "restore" / stamp
+    restore_dir.mkdir(parents=True, exist_ok=False)
+    candidate = live.parent / f".TartCILauncher.app.restore-{stamp}"
+    copied = sys_.run(["/usr/bin/ditto", "--noqtn", str(snap / "TartCILauncher.app"), str(candidate)])
+    if copied.rc != 0:
+        return refuse(f"cannot copy the snapshot launcher: {copied.text[:300]}")
+    # Verify the bytes that go live, not only the snapshot they came from.
+    error = verifier(cfg, sys_, helper, candidate, snap / "profile.toml", snapshot_pin)
+    if error:
+        launcher_swap.remove_tree(candidate)
+        return refuse(f"the copied launcher does not verify: {error}")
+    # Admission again, right before the swap: it was read before the copy.
+    if not _pool_admission_closed(cfg.home):
+        launcher_swap.remove_tree(candidate)
+        return refuse("admission opened while restoring; run `tartci pool off` first")
+    aside = restore_dir / "TartCILauncher.broken.app"
+    try:
+        swapped = launcher_swap.swap(live, candidate, aside)
+    except (OSError, SystemExit) as exc:
+        launcher_swap.restore(live, aside, restore_dir / "TartCILauncher.failed.app",
+                              _exists_path(aside) or launcher_swap.bundle_valid(live), candidate)
+        return refuse(f"could not put the snapshot launcher in place: {exc}")
+    record = {
+        "schema": "tartci.restore-snapshot/v1", "at": _iso(sys_.now()), "snapshot": str(snap),
+        "previous": previous, "live": str(live),
+        "broken_moved_to": str(aside) if swapped["had_previous"] else None,
+        "pin": snapshot_pin, "team_id": helper.get("team_id"), "mode": swapped["mode"],
+    }
+    _write_json(restore_dir / "receipt.json", record)
+    print(f"self-update: restore-snapshot: {live} restored from {snap} "
+          f"(generation {str(previous)[:12]}); receipt {restore_dir / 'receipt.json'}")
+    return {"record": record, "dir": restore_dir}
+
+
+def _exists_path(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
 
 
 def main(argv: list[str] | None = None) -> int:

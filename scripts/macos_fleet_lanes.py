@@ -1943,6 +1943,11 @@ def installed_managed_names(agents_dir: Path) -> set[str]:
     return {path.name for pattern in MANAGED_PLIST_GLOBS for path in agents_dir.glob(pattern)}
 
 
+def installed_managed_plists(agents_dir: Path) -> list[Path]:
+    """Installed profile-rendered plists, family by family (macOS lanes first)."""
+    return [path for pattern in MANAGED_PLIST_GLOBS for path in sorted(agents_dir.glob(pattern))]
+
+
 def unmanaged_rendered_names(rendered: Iterable[str]) -> list[str]:
     """Rendered plist names no managed family covers (the receipt would refuse them)."""
     return sorted(name for name in rendered
@@ -2195,7 +2200,7 @@ def write_receipt(
     launch_entrypoint = launch_entrypoint.resolve()
     previous_render_python = os.environ.get("TARTCI_RENDER_PYTHON")
     if previous_render_python is None:
-        for installed in sorted(agents_dir.glob("com.danielraffel.tartci.tart-runner-macos-fleet.*.plist")):
+        for installed in installed_managed_plists(agents_dir):
             try:
                 installed_env = plistlib.loads(installed.read_bytes()).get("EnvironmentVariables", {})
             except (OSError, plistlib.InvalidFileException):
@@ -2465,7 +2470,7 @@ def verify_receipt(
     # as unpinned rather than being silently rewritten during verification.
     previous_render_python = os.environ.get("TARTCI_RENDER_PYTHON")
     if previous_render_python is None:
-        for installed in sorted(agents_dir.glob("com.danielraffel.tartci.tart-runner-macos-fleet.*.plist")):
+        for installed in installed_managed_plists(agents_dir):
             try:
                 pinned = plistlib.loads(installed.read_bytes()).get("EnvironmentVariables", {}).get("TARTCI_PYTHON")
             except (OSError, plistlib.InvalidFileException):

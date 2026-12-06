@@ -531,6 +531,7 @@ launcher_target=""
 launcher_candidate=""
 launcher_backup=""
 launcher_had_previous=0
+launcher_swap_candidate=""
 launcher_touched=0
 launcher_unchanged=0
 launcher_layout=""
@@ -578,6 +579,7 @@ rollback() {
     # Contents/MacOS (m5studio, 2026-12-06).
     "$PYTHON_BIN" "$ROOT/scripts/launcher_swap.py" restore --target "$launcher_target" \
       --backup "$launcher_backup" --aside "$backup_dir/TartCILauncher.failed.app" \
+      --candidate "$launcher_swap_candidate" \
       --had-previous "$launcher_had_previous" >&2 \
       || echo "FINDING launcher_restore_failed: rollback could not put the previous launcher back at $launcher_target; it is kept in $backup_dir" >&2
   fi
@@ -641,7 +643,10 @@ cleanup() {
   # because this trap runs under `set -e` the failure aborts cleanup BEFORE the
   # lock release below -- orphaning the pool transition lock and wedging the
   # host on "pool transition busy" until a manual idle-proven repair.
-  if [ -n "$launcher_candidate" ] && [ -e "$launcher_candidate" ]; then
+  # Once a swap was attempted, the candidate path may hold the PREVIOUS
+  # bundle (a swap that died after its exchange); rollback's restore owns it
+  # then and removes it only when it is the new one.
+  if [ "$launcher_touched" != 1 ] && [ -n "$launcher_candidate" ] && [ -e "$launcher_candidate" ]; then
     chmod -R u+w -- "$launcher_candidate" 2>/dev/null || true
     rm -rf -- "$launcher_candidate" || true
   fi
@@ -1154,6 +1159,7 @@ elif [ -n "$launcher_target" ]; then
   fi
   launcher_backup="$backup_dir/TartCILauncher.previous.app"
   launcher_touched=1
+  launcher_swap_candidate="$launcher_candidate"
   durable_tree "$launcher_candidate"
   # One exchange: the launcher path always names a whole bundle, and the
   # previous one is kept in the backup for rollback() (scripts/launcher_swap.py).

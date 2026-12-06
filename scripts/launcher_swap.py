@@ -77,6 +77,12 @@ def _fault(step: str) -> None:
         raise OSError(f"injected fault at {step}")
 
 
+def _die(step: str) -> None:
+    """Test hook: die like a SIGKILL at a named step (only under TARTCI_TESTING=1)."""
+    if os.environ.get("TARTCI_TESTING") == "1" and os.environ.get("TARTCI_LAUNCHER_SWAP_DIE") == step:
+        os._exit(137)
+
+
 def bundle_valid(path: Path) -> bool:
     """A bundle the launcher path may name: an app directory with an executable."""
     macos = path / "Contents" / "MacOS"
@@ -107,12 +113,31 @@ def remove_tree(path: Path) -> bool:
     return not _exists(path)
 
 
+def _journal(backup: Path) -> Path:
+    return backup.with_name(backup.name + ".swap-journal")
+
+
+def _identity(path: Path) -> list[int] | None:
+    try:
+        info = os.lstat(str(path))
+    except OSError:
+        return None
+    return [info.st_dev, info.st_ino]
+
+
 def swap(target: Path, candidate: Path, backup: Path) -> dict:
     if not bundle_valid(candidate):
         raise SystemExit(f"launcher swap refused: the candidate is not a valid bundle: {candidate}")
     if _exists(backup):
         raise SystemExit(f"launcher swap refused: the backup path already exists: {backup}")
     backup.parent.mkdir(parents=True, exist_ok=True)
+    # Which directory is the NEW bundle, by inode, kept beside the backup for
+    # the install's lifetime: if this process dies after the exchange,
+    # `restore --candidate` can tell that the candidate path holds the
+    # previous bundle and must be exchanged back, not deleted.
+    journal = _journal(backup)
+    journal.write_text(json.dumps({"new": _identity(candidate)}))
+    _fsync_dir(journal.parent)
     if not _exists(target):
         _fault("install")
         os.rename(str(candidate), str(target))
@@ -121,6 +146,7 @@ def swap(target: Path, candidate: Path, backup: Path) -> dict:
     if _exchange(candidate, target):
         # The candidate path now holds the previous bundle.
         _fsync_dir(target.parent)
+        _die("after-exchange")
         try:
             _fault("after-exchange")
             os.rename(str(candidate), str(backup))
@@ -135,6 +161,7 @@ def swap(target: Path, candidate: Path, backup: Path) -> dict:
     os.rename(str(target), str(backup))
     _fsync_dir(target.parent)
     _fsync_dir(backup.parent)
+    _die("after-backup")
     try:
         _fault("install")
         os.rename(str(candidate), str(target))
@@ -146,27 +173,72 @@ def swap(target: Path, candidate: Path, backup: Path) -> dict:
     return {"ok": True, "had_previous": True, "mode": "rename"}
 
 
-def restore(target: Path, backup: Path, aside: Path, had_previous: bool) -> dict:
-    """Put the previous bundle back; never delete the live path in place."""
-    result = {"ok": True, "restored": False, "removed_failed": True, "aside": None}
-    if _exists(backup):
+def _put_back(target: Path, previous: Path, aside: Path) -> None:
+    """Make `previous` the live bundle and move what was live to `aside`.
+
+    One exchange where available, so the live path is never empty; else
+    two renames.
+    """
+    if _exists(target) and _exchange(previous, target):
+        _fsync_dir(target.parent)
+        _die("restore-mid")
+        os.rename(str(previous), str(aside))
+    else:
         if _exists(target):
             os.rename(str(target), str(aside))
-            result["aside"] = str(aside)
+        _die("restore-mid")
         _fault("restore")
-        os.rename(str(backup), str(target))
-        _fsync_dir(target.parent)
+        os.rename(str(previous), str(target))
+    _fsync_dir(target.parent)
+    _fsync_dir(aside.parent)
+
+
+def restore(target: Path, backup: Path, aside: Path, had_previous: bool,
+            candidate: Path | None = None) -> dict:
+    """Put the previous bundle back; never delete the live path in place.
+
+    `candidate` is the path the new bundle was swapped from. It is removed
+    only when it is known to hold the NEW bundle; a swap that died after its
+    exchange leaves the PREVIOUS bundle there, and that is exchanged back.
+    """
+    result = {"ok": True, "restored": False, "removed_failed": True, "aside": None}
+    journal = _journal(backup)
+    new_identity = None
+    if journal.is_file():
+        try:
+            new_identity = json.loads(journal.read_text()).get("new")
+        except (OSError, ValueError):
+            new_identity = None
+    candidate_is_new = (candidate is not None and _exists(candidate)
+                        and (not journal.exists() or _identity(candidate) == new_identity))
+    candidate_is_previous = (candidate is not None and _exists(candidate) and journal.exists()
+                             and new_identity is not None
+                             and _identity(target) == new_identity
+                             and _identity(candidate) != new_identity)
+    if _exists(backup):
+        _put_back(target, backup, aside)
         result["restored"] = True
-    elif not had_previous and _exists(target):
+        result["aside"] = str(aside)
+    elif candidate_is_previous:
+        # The swap died after its exchange: the live path is the new bundle
+        # and the candidate path holds the previous one.
+        _put_back(target, candidate, aside)
+        result["restored"] = True
+        result["aside"] = str(aside)
+    elif not had_previous and _exists(target) and _identity(target) == new_identity:
         # A first install: there is nothing to restore, so retire the new one.
         os.rename(str(target), str(aside))
         _fsync_dir(target.parent)
         result["aside"] = str(aside)
     # Else the swap never happened and the live bundle is still the previous one.
-    if result["aside"]:
+    if result["aside"] and _exists(Path(result["aside"])):
         result["removed_failed"] = remove_tree(Path(result["aside"]))
+    if candidate_is_new and _exists(candidate):
+        remove_tree(candidate)
     if had_previous and not bundle_valid(target):
         result["ok"] = False
+    if result["ok"]:
+        journal.unlink(missing_ok=True)
     return result
 
 
@@ -182,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
     restore_cmd.add_argument("--backup", type=Path, required=True)
     restore_cmd.add_argument("--aside", type=Path, required=True)
     restore_cmd.add_argument("--had-previous", choices=("0", "1"), required=True)
+    restore_cmd.add_argument("--candidate", type=Path)
     valid_cmd = sub.add_parser("valid")
     valid_cmd.add_argument("path", type=Path)
     args = parser.parse_args(argv)
@@ -190,7 +263,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "restore":
         try:
-            value = restore(args.target, args.backup, args.aside, args.had_previous == "1")
+            value = restore(args.target, args.backup, args.aside, args.had_previous == "1",
+                            args.candidate)
         except OSError as exc:
             print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
             return 1

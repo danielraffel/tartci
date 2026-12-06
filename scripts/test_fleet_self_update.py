@@ -8438,7 +8438,9 @@ class RestoreSnapshotTests(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
         self.home = make_home(Path(self.td.name), sealed=True)
-        os.environ["TARTCI_HOME"] = str(self.home / ".tartci")
+        env = mock.patch.dict(os.environ, {"TARTCI_HOME": str(self.home / ".tartci")})
+        env.start()
+        self.addCleanup(env.stop)
         self.cfg = su.Config(home=self.home, poll_seconds=45, wait_seconds=600)
         config = self.home / ".config/tartci"
         self.pin = config / "m3-launcher-approved.sha256"
@@ -8458,7 +8460,10 @@ class RestoreSnapshotTests(unittest.TestCase):
         (app / "Contents/Resources").mkdir(parents=True)
         (app / "Contents/Resources/bundle.json").write_text(json.dumps({"source_commit": INSTALLED}))
         (self.snap / "approved.sha256").write_text(self.PIN + "\n")
-        (self.snap / "profile.toml").write_text("")
+        # The on-disk generation is the snapshot's: its receipt and profile.
+        (self.snap / "profile.toml").write_bytes((config / "macos-fleet-profile.toml").read_bytes())
+        (config / "macos-fleet-install.json").write_text(
+            json.dumps({"support": {"source_commit": INSTALLED}}))
         (self.snap / "snapshot.json").write_text(json.dumps({"previous": INSTALLED}))
         helper = {"path": str(self.live), "approval_sha256_path": str(self.pin),
                   "team_id": "95CX6P84C4", "identifier": "com.danielraffel.tartci.launcher"}
@@ -8527,6 +8532,58 @@ class RestoreSnapshotTests(unittest.TestCase):
     def test_refuses_a_path_that_is_not_a_snapshot(self) -> None:
         (self.snap / "approved.sha256").unlink()
         self.assertEqual(self.restore(snapshot=self.snap), su.EXIT_REFUSED)
+
+    def test_pool_on_is_not_run_when_the_disk_is_another_generation(self) -> None:
+        # Fable on tartci#1566 / m5studio: the failed generation's plists and
+        # profile stayed on disk; pool on would serve them with the old launcher.
+        for change in ("receipt", "profile"):
+            with self.subTest(change=change):
+                self.setUp()
+                config = self.home / ".config/tartci"
+                if change == "receipt":
+                    (config / "macos-fleet-install.json").write_text(
+                        json.dumps({"support": {"source_commit": "2" * 40}}))
+                else:
+                    (config / "macos-fleet-profile.toml").write_text(
+                        (config / "macos-fleet-profile.toml").read_text() + "\n# newer\n")
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertEqual(self.restore(), su.EXIT_FAILED)
+                self.assertIn("pool on NOT run", stderr.getvalue())
+                self.assertIn("--reinstall-current", stderr.getvalue())
+                self.assertNotIn([str(self.cfg.shim), "pool", "on", "--restore-receipt"],
+                                 self.sys.calls)
+                self.assertTrue((self.live / "Contents/MacOS/tartci-launcher").is_file())
+
+    def test_refuses_while_a_self_update_run_is_active(self) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / "active.json").write_text(json.dumps(
+            {"pid": 4242, "pid_start": "Sun Dec  6 01:45:58 2026"}))
+        self.sys.process_start = lambda pid: "Sun Dec  6 01:45:58 2026" if pid == 4242 else None
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+
+    def test_refuses_while_the_transition_lock_is_live(self) -> None:
+        lock = self.home / ".config/tartci/pool-transition.lock"
+        lock.mkdir()
+        (lock / "pid").write_text("4242\n")
+        self.sys.process_start = lambda pid: "alive" if pid == 4242 else None
+        self.assertEqual(self.restore(), su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+        self.assertEqual((lock / "pid").read_text(), "4242\n")
+
+    def test_admission_is_read_again_right_before_the_swap(self) -> None:
+        pool_state = self.home / ".config/tartci/pool-state"
+
+        def opens_admission(cfg, sys_, helper, app, profile, pin):
+            if app.name.startswith(".TartCILauncher.app.restore"):
+                pool_state.write_text("on\n")  # someone ran pool on meanwhile
+            return None
+        rc = su.restore_snapshot(self.cfg, self.sys, None, verifier=opens_admission)
+        self.assertEqual(rc, su.EXIT_REFUSED)
+        self.assertFalse((self.live / "Contents/MacOS").exists())
+        self.assertEqual([], list(self.live.parent.glob(".TartCILauncher.app.restore-*")))
+        self.assertFalse((self.home / ".config/tartci/pool-transition.lock").exists())
 
     def test_pool_on_refusal_names_the_next_command(self) -> None:
         self.sys.on_rc = 7
