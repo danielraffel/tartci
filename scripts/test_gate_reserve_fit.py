@@ -389,9 +389,9 @@ class UnreachableConcurrencyTests(unittest.TestCase):
              "vm_cores=8 demand=16 budget=12"])
 
     @requires_tomllib
-    def test_m3_vellum_lanes_fit_the_non_gate_budget_together(self) -> None:
-        # unreachable_concurrency checks each lane alone, so m3's two
-        # one-supervisor Vellum lanes must also fit when summed.
+    def test_m3_vellum_lanes_leave_one_slot_for_pulp(self) -> None:
+        # Each lane fits alone, but two 7-core Vellum guests exceed m3's
+        # 12-core non-gate budget. Lease-fit therefore admits at most one.
         host = self.host("m3")
 
         def summed(data: dict) -> dict:
@@ -409,15 +409,16 @@ class UnreachableConcurrencyTests(unittest.TestCase):
                      if lane.get("repo") == "Generous-Corp/vellum")
         self.assertEqual(ids, ["vellum-gate", "vellum-gate-pr"])
         total = summed(data)
-        self.assertEqual(total["cores"], 8)
-        self.assertLessEqual(total["cores"], host["non_gate_capacity_cores"])
+        self.assertEqual(total["cores"], 14)
+        self.assertGreater(total["cores"], host["non_gate_capacity_cores"])
         self.assertLessEqual(total["memory"], host["non_gate_capacity_mem_mb"])
-        # Control: 8-core guests on both lanes pass the per-lane check but not the sum.
+        # Control: restoring 4-core guests removes the slot floor.
         for lane in data["lane"]:
             if lane["id"] in ids:
-                lane["vm_cores"] = 8
+                lane["vm_cores"] = 4
         self.assertEqual(grf.unreachable_concurrency(data, host), [])
-        self.assertGreater(summed(data)["cores"], host["non_gate_capacity_cores"])
+        self.assertEqual(summed(data)["cores"], 8)
+        self.assertLessEqual(summed(data)["cores"], host["non_gate_capacity_cores"])
 
     @requires_tomllib
     def test_slot_lending_raises_the_budget_to_the_lease_capacity(self) -> None:
