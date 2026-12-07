@@ -316,7 +316,7 @@ supervisors = 1
 # is about 20 min away or more. Rollback: set back to 600 and re-render.
 min_queued_age_seconds = 1200
 # Vellum's merge-group sterile job appears only when its GPU job ends, long
-# after the run was created, so the scan reads the newest 2 merge_group runs'
+# after the run was created, so the scan reads the oldest 2 merge_group runs'
 # jobs on every refresh (queue_scan.py --merge-group-quota). Pulp keeps the
 # default 0. Rollback: delete this line and re-render.
 queue_merge_group_quota = 2

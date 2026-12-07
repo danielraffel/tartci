@@ -330,20 +330,27 @@ class StarvationTests(Base):
                 self.assertEqual(a["decision"], "defer")
                 self.assertEqual(a["winner"]["lane"], "b-lane")
 
-    def test_a_pull_request_past_the_promotion_bound_ranks_as_merge_group(self) -> None:
+    def test_a_pull_request_past_the_promotion_bound_ranks_behind_merge_group_only(self) -> None:
+        # Promoted, an old PR job passes every unpromoted lower-class job but
+        # not a waiting merge-group job: that job gates the whole merge queue.
         self.decide("old-pr", event_class="pull_request", queued_ago=3000, free=0)
         fresh_mg = self.decide("fresh-mg", event_class="merge_group", queued_ago=10,
                                extra=("--promote-after-secs", "2700"))
-        self.assertEqual(fresh_mg["decision"], "defer")
-        self.assertEqual(fresh_mg["winner"]["lane"], "old-pr")
-        self.assertEqual(fresh_mg["winner"]["effective_rank"], 0)
-        # Below the bound the merge-group job wins.
+        self.assertEqual(fresh_mg["decision"], "claim")
+        old_pr = self.decide("old-pr", event_class="pull_request", queued_ago=3000,
+                             extra=("--promote-after-secs", "2700"))
+        self.assertEqual(old_pr["decision"], "defer")
+        self.assertEqual(old_pr["winner"]["lane"], "fresh-mg")
+        self.assertEqual(old_pr["self"]["effective_rank"], slot_priority.PROMOTED_RANK)
+        self.assertLess(slot_priority.CLASS_RANK["merge_group"], slot_priority.PROMOTED_RANK)
+        self.assertLess(slot_priority.PROMOTED_RANK, slot_priority.CLASS_RANK["other"])
+        # The promoted job still passes younger PR and `other` jobs.
         self.decide("young-pr", event_class="pull_request", queued_ago=600, free=0)
-        mg = self.decide("mg2", event_class="merge_group", queued_ago=10,
-                         extra=("--promote-after-secs", "2700"))
-        ahead = [row["lane"] for row in mg["ahead"]]
-        self.assertEqual(ahead[0], "old-pr")
-        self.assertNotIn("young-pr", ahead)
+        self.decide("push", event_class="other", queued_ago=600, free=0)
+        probe = self.decide("probe", event_class="pull_request", queued_ago=1, free=4,
+                            extra=("--promote-after-secs", "2700"))
+        ahead = [row["lane"] for row in probe["ahead"]]
+        self.assertEqual(ahead[:3], ["fresh-mg", "old-pr", "push"])
 
     def test_rank_key_is_a_strict_total_order(self) -> None:
         now = 1_000_000.0
@@ -364,10 +371,11 @@ class AgeFloorTests(Base):
         for row in intents:
             row["waiting_since"] = ago(3600)
         (self.store / "slot-intents.json").write_text(json.dumps(intents))
-        mg = self.decide("fresh-mg", event_class="merge_group", queued_ago=10,
-                         extra=("--promote-after-secs", "2700"))
-        self.assertEqual(mg["decision"], "defer")
-        self.assertEqual(mg["winner"]["lane"], "starved-pr")
+        young = self.decide("young-pr", event_class="pull_request", queued_ago=600,
+                            extra=("--promote-after-secs", "2700"))
+        self.assertEqual(young["decision"], "defer")
+        self.assertEqual(young["winner"]["lane"], "starved-pr")
+        self.assertEqual(young["winner"]["effective_rank"], slot_priority.PROMOTED_RANK)
 
 
 class LeaseWaiterInterplayTests(Base):
