@@ -54,6 +54,11 @@ class GitHubApiError(RuntimeError):
         self.returncode = returncode
 
 
+# Discovery-state key: merge_group run id -> when its last job read showed no
+# queued or running job (queue_scan.QueueScanner._merge_group_order).
+MERGE_GROUP_IDLE_KEY = "merge_group_idle"
+
+
 def _created_key(run: dict[str, Any]) -> str:
     return str(run.get("created_at") or "")
 
@@ -454,6 +459,57 @@ class QueueScanner:
         # forced post-serve scan); 0 when absent.
         return max(0, int(getattr(self.args, "priority_run", 0) or 0))
 
+    def _merge_group_order(
+        self,
+        newest: list[dict[str, Any]],
+        served: list[dict[str, Any]],
+        state: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """merge_group runs for the quota, oldest (the queue head) first.
+
+        Oldest-first would let a run GitHub never retired hold a quota slot on
+        every refresh, so a run older than --oldest-reserve-max-age is left to
+        the rotation, and a run whose last job read showed no queued or
+        running job goes after every other group: it takes a quota slot only
+        when one is spare, and the rotation (or that spare slot) re-reads it,
+        so a group that comes back to life is not lost for good.
+        """
+        now = int(getattr(self, "now", 0) or 0)
+        max_age = int(getattr(self.args, "oldest_reserve_max_age", 0) or 0)
+        idle_raw = state.get(MERGE_GROUP_IDLE_KEY)
+        idle = idle_raw if isinstance(idle_raw, dict) else {}
+        groups = [
+            run for run in sorted(newest, key=_created_key)
+            if run.get("event") == "merge_group" and run not in served
+            and not (now and max_age and _age_seconds(_created_key(run), now) > max_age)
+        ]
+        return (
+            [run for run in groups if str(int(run["id"])) not in idle]
+            + [run for run in groups if str(int(run["id"])) in idle]
+        )
+
+    def _note_merge_group_jobs(
+        self, state: dict[str, Any], run: dict[str, Any], jobs: list[Any]
+    ) -> None:
+        """Record whether a merge_group run's last job read had live work."""
+        if run.get("event") != "merge_group":
+            return
+        idle_raw = state.get(MERGE_GROUP_IDLE_KEY)
+        idle = dict(idle_raw) if isinstance(idle_raw, dict) else {}
+        live = any(
+            isinstance(job, dict) and str(job.get("status", "")).lower() != "completed"
+            for job in jobs
+        )
+        key = str(int(run["id"]))
+        if live:
+            idle.pop(key, None)
+        else:
+            idle[key] = int(getattr(self, "now", 0) or 0)
+        cap = int(getattr(self.args, "page_offset_cap", 64) or 64)
+        if len(idle) > cap:
+            idle = dict(sorted(idle.items(), key=lambda item: item[1])[-cap:])
+        state[MERGE_GROUP_IDLE_KEY] = idle
+
     def _oldest_reservable(self, backlog: list[dict[str, Any]]) -> dict[str, Any] | None:
         now = int(getattr(self, "now", 0) or 0)
         max_age = int(getattr(self.args, "oldest_reserve_max_age", 0) or 0)
@@ -489,7 +545,11 @@ class QueueScanner:
         # A merge-queue run is the work the whole queue waits on, and its second
         # job (a dependent job queued when the first ends) appears long after the
         # run was created, when newer PR runs already outrank it by age. Fetch
-        # the newest merge_group runs on every refresh, outside the rotation.
+        # the oldest merge_group runs on every refresh, outside the rotation:
+        # live groups were created in queue order, and the oldest is the head
+        # that gates every group behind it. Taking the newest dropped the head
+        # once three groups were live (Vellum #1022 on 2026-12-06, whose
+        # sterile-consumer job sat queued for an hour outside the quota).
         # They are paid for from the same job-fetch cap (the API-call budget is
         # unchanged) and always leave one slot for the rotation.
         # Every refresh keeps at least one rotating slot, so a busy merge queue
@@ -510,10 +570,7 @@ class QueueScanner:
             max(0, self.args.max_job_fetches - max(self.args.newest_quota, len(served))
                 - reservation - 1),
         )
-        priority = served + [
-            run for run in newest
-            if run.get("event") == "merge_group" and run not in served
-        ][:merge_quota]
+        priority = served + self._merge_group_order(newest, served, state)[:merge_quota]
         priority_ids = {int(run["id"]) for run in priority}
         latency = priority + [
             run for run in newest if int(run["id"]) not in priority_ids
@@ -698,6 +755,14 @@ class QueueScanner:
                 if not isinstance(jobs, list):
                     raise ValueError(f"jobs is not a list for run {run_id}")
                 discovered.append({**run, "_jobs": jobs})
+                self._note_merge_group_jobs(discovery, run, jobs)
+            # Forget idle records of runs that are no longer listed.
+            idle_raw = discovery.get(MERGE_GROUP_IDLE_KEY)
+            if isinstance(idle_raw, dict):
+                listed = {str(int(run["id"])) for run in runs}
+                discovery[MERGE_GROUP_IDLE_KEY] = {
+                    key: at for key, at in idle_raw.items() if key in listed
+                }
 
             discovery["fetched_at"] = int(time.time())
             discovery["runs"] = discovered
@@ -743,7 +808,10 @@ class QueueScanner:
 
         last_backlog_id: int | None = None
         matches = 0
-        detail = DemandDetail(short_jobs=parse_short_jobs(getattr(self.args, "short_jobs", "")))
+        detail = DemandDetail(
+            short_jobs=parse_short_jobs(getattr(self.args, "short_jobs", "")),
+            group_age_max_secs=int(getattr(self.args, "oldest_reserve_max_age", 0) or 0),
+        )
         matched_job_ids: set[int] = set()
         backlog_id_set = set(backlog_ids)
         for run in candidates:
@@ -941,7 +1009,7 @@ def parse_args() -> argparse.Namespace:
         "--merge-group-quota",
         type=int,
         default=int(os.environ.get("TARTCI_QUEUE_MERGE_GROUP_QUOTA", "0")),
-        help="newest merge_group runs whose jobs are read on every refresh, taken "
+        help="oldest merge_group runs whose jobs are read on every refresh, taken "
         "from --max-job-fetches (0, the default, keeps the newest-then-rotation order)",
     )
     parser.add_argument(

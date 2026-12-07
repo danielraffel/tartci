@@ -153,14 +153,15 @@ class ServedRunFirstTests(unittest.TestCase):
         self.assertEqual(ids[0], SERVED)
         self.assertLessEqual(len(ids), 5)
         self.assertEqual(len(ids), len(set(ids)))
-        # The merge-group quota keeps its slot: the newest merge_group run.
-        self.assertIn(1, ids)
+        # The merge-group quota keeps its slot: the oldest merge_group run
+        # (the queue head).
+        self.assertIn(3, ids)
         # And the served run's slot came out of the newest quota: the
-        # quota's merge-group run, one newest run, the reserved oldest run
-        # (107) and one rotating pick.
+        # quota's merge-group run (the oldest, 3), one newest run (1), the
+        # reserved oldest run (107) and one rotating pick.
         state: dict[str, Any] = {}
         ids = [int(run["id"]) for run in scanner._candidate_runs(runs, state)[0]]
-        self.assertEqual(ids, [SERVED, 1, 2, 107, 106])
+        self.assertEqual(ids, [SERVED, 3, 1, 107, 106])
         self.assertIn("107", state["oldest_reserved_at"])
 
 
@@ -219,8 +220,9 @@ class ServedRunPropertyTests(unittest.TestCase):
                 self.assertLessEqual(len(ids), cap)
                 self.assertEqual(len(ids), len(set(ids)))
                 self.assertEqual(ids[0], served)
-                newest = sorted(runs, key=lambda r: r["created_at"], reverse=True)
-                quota_runs = [int(r["id"]) for r in newest if r["event"] == "merge_group"]
+                # Merge-group runs are read oldest first (queue order).
+                oldest_first = sorted(runs, key=lambda r: r["created_at"])
+                quota_runs = [int(r["id"]) for r in oldest_first if r["event"] == "merge_group"]
                 bound = max(0, cap - newest_quota - (1 if base_state.get("oldest_reserved_at") else 0) - 1)
                 for run_id in quota_runs[:min(rng_quota, bound)]:
                     self.assertIn(run_id, ids)
