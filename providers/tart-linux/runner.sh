@@ -646,7 +646,6 @@ if tartci_linux_guest_softnet; then
   softnet_problem="$(tartci_linux_softnet_preflight)" \
     || die "Softnet cannot run as root for this lane: $softnet_problem"
 fi
-linux_heartbeat waiting || die "failed to write Linux supervisor heartbeat"
 # The supervisor's public key: golden checks require it to be the guest's
 # only authorized key.
 SUPERVISOR_KEY_BLOB=""
@@ -657,6 +656,9 @@ if [ -n "${TARTCI_LINUX_GOLDEN_CHECKS:-}" ]; then
 fi
 
 if [ "$LOOP" = 1 ]; then
+  # Only a loop supervisor owns a persistent heartbeat. One-shot and smoke runs
+  # never write one, so an exit cannot leave a dead entry for readiness to read.
+  linux_heartbeat waiting || die "failed to write Linux supervisor heartbeat"
   note "ephemeral Linux runner LOOP (Ctrl-C to stop); golden=$GOLDEN labels=$LABELS assignmentTimeout=${IDLE_TIMEOUT}s buildParallel=${BUILD_PARALLEL_LEVEL} maxQueuedAge=${MAX_QUEUED_AGE_SECONDS}s queueMatchLabels=$QUEUE_MATCH_LABELS host_vitals_yield=${TARTCI_HOST_VITALS_YIELD:-<off>}"
   # Scan-blindness self-heal: `queued_work` prints ERR when the gh queue scan fails; treating
   # that as 0 silently idles the supervisor while jobs pile up. Count consecutive blind polls
