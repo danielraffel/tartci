@@ -58,6 +58,8 @@
 #   tartci windows run         # boot the Windows QEMU VM (provider script)
 #   tartci pool <on|drain|off|status> # durable host admission and participation
 #   tartci host mode [auto|home|away] # away: every lane takes only jobs that already waited
+#   tartci host quiet on --until <ISO|duration> --reason "text"
+#   tartci host quiet off|status [--json]
 #   tartci pool status --usage [--range 24h] [--json] # slot occupancy, idle-with-demand, discards
 #   tartci held <list|inspect NAME|stop NAME|delete NAME|expire>  # failed gate VMs kept for debugging ([debug_hold])
 #                              # --plan: print the transition, write nothing;
@@ -378,7 +380,12 @@ cmd_status() {
 # participation, `away` makes every lane overflow-only (jobs queued at least the
 # overflow age, default 1200 s), `auto` (the default) is what the profile says.
 cmd_host() {
-  local usage="usage: tartci host mode [auto|home|away]   (away: laptops, or [host] mobile = true or overflow = true)"
+  local usage="usage: tartci host mode [auto|home|away] | quiet on --until <ISO|duration> --reason \"text\" | quiet off | quiet status [--json]"
+  if [ "${1:-}" = quiet ]; then
+    shift
+    tartci_verified_python_run "$HERE/scripts/host_quiet.py" "$@"
+    return $?
+  fi
   [ "${1:-}" = mode ] || { echo "$usage" >&2; return 2; }
   shift
   local file="${TARTCI_HOST_MODE_FILE:-$HOME/.tartci/state/host-mode}" value

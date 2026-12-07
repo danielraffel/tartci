@@ -4998,6 +4998,13 @@ it as serving.
 Each lane logs `host_mode mode=...` when it sees a change. The runner breaker
 below applies in every mode.
 
+**Quiet window for a measurement.** `tartci host quiet on --until 45m
+--reason "audio measurement"` atomically refuses new background and interactive
+agent leases at the TartCI lease broker. Gate leases and already-granted leases
+continue. The measurement command may opt in with `leased-build --quiet-exempt`.
+Check or end the window with `tartci host quiet status --json` and `tartci host
+quiet off`. The state expires at its deadline.
+
 **Overflow mode: take only work that has already waited.** Add one line under
 `[host]` in the host's fleet profile and re-install the profile:
 

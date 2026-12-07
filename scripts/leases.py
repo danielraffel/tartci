@@ -19,6 +19,7 @@ from typing import Any, Iterator
 import external_only_policy
 import fair_share
 import host_profile
+import host_quiet
 import lease_cli
 from lease_disk import (
     disk_capacity,
@@ -1862,6 +1863,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     with locked_store(store_dir):
         records = load_records(store_dir)
         active, reaped, problems = reclaim(records, int(args.stale_secs), store_dir=store_dir)
+        quiet = host_quiet.read()
         # The free-space probe is deliberately inside the same host-state lock
         # as reservation accounting and record commit. Moving it above this
         # boundary recreates the race this axis exists to close.
@@ -1967,8 +1969,32 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 active=active, waiters=fair_live,
                 vm_slot_cap=int(getattr(args, "vm_slot_cap", 0) or 0),
             )
-        current_usage = usage(active, cfg)
         build_class = getattr(args, "build_class", None)
+        if (
+            quiet is not None
+            and not getattr(args, "quiet_exempt", False)
+            and priority < cfg["gate_priority"]
+            and build_class in ("background", "interactive", "check")
+        ):
+            until = quiet["until"]
+            reason_text = quiet["reason"]
+            write_records(store_dir, active)
+            settle_waiter(
+                store_dir, cfg, str(getattr(args, "waiter_id", "") or ""), granted=False
+            )
+            return {
+                "ok": False,
+                "reason": "quiet_window",
+                "quiet_until": until,
+                "quiet_reason": reason_text,
+                "message": f"host is in a quiet window until {until} ({reason_text}); retry after {until}",
+                "requested_cores": lease_size,
+                "priority": priority,
+                "priority_class": priority_class,
+                "reaped": reaped_summary(reaped),
+                "problems": problem_summary(problems),
+            }, 75
+        current_usage = usage(active, cfg)
         if build_class is not None and priority >= cfg["gate_priority"]:
             raise ValueError("--class applies to non-gate build leases only")
         check_mem = None
@@ -2156,6 +2182,8 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                            "qos": cfg["agent_floor_qos"], "requested_cores": requested_full})
         if memory_only:
             record["memory_only"] = True
+        if getattr(args, "quiet_exempt", False):
+            record["quiet_exempt"] = True
         if vm_slot_open and (
                 current_usage["non_gate_used_cores"] + lease_size
                 > max(1, cfg["total"] - cfg["reserved_gate_cores"])):
