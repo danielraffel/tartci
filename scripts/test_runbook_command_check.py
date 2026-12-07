@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Tests for the documentation command and path drift guard."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import runbook_command_check
+
+
+DISPATCHER = """#!/bin/sh
+cmd_doctor() { case \"$1\" in fleet) : ;; esac; }
+case \"${1:-help}\" in
+  doctor) shift; cmd_doctor \"$@\" ;;
+  *) exit 2 ;;
+esac
+"""
+
+
+class RunbookCommandCheckTests(unittest.TestCase):
+    def fixture(self, body: str) -> Path:
+        root = Path(tempfile.mkdtemp(prefix="runbook-check-"))
+        (root / "docs").mkdir()
+        (root / "scripts").mkdir()
+        (root / "providers").mkdir()
+        (root / "tartci").write_text(DISPATCHER)
+        (root / "scripts" / "real.py").write_text("parser.add_argument('--json')\n")
+        (root / "docs" / "fixture.md").write_text(body)
+        (root / "AGENTS.md").write_text("")
+        return root
+
+    def test_current_tree_is_clean(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual([], runbook_command_check.validate(root))
+
+    def test_broken_flag_and_path_are_negative_controls(self) -> None:
+        root = self.fixture(
+            """```sh
+tartci doctor --json
+tartci doctor --renamed-flag
+```
+
+`scripts/does-not-exist.py`
+"""
+        )
+        findings = runbook_command_check.validate(root)
+        messages = "\n".join(str(finding) for finding in findings)
+        self.assertIn("unknown tartci flag '--renamed-flag'", messages)
+        self.assertIn("path does not exist: scripts/does-not-exist.py", messages)
+
+
+if __name__ == "__main__":
+    unittest.main()
