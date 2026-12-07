@@ -1,0 +1,2 @@
+# path:line reason
+scripts/lint.sh:40 The pipeline only probes a shebang while discovering scripts; its output is consumed immediately and has no recovery guard.

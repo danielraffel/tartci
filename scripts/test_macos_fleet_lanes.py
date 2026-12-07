@@ -2071,6 +2071,75 @@ class MacosFleetLaneTests(unittest.TestCase):
                 next(lane for lane in tomllib.loads(CONFIG.read_text())["lane"] if lane["id"] == "vellum-gate")["replaces_launchd_labels"],
             )
 
+    def test_receipt_counts_enabled_linux_lane_plists(self) -> None:
+        # m5studio 2026-12-06: enabling a [[linux_lane]] rendered a linux-fleet
+        # plist that write-receipt did not count as installed, so every install
+        # failed at write-receipt, after the drain and the launcher swap.
+        lane_block = re.search(r"^\[\[linux_lane\]\]\n(?:(?!^\[).*\n)*",
+                               (ROOT / "profiles/m5studio-macos-fleet.toml").read_text(),
+                               re.MULTILINE)
+        self.assertIsNotNone(lane_block)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            agents = root / "agents"
+            agents.mkdir()
+            config = root / "fleet.toml"
+            config.write_text(CONFIG.read_text().replace("/Users/danielraffel", str(home))
+                              + "\n" + lane_block.group(0))
+            render = subprocess.run(
+                [str(ROOT / "tartci"), "fleet-macos", "render", str(config), "--output", str(agents)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(render.returncode, 0, render.stderr)
+            self.assertTrue(list(agents.glob("com.danielraffel.tartci.tart-runner-linux-fleet.*.plist")))
+            receipt = root / "receipt.json"
+            support_root = root / "support"
+            copy_support_cohort(support_root)
+            manifest = support_root / support_manifest.MANIFEST_NAME
+            write_support_manifest(support_root, manifest)
+            launch = support_root / support_manifest.LAUNCH_NAME
+            launch.write_bytes(support_manifest.canonical_wrapper_bytes(support_root))
+            launch.chmod(0o555)
+            launch = launch.resolve()
+            freeze_support_cohort(support_root, manifest)
+            for plist_path in agents.glob("*.plist"):
+                value = plistlib.loads(plist_path.read_bytes())
+                value["ProgramArguments"][1] = str(launch)
+                plist_path.write_bytes(plistlib.dumps(value, sort_keys=False))
+            entrypoint = home / ".local/bin/tartci"
+            support_manifest.write_wrapper(entrypoint, support_root)
+            write = subprocess.run(
+                [str(ROOT / "tartci"), "fleet-macos", "write-receipt", str(config),
+                 "--agents-dir", str(agents), "--output", str(receipt),
+                 "--support-root", str(support_root), "--support-manifest", str(manifest),
+                 "--entrypoint", str(entrypoint),
+                 "--entrypoint-source", str(entrypoint),
+                 "--launch-entrypoint", str(launch),
+                 "--source-authority-commit", "a" * 40],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(write.returncode, 0, write.stderr)
+            self.assertTrue(any("linux-fleet" in name
+                                for name in json.loads(receipt.read_text())["plists"]))
+            verify = subprocess.run(
+                [str(ROOT / "tartci"), "fleet-macos", "verify-installed", str(receipt),
+                 "--config", str(config), "--agents-dir", str(agents),
+                 "--support-root", str(support_root)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+            self.assertEqual([], fleet.unmanaged_rendered_names([p.name for p in agents.glob("*.plist")]))
+            # A missing linux plist is still a mismatch, not ignored.
+            next(agents.glob("com.danielraffel.tartci.tart-runner-linux-fleet.*.plist")).unlink()
+            missing = subprocess.run(
+                [str(ROOT / "tartci"), "fleet-macos", "verify-installed", str(receipt),
+                 "--config", str(config), "--agents-dir", str(agents),
+                 "--support-root", str(support_root)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+
     def test_receipt_verifies_exact_plists_and_rejects_tampering(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

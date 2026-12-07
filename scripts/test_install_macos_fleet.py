@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import testing_support  # noqa: E402
 testing_support.skip_module_without_tomllib()
+import hashlib
 import json
 import os
 import pty
+import re
 import select
 import plistlib
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,10 +37,14 @@ class InstallMacosFleetTests(unittest.TestCase):
         self.uid = os.getuid()
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        self.home = self.root / "home"
+        self.configure_fake_home(self.root)
+        self.prepare_support_source()
+
+    def configure_fake_home(self, root: Path, env: dict[str, str] | None = None) -> None:
+        self.home = root / "home"
         self.agents = self.home / "Library/LaunchAgents"
         self.bin = self.home / ".local/bin"
-        self.fakebin = self.root / "fakebin"
+        self.fakebin = root / "fakebin"
         self.agents.mkdir(parents=True)
         self.bin.mkdir(parents=True)
         self.fakebin.mkdir()
@@ -82,9 +89,9 @@ class InstallMacosFleetTests(unittest.TestCase):
             exit 0
         """))
         ghapp.chmod(0o755)
-        self.calls = self.root / "launchctl.calls"
-        self.launchctl_state = self.root / "launchctl-state.json"
-        self.launchctl_disabled = self.root / "launchctl-disabled.json"
+        self.calls = root / "launchctl.calls"
+        self.launchctl_state = root / "launchctl-state.json"
+        self.launchctl_disabled = root / "launchctl-disabled.json"
         launchctl = self.fakebin / "launchctl"
         launchctl.write_text(textwrap.dedent(f"""\
             #!{sys.executable}
@@ -218,7 +225,7 @@ class InstallMacosFleetTests(unittest.TestCase):
         self.github_app_cache = self.home / ".config/shipyard/ghapp-cache"
         self.github_app_cache.mkdir()
         self.github_app_cache.chmod(0o700)
-        self.config = self.root / "fleet.toml"
+        self.config = root / "fleet.toml"
         self.config.write_text(textwrap.dedent(f"""\
             schema = 1
             name = "test-fleet"
@@ -247,8 +254,8 @@ class InstallMacosFleetTests(unittest.TestCase):
         (state / "pool-state").write_text("off\n")
         self.legacy = self.agents / "com.danielraffel.forge.tart-runner-macos.plist"
         self.legacy.write_text("legacy\n")
-        self.env = os.environ.copy()
-        self.env.update(HOME=str(self.home), PATH=f"{self.fakebin}:{os.environ['PATH']}")
+        self.env = os.environ.copy() if env is None else env.copy()
+        self.env.update(HOME=str(self.home), PATH=f"{self.fakebin}:{self.env['PATH']}")
         # Every installer subprocess gets an explicit repository binding unless
         # a test deliberately removes it. This prevents ambient GH_REPO from
         # hiding the bound-identity path under test.
@@ -264,6 +271,8 @@ class InstallMacosFleetTests(unittest.TestCase):
         inventory.write_text("#!/bin/sh\nprintf '%s\\n' '[]'\n")
         inventory.chmod(0o755)
         self.env["TARTCI_POOL_TART_BIN"] = str(inventory)
+
+    def prepare_support_source(self) -> None:
         self.support_source = self.root / "support-source"
         for name in sorted(support_manifest.filesystem_names(ROOT)):
             source = ROOT / name
@@ -450,7 +459,8 @@ class InstallMacosFleetTests(unittest.TestCase):
         refused.write_text("2026-10-15T09:00:00Z\tcom.danielraffel.tartci.reclaim\tno pin\n")
         result = self.run_installer("--apply", TARTCI_PYTHON=str(other))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("uses the profile's host.python", result.stderr)
+        self.assertIn("host.python", result.stderr)
+        self.assertIn("wins over TARTCI_PYTHON", result.stderr)
         expected = os.path.realpath(declared)
         installed = list(self.agents.glob("*macos-fleet*.plist"))
         env = plistlib.loads(installed[0].read_bytes())["EnvironmentVariables"]
@@ -460,16 +470,39 @@ class InstallMacosFleetTests(unittest.TestCase):
         self.assertFalse((self.home / ".tartci/state/interpreter-refused").exists())
         self.assertIn(f"pinned interpreter {expected}", result.stdout)
 
+    def test_profile_python_and_a_symlink_to_it_are_the_same_binary(self) -> None:
+        # m5studio 2026-12-06: host.python named the Cellar binary and
+        # self-update passed TARTCI_PYTHON as Homebrew's opt/ symlink to the
+        # same file (framework Python reports that as sys.executable). The
+        # installer called them different, and that line led every failure
+        # summary. Same file: no note, and the install pins the profile path.
+        cellar = self.root / "Cellar/python@3.12/3.12.15/bin"
+        cellar.mkdir(parents=True)
+        declared = cellar / "python3.12"
+        shutil.copy2(sys.executable, declared)
+        declared.chmod(0o755)
+        opt = self.root / "opt/python@3.12/bin"
+        opt.mkdir(parents=True)
+        (self.root / "opt/python@3.12/bin/python3.12").symlink_to(declared)
+        self.set_profile_python(declared)
+        result = self.run_installer("--apply", TARTCI_PYTHON=str(opt / "python3.12"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("TARTCI_PYTHON=", result.stderr)
+        env = plistlib.loads(next(self.agents.glob("*macos-fleet*.plist")).read_bytes())[
+            "EnvironmentVariables"]
+        self.assertEqual(env["TARTCI_PYTHON"], os.path.realpath(declared))
+
     def pin_mise(self, binary: Path, sha256: str) -> None:
         self.config.write_text(self.config.read_text()
                                + f'\n[mise]\nversion = "2026.10.8"\npath = "{binary}"\nsha256 = "{sha256}"\n')
 
-    def mise_binary(self) -> tuple[Path, str]:
-        binary = self.root / "opt/mise-2026.10.8/bin/mise"
+    def mise_binary(
+        self, binary: Path | None = None, *, version: str = "2026.10.8"
+    ) -> tuple[Path, str]:
+        binary = binary or self.root / "opt/mise-2026.10.8/bin/mise"
         binary.parent.mkdir(parents=True, exist_ok=True)
-        binary.write_text("#!/bin/sh\necho '2026.10.8 macos-arm64 (2026-10-13)'\n")
+        binary.write_text(f"#!/bin/sh\necho {shlex.quote(version + ' macos-arm64 (2026-10-13)')}\n")
         binary.chmod(0o755)
-        import hashlib
         return binary, hashlib.sha256(binary.read_bytes()).hexdigest()
 
     def test_a_pinned_mise_is_verified_and_recorded(self) -> None:
@@ -491,15 +524,18 @@ class InstallMacosFleetTests(unittest.TestCase):
 
     def fake_rustup(self, records: bool) -> Path:
         rustup = self.root / ".cargo/bin/rustup"
+        self.write_rustup_stub(rustup, records)
+        self.config.write_text(self.config.read_text()
+                               + f'\n[rustup]\npath = "{rustup}"\nauto_self_update = "disable"\n')
+        (self.root / "rustup-home").mkdir(exist_ok=True)
+        return self.root / "rustup-home"
+
+    def write_rustup_stub(self, rustup: Path, records: bool) -> None:
         rustup.parent.mkdir(parents=True, exist_ok=True)
         body = ('printf \'version = "12"\\nauto_self_update = "%s"\\n\' "$3" > "$RUSTUP_HOME/settings.toml"\n'
                 if records else "")
         rustup.write_text(f"#!/bin/sh\n{body}")
         rustup.chmod(0o755)
-        self.config.write_text(self.config.read_text()
-                               + f'\n[rustup]\npath = "{rustup}"\nauto_self_update = "disable"\n')
-        (self.root / "rustup-home").mkdir(exist_ok=True)
-        return self.root / "rustup-home"
 
     def test_rustup_is_set_to_never_self_update(self) -> None:
         home = self.fake_rustup(records=True)
@@ -825,6 +861,170 @@ class InstallMacosFleetTests(unittest.TestCase):
         self.assertIn("could not authenticate", result.stderr)
         self.assertNotIn("unbound variable", result.stderr)
 
+    def add_linux_lane(self) -> None:
+        block = re.search(r"^\[\[linux_lane\]\]\n(?:(?!^\[).*\n)*",
+                          (ROOT / "profiles/m5studio-macos-fleet.toml").read_text(), re.MULTILINE)
+        self.assertIsNotNone(block)
+        self.config.write_text(self.config.read_text() + "\n" + block.group(0))
+
+    def prepare_shipped_profile(self, profile: Path, python: str) -> dict:
+        """Keep the shipped lane policy and replace machine-local install inputs."""
+        shipped = fleet.load(profile)
+        host = shipped["host"]
+        source = profile.read_text()
+        if host.get("python"):
+            source = source.replace(json.dumps(host["python"]), json.dumps(python))
+        source = source.replace(host["home"], str(self.home))
+        # The sealed launcher requires an external Tart path. Keep that shape
+        # in the rendered policy using a fictional volume; the inventory stub
+        # never opens it. Rebase external worktree and cache references too.
+        if host["tart_home"].startswith("/Volumes/"):
+            volume = "/" + "/".join(Path(host["tart_home"]).parts[1:3])
+            source = source.replace(volume, "/Volumes/Example")
+        if mise := shipped.get("mise"):
+            # Hash the fixture bytes so the real pin check still runs.
+            mise_path = Path(mise["path"].replace(host["home"], str(self.home)))
+            self.assertTrue(mise_path.is_relative_to(self.home), mise_path)
+            _, digest = self.mise_binary(mise_path, version=mise["version"])
+            source = source.replace(mise["sha256"], digest)
+        self.config.write_text(source)
+        data = fleet.load(self.config)
+        if rustup := data.get("rustup"):
+            # The installer checks rustup's settings after calling the binary.
+            rustup_home = self.home / ".rustup"
+            rustup_home.mkdir()
+            self.env["RUSTUP_HOME"] = str(rustup_home)
+            rustup_path = Path(rustup["path"])
+            self.assertTrue(rustup_path.is_relative_to(self.home), rustup_path)
+            self.write_rustup_stub(rustup_path, records=True)
+        self.env.update(TARTCI_PYTHON=python, FAKE_SHIPYARD_TAG=host["id"])
+        return data
+
+    def prepare_shipped_launcher(self, data: dict, rendered: dict) -> Path:
+        helper = data["launch_helper"]
+        bundle = Path(helper["path"])
+        executable = bundle / "Contents/MacOS/tartci-launcher"
+        executable.parent.mkdir(parents=True)
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+
+        # Seed the approved v1 app with the same profile, interpreter and
+        # support cohort the installer will publish.
+        sealed_support = bundle / fleet.SEALED_SUPPORT
+        sealed_support.mkdir(parents=True)
+        shutil.copy2(self.support_manifest, sealed_support)
+        sealed_launch = sealed_support / support_manifest.LAUNCH_NAME
+        sealed_launch.write_text("#!/bin/sh\nexit 0\n")
+        sealed_launch.chmod(0o555)
+        (bundle / fleet.SEALED_METADATA).write_text(json.dumps({
+            "schema": 1,
+            "source_commit": json.loads(self.support_manifest.read_text())["source_commit"],
+            "support_manifest_sha256": hashlib.sha256(self.support_manifest.read_bytes()).hexdigest(),
+            "profile_policy_sha256": macos_launcher_identity.profile_policy_digest(self.config),
+            "tart_home": data["host"]["tart_home"],
+        }))
+        lanes = {}
+        for body in rendered.values():
+            env = plistlib.loads(body)["EnvironmentVariables"]
+            lanes[env["TARTCI_QUEUE_LANE_ID"]] = {"environment": env}
+        (bundle / "Contents/Resources/lanes.json").write_text(
+            json.dumps({"schema": 1, "lanes": lanes})
+        )
+        approval = Path(helper["approval_sha256_path"])
+        approval.write_text(macos_launcher_identity.bundle_digest(bundle) + "\n")
+        approval.chmod(0o600)
+
+        # Redirect the verifier's absolute Apple tool paths in this disposable
+        # copy. The bundle, seal, approval and receipt checks still run.
+        installer_root = self.fakebin.parent / "installer"
+        shutil.copytree(self.support_source, installer_root, ignore=shutil.ignore_patterns(".git"))
+        identity = installer_root / "scripts/macos_launcher_identity.py"
+        identity.write_text(identity.read_text().replace(
+            '"/usr/bin/codesign"', '"codesign"'
+        ).replace('"/usr/bin/lipo"', '"lipo"'))
+        codesign = self.fakebin / "codesign"
+        codesign.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            case "$1 $2" in
+              "-d --verbose=4") cat <<'SIGNATURE'
+            Identifier={helper["identifier"]}
+            TeamIdentifier={helper["team_id"]}
+            Authority=Developer ID Application: Fixture
+            CodeDirectory flags=0x10000
+            SIGNATURE
+                ;;
+              "-d -r-") echo 'designated => fixture' ;;
+              "--verify --strict") exit 0 ;;
+              *) exit 1 ;;
+            esac
+            """))
+        codesign.chmod(0o755)
+        lipo = self.fakebin / "lipo"
+        lipo.write_text('#!/bin/sh\n[ "$1" = -archs ] && echo arm64\n')
+        lipo.chmod(0o755)
+        return installer_root
+
+    def test_apply_every_shipped_fleet_profile_writes_a_complete_receipt(self) -> None:
+        profiles = sorted((ROOT / "profiles").glob("*-fleet.toml"))
+        self.assertTrue(profiles, "no shipped fleet profiles were found")
+        python = str(Path(sys.executable).resolve())
+        for profile in profiles:
+            with self.subTest(profile=profile.name):
+                self.configure_fake_home(
+                    self.root.resolve() / profile.stem,
+                    {"PATH": f"{Path(python).parent}:/usr/bin:/bin:/usr/sbin:/sbin"},
+                )
+                data = self.prepare_shipped_profile(profile, python)
+                with mock.patch.dict(os.environ, self.env | {"TARTCI_RENDER_PYTHON": python},
+                                     clear=True):
+                    rendered = fleet.rendered_plists(data)
+                self.assertTrue(rendered, f"{profile.name} rendered no LaunchAgents")
+                installer_root = (
+                    self.prepare_shipped_launcher(data, rendered)
+                    if data.get("launch_helper") else ROOT
+                )
+                if data.get("launch_helper"):
+                    sealed_launch = (Path(data["launch_helper"]["path"]) / fleet.SEALED_SUPPORT
+                                     / support_manifest.LAUNCH_NAME)
+                    self.assertEqual(stat.S_IMODE(sealed_launch.stat().st_mode), 0o555,
+                                     f"{profile.name}: the sealed entrypoint must be executable")
+                result = self.run_installer("--apply", installer_root=installer_root)
+                self.assertEqual(result.returncode, 0, f"{profile.name}: {result.stderr}")
+                config_dir = self.home / ".config/tartci"
+                receipt_path = config_dir / "macos-fleet-install.json"
+                receipt = json.loads(receipt_path.read_text())
+                self.assertEqual(set(rendered), set(receipt["plists"]), profile.name)
+                verified = subprocess.run(
+                    [python, str(installer_root / "scripts/macos_fleet_lanes.py"),
+                     "verify-installed", str(receipt_path),
+                     "--config", str(config_dir / "macos-fleet-profile.toml"),
+                     "--agents-dir", str(self.agents),
+                     "--support-root", receipt["support"]["root"]],
+                    env=self.env, text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(verified.returncode, 0, f"{profile.name}: {verified.stderr}")
+
+    def test_preflight_refuses_a_rendered_plist_the_receipt_would_not_count(self) -> None:
+        # The same class of failure, caught before drain: a family the
+        # receipt does not count refuses --preflight, which self-update runs
+        # while the host is still serving.
+        self.add_linux_lane()
+        mutant_root = self.root / "mutant-families"
+        shutil.copytree(ROOT, mutant_root, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        lanes = mutant_root / "scripts/macos_fleet_lanes.py"
+        family = '    "com.danielraffel.tartci.tart-runner-linux-fleet.*.plist",\n'
+        self.assertIn(family, lanes.read_text())
+        lanes.write_text(lanes.read_text().replace(family, "", 1))
+        before = sorted(p.name for p in self.agents.iterdir())
+        result = self.run_installer("--preflight", installer_root=mutant_root)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("would not count", result.stderr)
+        self.assertIn("linux-fleet", result.stderr)
+        self.assertEqual(before, sorted(p.name for p in self.agents.iterdir()))
+        # Control, same instrument: the real families pass the preflight.
+        control = self.run_installer("--preflight")
+        self.assertEqual(control.returncode, 0, control.stderr)
+
     def test_mutant_removing_bound_assignment_fails_bound_fixture(self) -> None:
         mutant_root = self.root / "mutant-installer"
         shutil.copytree(
@@ -1120,6 +1320,38 @@ class InstallMacosFleetTests(unittest.TestCase):
         self.assertEqual(len(installed), 1)
         environment = plistlib.loads(installed[0].read_bytes())["EnvironmentVariables"]
         self.assertEqual(Path(environment["TARTCI_PYTHON"]).name, "python3.12")
+
+    def test_a_failing_rollback_step_still_restores_the_rest_and_releases_the_lock(self) -> None:
+        # m5studio 2026-12-06: one rollback step failed (rm -rf of a read-only
+        # launcher) and, under errexit, the trap stopped there: the previous
+        # plists stayed retired, the wrapper and receipt temporaries stayed
+        # behind, and the pool transition lock was orphaned (holder dead), so
+        # the self-update rollback and every pool on said "pool transition busy".
+        first = self.run_installer("--apply")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        before = {p.name: p.read_bytes() for p in self.agents.glob("*.plist")}
+        mutant_root = self.root / "mutant-rollback"
+        shutil.copytree(ROOT, mutant_root, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        installer = mutant_root / "scripts/install_macos_fleet.sh"
+        source = installer.read_text()
+        head = "rollback() {\n  local i target backup\n"
+        receipt_step = 'receipt_tmp="$(mktemp "$(dirname "$RECEIPT")/.macos-fleet-install.json.XXXXXX")"\n'
+        self.assertIn(head, source)
+        self.assertIn(receipt_step, source)
+        source = source.replace(head, head + "  false  # a rollback step that fails\n", 1)
+        source = source.replace(receipt_step, receipt_step + "exit 9  # fail after the swap\n", 1)
+        installer.write_text(source)
+        # Something must change for the rollback to have work: render a new
+        # plist body by changing the profile.
+        self.config.write_text(self.config.read_text().replace(
+            f'log_root = "{self.home}/logs"\n', f'log_root = "{self.home}/logs2"\n'))
+        failed = self.run_installer("--apply", installer_root=mutant_root)
+        self.assertEqual(failed.returncode, 9, failed.stderr)
+        self.assertFalse((self.home / ".config/tartci/pool-transition.lock").exists(),
+                         "the lock must be released even when a rollback step fails")
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.agents.glob("*.plist")})
+        self.assertEqual([], list((self.home / ".config/tartci").glob(".macos-fleet-install.json.*")))
+        self.assertEqual([], list(self.bin.glob(".tartci-wrapper.*")))
 
     def test_sigkill_after_receipt_is_fail_closed_and_reinstall_recovers(self) -> None:
         crashed = self.run_installer(
