@@ -334,7 +334,7 @@ last_slot_yield = { repo = "Generous-Corp/pulp", workflow = "Build and Test", la
 ] }
 min_queued_age_seconds = 0
 # Vellum's merge-group sterile job appears only when its GPU job ends, long
-# after the run was created, so the scan reads the newest 2 merge_group runs'
+# after the run was created, so the scan reads the oldest 2 merge_group runs'
 # jobs on every refresh (queue_scan.py --merge-group-quota). Pulp keeps the
 # default 0. Rollback: delete this line and re-render.
 queue_merge_group_quota = 2
