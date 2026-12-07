@@ -248,6 +248,45 @@ class ListenerLogCapTests(unittest.TestCase):
         self.assertNotIn('>"$logdir/runner-output.log" 2>&1 &', text)
 
 
+class SupervisorHeartbeatTests(unittest.TestCase):
+    """A Linux supervisor remains observable while VM admission waits."""
+
+    def test_lease_wait_and_pool_off_paths_refresh_a_persistent_heartbeat(self) -> None:
+        text = RUNNER.read_text()
+        start = text.index("linux_heartbeat(){")
+        body = text[start:text.index("\n\n", start)]
+        self.assertIn('persistent "$LINUX_HEARTBEAT_STATE_DIR"', body)
+        self.assertIn('LINUX_HEARTBEAT_RUNNER', body)
+        loop = text[text.index("while true; do", text.index("if [ \"$LOOP\" = 1 ]")):]
+        self.assertIn("linux_heartbeat pool-off", loop)
+        self.assertIn("linux_heartbeat waiting-lease", loop)
+        self.assertIn("linux_heartbeat waiting", loop)
+
+    def test_only_the_loop_supervisor_writes_the_startup_heartbeat(self) -> None:
+        # One-shot, smoke and early-failure exits must not leave a persistent
+        # heartbeat: the EXIT cleanup only removes per-VM state.
+        text = RUNNER.read_text()
+        call = 'linux_heartbeat waiting || die "failed to write Linux supervisor heartbeat"'
+        self.assertEqual(text.count(call), 1)
+        loop_at = text.index('if [ "$LOOP" = 1 ]; then')
+        else_at = text.index("\nelse\n", loop_at)
+        self.assertTrue(loop_at < text.index(call) < else_at,
+                        "startup heartbeat must sit inside the LOOP branch only")
+        # Every validation that can die early runs before the heartbeat.
+        self.assertLess(text.index("invalid Linux lane isolation configuration"), text.index(call))
+        self.assertLess(text.index("golden checks need the supervisor public key"), text.index(call))
+        # The one-shot/smoke branch never writes one.
+        oneshot = text[else_at:]
+        self.assertNotIn("linux_heartbeat", oneshot)
+
+    def test_linux_lane_state_uses_the_configured_lane_directory(self) -> None:
+        state = ROOT / "providers/common/vm-state.lib.sh"
+        self.assertIn(
+            'tart-linux) printf \'%s\' "${TARTCI_LINUX_STATE_DIR:-${TARTCI_STATE_DIR:-',
+            state.read_text(),
+        )
+
+
 class GuestHostKeyTests(unittest.TestCase):
     """T4/R2: the guest's fresh host key comes through the guest agent, and ssh
     refuses any other key."""

@@ -97,6 +97,21 @@ source "$TARTCI_ROOT/providers/common/admission-clean.lib.sh"
 source "$TARTCI_ROOT/providers/common/runner-assignment.lib.sh"
 # shellcheck source=providers/tart-linux/lane-isolation.lib.sh
 source "$TARTCI_ROOT/providers/tart-linux/lane-isolation.lib.sh"
+
+# Keep the supervisor's lane heartbeat separate from per-VM state. A Linux
+# lane can spend its entire wait loop before a VM exists, so readiness needs a
+# stable state file that survives lease denial and VM cleanup.
+LINUX_HEARTBEAT_STATE_DIR="$(tartci_provider_state_dir tart-linux)"
+LINUX_HEARTBEAT_RUNNER="${TARTCI_RUNNER_NAME:-${TARTCI_QUEUE_LANE_ID:-tart-linux-$$}}"
+linux_heartbeat(){
+  local phase="$1"
+  TARTCI_STATE_LABELS="$LABELS" \
+  TARTCI_STATE_REPO="$REPO" \
+  TARTCI_STATE_SUPERVISOR_PID="$$" \
+  TARTCI_STATE_SUPERVISOR_PID_STARTED_AT="$(tartci_pid_started_at "$$")" \
+  tartci_write_vm_state tart-linux "$LINUX_HEARTBEAT_RUNNER" "" "$phase" persistent "$LINUX_HEARTBEAT_STATE_DIR"
+}
+
 MAX_JOB_SECS="${TARTCI_LINUX_MAX_JOB_SECS:-}"
 MAX_LOG_BYTES=""
 case "${TARTCI_LINUX_MAX_LOG_MB:-}" in
@@ -641,6 +656,9 @@ if [ -n "${TARTCI_LINUX_GOLDEN_CHECKS:-}" ]; then
 fi
 
 if [ "$LOOP" = 1 ]; then
+  # Only a loop supervisor owns a persistent heartbeat. One-shot and smoke runs
+  # never write one, so an exit cannot leave a dead entry for readiness to read.
+  linux_heartbeat waiting || die "failed to write Linux supervisor heartbeat"
   note "ephemeral Linux runner LOOP (Ctrl-C to stop); golden=$GOLDEN labels=$LABELS assignmentTimeout=${IDLE_TIMEOUT}s buildParallel=${BUILD_PARALLEL_LEVEL} maxQueuedAge=${MAX_QUEUED_AGE_SECONDS}s queueMatchLabels=$QUEUE_MATCH_LABELS host_vitals_yield=${TARTCI_HOST_VITALS_YIELD:-<off>}"
   # Scan-blindness self-heal: `queued_work` prints ERR when the gh queue scan fails; treating
   # that as 0 silently idles the supervisor while jobs pile up. Count consecutive blind polls
@@ -651,6 +669,7 @@ if [ "$LOOP" = 1 ]; then
   while true; do
     if ! tartci_pool_admission_open; then
       note "pool $(tartci_pool_read_state) — no new Linux admission; waiting ${POLL}s"
+      linux_heartbeat pool-off || true
       sleep "$POLL"
       continue
     fi
@@ -662,6 +681,7 @@ if [ "$LOOP" = 1 ]; then
         note "SCAN BLIND ~$((blind * POLL))s — self-restarting for fresh gh auth (launchd KeepAlive respawns)"
         exit 75
       fi
+      linux_heartbeat scan-blind || true
       sleep "$POLL"; continue
     fi
     blind=0
@@ -670,11 +690,11 @@ if [ "$LOOP" = 1 ]; then
     hh=0
     [ "${q:-0}" -gt 0 ] && hh="$(tartci_host_health_yield)"
     if [ "${q:-0}" -gt 0 ] && [ "${hh:-0}" -eq 0 ]; then
-      i=$((i+1)); note "[$i] queued=$q host_health_yield=$hh → booting ephemeral Linux VM"; run_one "$i" || sleep "$POLL"
+      i=$((i+1)); note "[$i] queued=$q host_health_yield=$hh → booting ephemeral Linux VM"; run_one "$i" || { linux_heartbeat waiting-lease || true; sleep "$POLL"; }
     elif [ "${q:-0}" -gt 0 ]; then
-      note "host saturated (host_health_yield=1) — deferring boot ${POLL}s (queued=$q)"; sleep "$POLL"
+      note "host saturated (host_health_yield=1) — deferring boot ${POLL}s (queued=$q)"; linux_heartbeat waiting-lease || true; sleep "$POLL"
     else
-      note "waiting ${POLL}s (queued=$q — no '$WORKFLOW_NAME' work)"; sleep "$POLL"
+      note "waiting ${POLL}s (queued=$q — no '$WORKFLOW_NAME' work)"; linux_heartbeat waiting || true; sleep "$POLL"
     fi
   done
 else
