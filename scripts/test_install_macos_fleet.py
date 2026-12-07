@@ -12,6 +12,7 @@ import select
 import plistlib
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -912,7 +913,9 @@ class InstallMacosFleetTests(unittest.TestCase):
         sealed_support = bundle / fleet.SEALED_SUPPORT
         sealed_support.mkdir(parents=True)
         shutil.copy2(self.support_manifest, sealed_support)
-        (sealed_support / support_manifest.LAUNCH_NAME).write_text("#!/bin/sh\nexit 0\n")
+        sealed_launch = sealed_support / support_manifest.LAUNCH_NAME
+        sealed_launch.write_text("#!/bin/sh\nexit 0\n")
+        sealed_launch.chmod(0o555)
         (bundle / fleet.SEALED_METADATA).write_text(json.dumps({
             "schema": 1,
             "source_commit": json.loads(self.support_manifest.read_text())["source_commit"],
@@ -980,6 +983,11 @@ class InstallMacosFleetTests(unittest.TestCase):
                     self.prepare_shipped_launcher(data, rendered)
                     if data.get("launch_helper") else ROOT
                 )
+                if data.get("launch_helper"):
+                    sealed_launch = (Path(data["launch_helper"]["path"]) / fleet.SEALED_SUPPORT
+                                     / support_manifest.LAUNCH_NAME)
+                    self.assertEqual(stat.S_IMODE(sealed_launch.stat().st_mode), 0o555,
+                                     f"{profile.name}: the sealed entrypoint must be executable")
                 result = self.run_installer("--apply", installer_root=installer_root)
                 self.assertEqual(result.returncode, 0, f"{profile.name}: {result.stderr}")
                 config_dir = self.home / ".config/tartci"
