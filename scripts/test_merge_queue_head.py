@@ -180,6 +180,80 @@ class StaleGroupScanTests(unittest.TestCase):
         self.assertNotIn(str(HEAD_RUN), state["merge_group_idle"])
 
 
+class GapReadTests(unittest.TestCase):
+    """A read between the head's GPU job completing and its sterile-consumer
+    job being listed sees no live job (today's dependent-job shape). The head
+    must not then wait for the rotation."""
+
+    @staticmethod
+    def _head_jobs(phase: str, now: int) -> List[Dict[str, Any]]:
+        gpu = {"id": 145960843337, "status": "completed"}
+        if phase == "running":
+            return [{"id": 145960843337, "status": "in_progress"}]
+        if phase == "gap":
+            return [gpu]
+        return [gpu, {"id": HEAD_STERILE_JOB, "status": "queued"}]
+
+    def _picks(self, phases: List[str]) -> List[bool]:
+        scanner = m3_scanner()
+        runs = live_vellum_runs()
+        state: Dict[str, Any] = {}
+        hits = []
+        for refresh, phase in enumerate(phases):
+            scanner.now = int(REPLAY_AT.timestamp()) + 200 * refresh
+            selected, _ = scanner._candidate_runs([dict(r) for r in runs], state)
+            for run in selected:
+                jobs = (self._head_jobs(phase, scanner.now) if int(run["id"]) == HEAD_RUN
+                        else [{"id": int(run["id"]) * 10, "status": "queued"}])
+                scanner._note_merge_group_jobs(state, run, jobs)
+            hits.append(HEAD_RUN in [int(run["id"]) for run in selected])
+        return hits
+
+    def test_a_gap_read_hides_the_head_for_minutes_not_a_rotation(self) -> None:
+        # GPU job running for three refreshes, the gap read at refresh 3, the
+        # sterile-consumer job queued from refresh 4 on (refreshes 200 s apart).
+        phases = ["running"] * 3 + ["gap"] + ["queued"] * 26
+        hits = self._picks(phases)
+        self.assertTrue(all(hits[:4]), hits)
+        # Back in queue order once MERGE_GROUP_IDLE_RECHECK_SECS (300 s) pass.
+        self.assertTrue(all(hits[5:]), "".join("H" if h else "." for h in hits))
+
+    def test_a_job_that_just_completed_does_not_mark_the_group_idle(self) -> None:
+        scanner = m3_scanner()
+        state: Dict[str, Any] = {}
+        head = _run(HEAD_RUN, HEAD_RUN_CREATED, "merge_group")
+        just = slot_demand.iso(REPLAY_AT - dt.timedelta(seconds=30))
+        scanner._note_merge_group_jobs(
+            state, head, [{"status": "completed", "completed_at": just}])
+        self.assertNotIn(str(HEAD_RUN), state.get("merge_group_idle", {}))
+        # Past the grace the same read is idle.
+        long_ago = slot_demand.iso(REPLAY_AT - dt.timedelta(minutes=30))
+        scanner._note_merge_group_jobs(
+            state, head, [{"status": "completed", "completed_at": long_ago}])
+        self.assertIn(str(HEAD_RUN), state["merge_group_idle"])
+
+    def test_a_run_idle_again_is_rechecked_after_the_live_groups(self) -> None:
+        import queue_scan
+
+        scanner = m3_scanner()
+        now = int(REPLAY_AT.timestamp())
+        scanner.now = now
+        dead = _run(STALE_RUN, "2026-12-05T02:23:04Z", "merge_group")
+        head = _run(HEAD_RUN, HEAD_RUN_CREATED, "merge_group")
+        recheck = queue_scan.MERGE_GROUP_IDLE_RECHECK_SECS
+        # Read idle once, long enough ago: back in queue order, ahead of the head.
+        state = {"merge_group_idle": {str(STALE_RUN): {"at": now - recheck, "count": 1}}}
+        order = [int(r["id"]) for r in scanner._merge_group_order([head, dead], [], state)]
+        self.assertEqual(order, [STALE_RUN, HEAD_RUN])
+        # Read idle three times and due again: re-read only after the head.
+        state = {"merge_group_idle": {str(STALE_RUN): {"at": now - 4 * recheck, "count": 3}}}
+        order = [int(r["id"]) for r in scanner._merge_group_order([head, dead], [], state)]
+        self.assertEqual(order, [HEAD_RUN, STALE_RUN])
+        # Each idle read in a row doubles the interval, up to the cap.
+        scanner._note_merge_group_jobs(state, dead, [{"status": "completed"}])
+        self.assertEqual(state["merge_group_idle"][str(STALE_RUN)]["count"], 4)
+
+
 _SHIFT = dt.datetime.now(dt.timezone.utc) - REPLAY_AT
 
 
