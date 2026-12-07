@@ -3421,6 +3421,16 @@ fleet`), and check GitHub's job history against it with
   6 h. After 3 consecutive failed or rolled-back attempts automatic attempts
   stop until `self-update --clear-halt`. Refusal receipts older than 7 days are
   pruned.
+- **Recovering a halted host after a lane retirement.** A profile update that
+  removes a managed lane records that removal in the new install receipt, so
+  `pool on` can distinguish an intentional retirement from a stopped live lane.
+  After this fix is deployed, clear the recorded halt with
+  `tartci fleet-macos self-update --clear-halt`; the next self-update can then
+  retry the host. To retire a lane, remove its `[[lane]]` or `[[linux_lane]]`
+  block from the profile and install through the normal self-update path. Do
+  not hand-delete a LaunchAgent or add an unrelated label: the installer
+  computes the managed generation diff and bounds the receipt to managed plist
+  families.
 - **Applying a settings change now: `--reinstall-current`.** A change to
   `self-update.toml` (removing `[fleet_source]`, say) reaches the installed
   generation only with the next install, and on a current host self-update

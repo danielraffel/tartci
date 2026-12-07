@@ -425,6 +425,19 @@ class MacosFleetLaneTests(unittest.TestCase):
         self.assertFalse(any(old_slot2 in name for name in rendered), sorted(rendered))
         self.assertTrue(any("studio.vellum-gate-pr" in name for name in rendered))
 
+    def test_removed_managed_lane_is_retired_but_rendered_and_unmanaged_are_not(self) -> None:
+        data = fleet.load(HOST_CONFIGS["m5"])
+        rendered = fleet.rendered_plists(data)
+        rendered_name = next(iter(rendered))
+        removed = "com.danielraffel.tartci.tart-runner-macos-fleet.m5.pulp-release.plist"
+        self.assertNotIn(removed, rendered)
+        retired = fleet.retired_managed_labels(data, {
+            removed, rendered_name, "com.example.unmanaged.plist",
+        })
+        self.assertIn(removed.removesuffix(".plist"), retired)
+        self.assertNotIn(rendered_name.removesuffix(".plist"), retired)
+        self.assertNotIn("com.example.unmanaged", retired)
+
     def test_vm_slot_lending_is_a_policed_boolean_on_the_m5_canary(self) -> None:
         self.assertIs(fleet.load(HOST_CONFIGS["m5"])["leases"]["vm_slot_lending"], True)
         vellum = next(lane for lane in fleet.load(HOST_CONFIGS["m5"])["lane"]
