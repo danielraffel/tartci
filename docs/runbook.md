@@ -3865,8 +3865,8 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   lane installs that pin into every VM and the golden's own copy never runs.
   For a Linux golden it is a record in
   `~/.tartci/state/golden-runner/<golden>.json`. `providers/tart-linux/provision.sh`
-  writes one when the golden it provisions already carries a runner; it does
-  not install or update the runner.
+  installs the shared pinned release, verifies the Linux archive checksum, and
+  attempts to record the version reported by the installed listener.
 - **Where it shows.** `tartci doctor runner-age [--json]` (exit 1 on `fail`), a
   section in bare `tartci doctor`, and the tool-freshness refresh the launchd
   watchdog runs.
@@ -3886,15 +3886,16 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   supervisor also logs a named `runner_version_deprecated:` line for the same
   output, whatever the runner's exit status. Three consecutive Linux VM
   retirements open the Linux runner breaker, write a
-  `runner_version_deprecated` incident with the golden and version, and stop
-  new Linux VM boots until the breaker is reset. Linux keeps this breaker in
-  `~/.tartci/state/linux-runner-breaker/breaker.json`, separate from the
-  host-wide runner-connectivity breaker.
-- **Remedy, macOS.** Bump `DEFAULT_RUNNER_VERSION` and its checksum in
-  `providers/tart-macos/runner.sh`.
+  `runner_version_deprecated` incident with the golden and the version from the
+  refusal log, and stop new Linux VM boots until an explicit reset. Any
+  completed VM without a refusal clears the retirement streak before it trips.
+  Linux keeps this breaker in `~/.tartci/state/linux-runner-breaker/breaker.json`,
+  separate from the host-wide runner-connectivity breaker.
+- **Remedy, macOS.** Update the shared version and the platform archive
+  checksums in `providers/common/actions-runner-pin.lib.sh`.
 - **Remedy, Linux.** Re-run `tartci prepare linux` so the recipe downloads the
   pinned `actions-runner-linux-arm64` archive and verifies its SHA-256 before
-  replacing the golden's `~/actions-runner`. The current pin is `2.338.2`.
+  replacing the golden's `~/actions-runner`.
   After installing the refreshed golden, record what it carries:
 
       python3 scripts/runner_age.py record --golden pulp-linux-build --version <version> --source operator
@@ -3905,7 +3906,10 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   golden, including after a golden sync. Recording a version other than the
   refused one clears the `fail`, unless a log written after the record still
   shows a refusal; the refresh makes the watchdog's stored result catch up at
-  once.
+  once. Once the refreshed golden is installed, run this from the TartCI
+  checkout on each affected host to reset the Linux breaker:
+
+      TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py operator --action undrain
 
 ### Keep agents off raw `launchctl` (`tartci launchd guard`)
 

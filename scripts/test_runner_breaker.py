@@ -66,6 +66,29 @@ class TripTests(BreakerTestCase):
         self.assertIn("version=2.338.2", detail)
         self.assertEqual(rb.check("linux", now=4)["action"], "backoff")
 
+    def test_deprecated_trip_stays_blocked_after_cooldown(self) -> None:
+        for at in range(3):
+            rb.record("runner_version_deprecated", "linux", f"vm{at}", None, now=at)
+        later = 3 + rb.cooldown_secs()
+        first_check = rb.check("linux", now=later)
+        rb.record("runner_version_deprecated", "linux", "in-flight", None, now=later + 1)
+        self.assertEqual(rb.check("linux", now=later + 2)["action"], "backoff")
+        self.assertEqual(first_check["action"], "backoff")
+        self.assertIsNone(self.state()["probe"])
+        rb.record("connected", "sibling", "in-flight-healthy", None, now=later + 3)
+        rb.operator("on", self_call=False)
+        self.assertEqual(rb.check("linux", now=later + 4)["action"], "backoff")
+        rb.operator("undrain", self_call=False)
+        self.assertEqual(rb.check("linux", now=later + 5)["action"], "boot")
+
+    def test_human_status_names_the_deprecated_version(self) -> None:
+        for at in range(3):
+            rb.record("runner_version_deprecated", "linux", f"vm{at}", None, now=at,
+                      golden="old-golden", version="2.336.0")
+        status = rb.human(rb.status())
+        self.assertIn("OPEN (runner_version_deprecated", status)
+        self.assertIn("golden=old-golden version=2.336.0", status)
+
     def test_mixed_linux_runner_outcomes_clear_the_deprecated_streak(self) -> None:
         rb.record("runner_version_deprecated", "linux", "vm1", None, now=0,
                   golden="fleet-handbook-linux-build", version="2.338.2")
@@ -489,9 +512,8 @@ class RunnerWiringTests(unittest.TestCase):
         gate = source.index('note "pool $(tartci_pool_read_state) — no new macOS admission; waiting ${POLL}s"')
         self.assertIn("tartci_runner_breaker_tick", source[gate:gate + 400])
 
-    def test_linux_runner_records_deprecated_signature_and_checks_before_boot(self) -> None:
+    def test_linux_runner_checks_breaker_before_boot(self) -> None:
         source = LINUX_RUNNER.read_text()
-        self.assertIn("linux_runner_breaker_record_deprecated", source)
         self.assertIn("runner_version_deprecated", source)
         self.assertLess(source.index("linux_runner_breaker_check || return 75"),
                         source.index('tart clone "$GOLDEN" "$vm"'))

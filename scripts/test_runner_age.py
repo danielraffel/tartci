@@ -372,45 +372,90 @@ class SurfaceTests(unittest.TestCase):
         self.assertIn("`tartci fleet-macos tool-freshness --refresh`", remedy)
         dispatcher = (HERE.parent / "tartci").read_text()
         self.assertIn("tool-freshness", dispatcher)
-        self.assertIn("DEFAULT_RUNNER_VERSION=",
-                      (HERE.parent / "providers/tart-macos/runner.sh").read_text())
-        self.assertIn("DEFAULT_RUNNER_VERSION", remedy)
+        self.assertIn("providers/common/actions-runner-pin.lib.sh", remedy)
+
+    def test_runbook_describes_pinned_install_and_linux_breaker_reset(self):
+        runbook = (HERE.parent / "docs/runbook.md").read_text()
+        section = runbook.split("### Runner agent age in the goldens", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("installs the shared pinned release", section)
+        self.assertIn("TARTCI_RUNNER_BREAKER_DIR=", section)
+        self.assertIn("runner_breaker.py operator --action undrain", section)
 
 
 class SupervisorTests(unittest.TestCase):
-    def test_linux_runner_names_the_deprecated_runner_failure(self):
-        text = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
-        self.assertIn("is deprecated and cannot receive messages", text)
-        self.assertIn("runner_version_deprecated:", text)
-
-    def refusal_block(self) -> str:
-        """The supervisor's refusal check, cut out of runner.sh to be run."""
-        text = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
-        start = text.index("  # Checked whatever the exit status")
-        end = text.index("\n  fi\n", start) + len("\n  fi\n")
-        return text[start:end]
-
-    def run_block(self, log_text: str, run_status: int) -> str:
+    def complete_fake_vms(self, logs, capped=False, runner_status=0):
+        root = HERE.parent
+        supervisor = (root / "providers/tart-linux/runner.sh").read_text()
+        helpers = supervisor[supervisor.index("note(){"):supervisor.index("# shellcheck source=providers/common/vm-lease.lib.sh")]
+        cleanup = supervisor[supervisor.index("discard_current_linux_vm(){"):supervisor.index("handle_linux_runner_signal(){")]
+        log_setup_start = supervisor.index('  local runner_log_target=')
+        log_setup = supervisor[log_setup_start:supervisor.index("  # Write the JIT config", log_setup_start)]
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "runner-output.log").write_text(log_text)
-            script = ('set -euo pipefail\nnote(){ printf "%s\\n" "$*"; }\n'
-                      'linux_runner_breaker_record_deprecated(){ return 0; }\n'
-                      f'i=7; vm=linux-ephr-test-7; logdir="{tmp}"; run_status={run_status}\n' + self.refusal_block())
-            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        return done.stdout
+            scratch = Path(tmp)
+            for index, text in enumerate(logs):
+                logdir = scratch / str(index)
+                logdir.mkdir()
+                if text is not None:
+                    (logdir / ("fixture.log" if capped else "runner-output.log")).write_text(text)
+            setup = "open_runner_output(){\n" + log_setup + "}\n"
+            script = r"""
+source "$TARTCI_ROOT/providers/tart-linux/lane-isolation.lib.sh"
+tartci_pool_lock_release(){ :; }
+tart(){ :; }
+for logdir in "$@"; do
+    CURRENT_VM="fake-vm-${logdir##*/}"
+    CURRENT_VM_LOGDIR="$logdir"
+    CURRENT_VM_OWNED=1
+    CURRENT_CLEANED_UP=0
+    CURRENT_RUNNER_PID="" CURRENT_RPID="" CURRENT_LOG_WRITER_PID=""
+    CURRENT_LEASE_ACTIVE=0 CURRENT_STATE_DIR="" CURRENT_JIT_REGISTERED=0
+    if [ -n "$MAX_LOG_BYTES" ]; then
+        open_runner_output
+        (cat "$logdir/fixture.log"; exit "$RUNNER_STATUS") >&8 2>&1 8>&- &
+        CURRENT_RUNNER_PID=$!
+        exec 8>&-
+        wait "$CURRENT_RUNNER_PID" || true
+    fi
+    discard_current_linux_vm
+    discard_current_linux_vm
+done
+"""
+            done = subprocess.run(
+                ["bash", "-euc", helpers + cleanup + setup + script, "fake-supervisor",
+                 *(str(scratch / str(index)) for index in range(len(logs)))],
+                env={**os.environ, "TARTCI_ROOT": str(root), "GOLDEN": "stale-test-golden",
+                     "TARTCI_ACTIONS_RUNNER_VERSION": "2.338.2", "TARTCI_RUNNER_BREAKER": "1",
+                     "TARTCI_RUNNER_BREAKER_K": "3", "TARTCI_HOST_MODE_FILE": str(scratch / "mode"),
+                     "LINUX_RUNNER_BREAKER_DIR": str(scratch / "breaker"),
+                     "LINUX_RUNNER_BREAKER_SCRIPT": str(HERE / "runner_breaker.py"),
+                     "TARTCI_INCIDENTS_FILE": str(scratch / "incidents.jsonl"),
+                     "MAX_LOG_BYTES": "4096" if capped else "", "RUNNER_STATUS": str(runner_status)},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            state = json.loads((scratch / "breaker/breaker.json").read_text())
+            incidents = scratch / "incidents.jsonl"
+            return state, [json.loads(line) for line in incidents.read_text().splitlines()] if incidents.exists() else []
 
-    def test_linux_runner_names_the_refusal_when_the_runner_exits_zero(self):
-        # The runner's wrapper can exit 0 after the listener reports retirement.
-        for status in (0, 1):
-            with self.subTest(run_status=status):
-                self.assertIn("[7] runner_version_deprecated:", self.run_block(REFUSAL, status))
+    def test_ordinary_vm_completion_breaks_the_deprecated_streak(self):
+        for ordinary in ("runner exited with an ordinary failure\n", None):
+            with self.subTest(ordinary=ordinary):
+                state, incidents = self.complete_fake_vms([REFUSAL, REFUSAL, ordinary, REFUSAL])
+                self.assertEqual(state["state"], "closed")
+                self.assertEqual([row["vm"] for row in state["deprecated_streak"]], ["fake-vm-3"])
+                self.assertEqual(incidents, [])
+        state, incidents = self.complete_fake_vms([REFUSAL] * 3)
+        self.assertEqual(state["state"], "open")
+        self.assertEqual(len(incidents), 1)
 
-    def test_linux_runner_says_nothing_for_an_ordinary_log(self):
-        self.assertEqual(self.run_block("Listening for Jobs\n", 1), "")
-
-    def test_linux_refusal_check_does_not_depend_on_the_exit_status(self):
-        self.assertNotIn("run_status", self.refusal_block())
+    def test_incident_reports_the_version_carried_by_the_golden(self):
+        for runner_status in (0, 1):
+            with self.subTest(runner_status=runner_status):
+                state, incidents = self.complete_fake_vms([REFUSAL] * 3, capped=True,
+                                                          runner_status=runner_status)
+                self.assertEqual(state["trips"][-1]["version"], "2.336.0")
+                self.assertEqual(incidents[0]["incident"], "runner_version_deprecated")
+                self.assertEqual(incidents[0]["detail"], "golden=stale-test-golden version=2.336.0")
 
     def test_supervisor_wording_matches_the_log_pattern(self):
         self.assertEqual(rv.find_deprecated(REFUSAL), "2.336.0")

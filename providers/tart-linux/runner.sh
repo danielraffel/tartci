@@ -35,8 +35,6 @@ set -euo pipefail
 # fresh auth). See the README 'Scan-blindness self-heal' section.
 
 TARTCI_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-# shellcheck source=providers/common/actions-runner-pin.lib.sh
-source "$TARTCI_ROOT/providers/common/actions-runner-pin.lib.sh"
 # shellcheck source=providers/common/pool.lib.sh
 source "$TARTCI_ROOT/providers/common/pool.lib.sh"
 # shellcheck source=../common/tart-home.lib.sh
@@ -78,6 +76,9 @@ CURRENT_VM=""
 CURRENT_VM_OWNED=0
 CURRENT_RPID=""
 CURRENT_RUNNER_PID=""
+CURRENT_VM_LOGDIR=""
+CURRENT_LOG_WRITER_PID=""
+CURRENT_LOG_WRITER_CONNECTED=0
 CURRENT_STATE_DIR=""
 CURRENT_LEASE_ACTIVE=0
 CURRENT_JIT_REGISTERED=0
@@ -114,12 +115,32 @@ linux_runner_breaker_check(){
   fi
   return 0
 }
-linux_runner_breaker_record_deprecated(){
-  local vm="$1" out tripped
+linux_runner_breaker_record_completion(){
+  local vm="$1" log="$2" version="" outcome=runner_not_deprecated out tripped name detail
+  local lane="${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}"
+  # The runner wrapper can exit 0 after printing the refusal.
+  if [ -f "$log" ]; then
+    version="$(PYTHONPATH="$TARTCI_ROOT/scripts" python3 - "$log" <<'PYTHON'
+import sys
+from runner_version import find_deprecated
+
+with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
+    for line in log:
+        version = find_deprecated(line)
+        if version:
+            print(version)
+            break
+PYTHON
+)" || version=""
+  fi
+  if [ -n "$version" ]; then
+    outcome=runner_version_deprecated
+    note "[$vm] runner_version_deprecated: GitHub retired v$version in $GOLDEN; update it (tartci doctor runner-age)"
+  fi
   [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
-  out="$(linux_runner_breaker_call record --outcome runner_version_deprecated \
-    --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" \
-    --vm "$vm" --golden "$GOLDEN" --version "$TARTCI_ACTIONS_RUNNER_VERSION" 2>/dev/null || true)"
+  out="$(linux_runner_breaker_call record --outcome "$outcome" --lane "$lane" \
+    --vm "$vm" --golden "$GOLDEN" --version "$version" 2>/dev/null || true)"
+  [ "$outcome" = runner_version_deprecated ] || return 0
   while IFS=$'\t' read -r name detail; do
     [ -n "$name" ] && note "event=$name $detail"
   done < <(printf '%s' "$out" | python3 -c '
@@ -133,7 +154,7 @@ except (TypeError, ValueError):
   tripped="$(printf '%s' "$out" | python3 -c \
     'import json,sys; print(json.load(sys.stdin).get("tripped",False))' 2>/dev/null || printf false)"
   if [ "$tripped" = True ]; then
-    local detail="golden=$GOLDEN version=$TARTCI_ACTIONS_RUNNER_VERSION"
+    detail="golden=$GOLDEN version=$version"
     note "INCIDENT runner_version_deprecated $detail; no further Linux VMs will boot"
     tartci_record_incident runner_version_deprecated "$detail"
     return 75
@@ -223,6 +244,17 @@ discard_current_linux_vm(){
     kill -9 "$CURRENT_RUNNER_PID" 2>/dev/null || true
     wait "$CURRENT_RUNNER_PID" 2>/dev/null || true
   fi
+  if [ -n "$CURRENT_LOG_WRITER_PID" ]; then
+    exec 8>&-
+    if [ "$CURRENT_LOG_WRITER_CONNECTED" = 0 ]; then
+      kill "$CURRENT_LOG_WRITER_PID" 2>/dev/null || true
+    fi
+    wait "$CURRENT_LOG_WRITER_PID" 2>/dev/null || true
+    rm -f "$CURRENT_VM_LOGDIR/runner-output.pipe"
+  fi
+  if [ -n "$CURRENT_VM_LOGDIR" ]; then
+    linux_runner_breaker_record_completion "$CURRENT_VM" "$CURRENT_VM_LOGDIR/runner-output.log" || true
+  fi
   if [ -n "$CURRENT_RPID" ]; then
     kill -9 "$CURRENT_RPID" 2>/dev/null || true
     wait "$CURRENT_RPID" 2>/dev/null || true
@@ -244,6 +276,9 @@ discard_current_linux_vm(){
   CURRENT_VM_OWNED=0
   CURRENT_RPID=""
   CURRENT_RUNNER_PID=""
+  CURRENT_VM_LOGDIR=""
+  CURRENT_LOG_WRITER_PID=""
+  CURRENT_LOG_WRITER_CONNECTED=0
   CURRENT_STATE_DIR=""
   CURRENT_LEASE_ACTIVE=0
   CURRENT_JIT_REGISTERED=0
@@ -426,6 +461,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     runtime_emit_complete fail boot_failed 1 "$vm" "$vm" "" "$logdir"
     return 1
   fi
+  CURRENT_VM_LOGDIR="$logdir"
   if ! tartci_set_tart_vm_size "$vm" "$lease_cores" "$lease_mem"; then
     note "[$i] failed to size $vm to lease cores=$lease_cores mem_mb=${lease_mem:-golden}"
     discard_current_linux_vm
@@ -599,6 +635,23 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   note "[$i] vm $vm up at $ip — launching JIT runner (assignment_timeout=${IDLE_TIMEOUT}s, build_parallel=${build_parallel_effective}, one job)"
   write_state idle-wait
 
+  local runner_log_target="$logdir/runner-output.log"
+  if [ -n "$MAX_LOG_BYTES" ]; then
+    runner_log_target="$logdir/runner-output.pipe"
+    if ! mkfifo "$runner_log_target"; then
+      discard_current_linux_vm
+      return 1
+    fi
+    tartci_linux_capped_writer "$logdir/runner-output.log" "$MAX_LOG_BYTES" <"$runner_log_target" &
+    CURRENT_LOG_WRITER_PID=$!
+  fi
+  # Keep the capped writer waitable so teardown can classify the complete log.
+  if ! exec 8>"$runner_log_target"; then
+    discard_current_linux_vm
+    return 1
+  fi
+  CURRENT_LOG_WRITER_CONNECTED=1
+
   # Write the JIT config and run the agent once. A JIT runner processes exactly
   # one job and deregisters. The host cache binding above is mandatory so a
   # mount regression cannot silently turn every ephemeral job cold.
@@ -619,12 +672,9 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
      printf 'TARTCI_DIAG cmake_build_parallel_level=%s\n' \"\$CMAKE_BUILD_PARALLEL_LEVEL\" && \
      umask 0022 && runner_umask=\"\$(umask)\" && printf 'TARTCI_DIAG runner_umask=%s\n' \"\$runner_umask\" && \
      [ \"\$runner_umask\" = 0022 ] && ./run.sh --jitconfig \"\$(cat ~/jit.cfg)\"" \
-    > >(if [ -n "$MAX_LOG_BYTES" ]; then
-          tartci_linux_capped_writer "$logdir/runner-output.log" "$MAX_LOG_BYTES"
-        else
-          cat >"$logdir/runner-output.log"
-        fi) 2>&1 &
+    >&8 2>&1 8>&- &
   CURRENT_RUNNER_PID=$!
+  exec 8>&-
   if ! tartci_pool_lock_handoff_to_listener "$CURRENT_RUNNER_PID"; then
     note "[$i] listener exited before pool transition handoff"
     discard_current_linux_vm
@@ -653,12 +703,6 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     note "[$i] job ran past TARTCI_LINUX_MAX_JOB_SECS=${MAX_JOB_SECS}s — runner killed and VM discarded"
   elif [ "$run_status" -ne 0 ]; then
     note "[$i] runner exited non-zero (job failure or no job) — VM discarded"
-  fi
-  # Checked whatever the exit status: the runner's own wrapper can exit 0 after
-  # the listener reports that GitHub retired it.
-  if grep -q 'is deprecated and cannot receive messages' "$logdir/runner-output.log" 2>/dev/null; then
-    note "[$i] runner_version_deprecated: the golden's Actions runner agent is retired by GitHub; update it (tartci doctor runner-age)"
-    linux_runner_breaker_record_deprecated "$vm" || true
   fi
   t_done="$(now_epoch)"
   {

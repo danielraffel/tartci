@@ -838,9 +838,9 @@ class RunnerArchiveRefreshTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
 
     def test_the_real_pin_is_the_default_archive_the_guest_verifies(self) -> None:
-        source = MAC_JIT.read_text()
-        version = re.search(r"^DEFAULT_RUNNER_VERSION=(\S+)$", source, re.M).group(1)
-        digest = re.search(r"^DEFAULT_RUNNER_SHA256=([0-9a-f]{64})$", source, re.M).group(1)
+        pin = (ROOT / "providers/common/actions-runner-pin.lib.sh").read_text()
+        version = re.search(r'^TARTCI_ACTIONS_RUNNER_VERSION="([^"]+)"$', pin, re.M).group(1)
+        digest = re.search(r'^TARTCI_ACTIONS_RUNNER_MACOS_SHA256="([0-9a-f]{64})"$', pin, re.M).group(1)
         out = subprocess.run(["bash", str(MAC_JIT), "--print-runner-archive"], check=True,
                              capture_output=True, text=True, cwd=ROOT).stdout.strip()
         self.assertEqual(out, "https://github.com/actions/runner/releases/download/"

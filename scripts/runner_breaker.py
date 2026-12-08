@@ -32,6 +32,7 @@ One breaker per host, in BREAKER_DIR/breaker.json, shared by every lane:
   most one cooldown after it ends), a lane waiting at the drained admission gate
   undrains the pool (only a drain the breaker made itself, and only while
   the pool is still draining) and the breaker goes to probing.
+  A retired runner version keeps the Linux breaker open until explicit reset.
 * probing: exactly one lane is answered `probe` and boots one VM; the rest
   back off. Its connect closes the breaker (`runner_reachable`); its
   never_connected opens it again with a doubled cooldown. A probe that
@@ -62,7 +63,7 @@ no reads, no writes, no events. TARTCI_RUNNER_BREAKER_K,
 TARTCI_RUNNER_BREAKER_SPAN_SECS and TARTCI_RUNNER_BREAKER_COOLDOWN_SECS
 override the defaults.
 
-Usage: runner_breaker.py check --lane L | record --outcome connected|never_connected|runner_version_deprecated
+Usage: runner_breaker.py check --lane L | record --outcome connected|never_connected|runner_version_deprecated|runner_not_deprecated
 --lane L [--vm V] [--elapsed S] | cancel --lane L [--reason R] | tick [--pool-state S]
 | drained --rc N [--output TEXT] | operator --action on|off|drain|undrain [--self]
 | status [--json]. Every command but status prints {"action"?, "events": [...]};
@@ -248,6 +249,13 @@ def _open(state: Dict[str, Any], now: float, cause: str) -> List[Event]:
     return [("runner_unreachable", detail)]
 
 
+def open_reason(state: Dict[str, Any]) -> str:
+    trips = state.get("trips") or []
+    if trips and trips[-1].get("cause") == "runner_version_deprecated":
+        return "runner_version_deprecated"
+    return "runner_unreachable"
+
+
 def check(lane: str, now: Optional[float] = None) -> Dict[str, Any]:
     now = time.time() if now is None else now
     events: List[Event] = []
@@ -255,6 +263,10 @@ def check(lane: str, now: Optional[float] = None) -> Dict[str, Any]:
         current = state.get("state")
         if current == "closed":
             return {"action": "boot", "state": "closed", "events": events}
+        if open_reason(state) == "runner_version_deprecated":
+            # Older supervisors could leave this cause in probing.
+            state.update({"state": "open", "probe": None})
+            return {"action": "backoff", "state": "open", "events": events}
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
         if probe and now - float(probe.get("granted_at") or 0) > PROBE_REPORT_SECS:
             events.append(("runner_unreachable_probe",
@@ -286,6 +298,11 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
         current = state.get("state")
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
         is_probe = bool(probe and probe.get("lane") == lane)
+        if current != "closed" and open_reason(state) == "runner_version_deprecated":
+            return {"tripped": False, "state": current, "events": events}
+        if outcome == "runner_not_deprecated":
+            state["deprecated_streak"] = []
+            return {"tripped": False, "state": current, "events": events}
         if outcome == "connected":
             state["last_connected_at"] = iso(now)
             if current != "closed":
@@ -307,11 +324,11 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
                 rows.append({"vm": vm, "lane": lane, "golden": golden, "version": version, "at": now})
                 state["deprecated_streak"] = rows[-STREAK_KEEP:]
                 if len(rows) >= k_value():
+                    state.pop("next_probe_at", None)
+                    state.pop("cooldown_s", None)
                     state.update({
                         "state": "open",
                         "opened_at": now,
-                        "next_probe_at": now + cooldown_secs(),
-                        "cooldown_s": cooldown_secs(),
                         "probe": None,
                         "drain": {"requested_at": now, "by_breaker": False, "rc": None},
                     })
@@ -382,6 +399,7 @@ def tick(pool_state: str, now: Optional[float] = None) -> Dict[str, Any]:
         # Probing with the drain still the breaker's means an earlier undrain
         # did not complete: ask again. `pool undrain` clears by_breaker.
         due = (state.get("state") in ("open", "probing") and drain.get("by_breaker")
+               and open_reason(state) != "runner_version_deprecated"
                and pool_state == "draining" and now >= float(state.get("next_probe_at") or 0))
         if not due:
             return {"action": "wait", "events": events}
@@ -425,7 +443,7 @@ def operator(action: str, self_call: bool) -> Dict[str, Any]:
             state.clear()
             state.update(closed_state())
             state.update(kept)
-        elif action == "on" and before == "open":
+        elif action == "on" and before == "open" and open_reason(state) != "runner_version_deprecated":
             state["state"] = "probing"
             state["probe"] = None
             state["next_probe_at"] = time.time()
@@ -455,13 +473,11 @@ def status() -> Dict[str, Any]:
         "evidence": list(state.get("evidence") or [])[-k_value():],
     }
     if state.get("state") != "closed":
-        trips = state.get("trips") or []
-        out["reason"] = ("runner_version_deprecated"
-                         if trips and trips[-1].get("cause") == "runner_version_deprecated"
-                         else "runner_unreachable")
+        out["reason"] = open_reason(state)
         out["opened_at"] = iso(float(state.get("opened_at") or now))
         out["cooldown_s"] = state.get("cooldown_s")
-        out["next_probe_in_s"] = max(0, int(float(state.get("next_probe_at") or 0) - now))
+        out["next_probe_in_s"] = (None if out["reason"] == "runner_version_deprecated"
+                                  else max(0, int(float(state.get("next_probe_at") or 0) - now)))
         out["failed_probes"] = int(state.get("failed_probes") or 0)
         probe = state.get("probe")
         out["probe_lane"] = probe.get("lane") if isinstance(probe, dict) else None
@@ -481,7 +497,12 @@ def human(value: Dict[str, Any]) -> str:
             if value.get("streak") else ""
         return f"runner breaker: closed{tail}"
     vms = ", ".join(str(row.get("vm")) for row in value.get("evidence") or [])
-    return (f"runner breaker: {value['state'].upper()} (runner_unreachable since "
+    reason = value["reason"]
+    if reason == "runner_version_deprecated":
+        trip = value["last_trip"]
+        return (f"runner breaker: {value['state'].upper()} ({reason} since {value['opened_at']}; "
+                f"golden={trip.get('golden')} version={trip.get('version')}). Explicit reset required")
+    return (f"runner breaker: {value['state'].upper()} ({reason} since "
             f"{value.get('opened_at')}; next probe in {value.get('next_probe_in_s')}s; "
             f"failed probes {value.get('failed_probes')}; drain rc={value.get('drain', {}).get('rc')}; "
             f"never connected: {vms}). Reset: tartci pool undrain")
@@ -494,7 +515,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--lane", required=True)
     p = sub.add_parser("record")
     p.add_argument("--outcome", required=True,
-                   choices=("connected", "never_connected", "runner_version_deprecated"))
+                   choices=("connected", "never_connected", "runner_version_deprecated",
+                            "runner_not_deprecated"))
     p.add_argument("--lane", required=True)
     p.add_argument("--vm", default="")
     p.add_argument("--elapsed", type=int, default=None)
