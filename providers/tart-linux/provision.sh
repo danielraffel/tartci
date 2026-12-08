@@ -24,6 +24,8 @@ DISK=80; MEMORY=16384; CPU=8; SKIA_PLATFORM="linux-arm64"; ENABLE_ROSETTA=1
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MANIFEST="$ROOT/manifests/pulp.linux.toml"
 COMMON="$ROOT/providers/common"
+# shellcheck source=../common/actions-runner-pin.lib.sh
+. "$COMMON/actions-runner-pin.lib.sh"
 SOURCE_PIN_RESOLVER="$COMMON/pulp-source-pin.py"
 # The resolver imports tomllib; an operator ssh shell may resolve python3 to 3.9.
 # shellcheck source=../common/toml-python.lib.sh
@@ -96,11 +98,13 @@ run_guest_script(){
   if [ "$GUEST_TRANSPORT" = "ssh" ]; then
     # ssh-stdin: the guest script is fed by `run_guest_script <<'GUEST'`
     ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY" "$VM_USER@$IP" \
-      "SRC_REPO='$SRC_REPO' PULP_SHA='$PULP_SHA' SKIA_PLATFORM='$SKIA_PLATFORM' ENABLE_ROSETTA='$ENABLE_ROSETTA' PARENT_IDENTITY='$BASE' bash -s"
+      "SRC_REPO='$SRC_REPO' PULP_SHA='$PULP_SHA' SKIA_PLATFORM='$SKIA_PLATFORM' ENABLE_ROSETTA='$ENABLE_ROSETTA' PARENT_IDENTITY='$BASE' ACTIONS_RUNNER_VERSION='$TARTCI_ACTIONS_RUNNER_VERSION' ACTIONS_RUNNER_SHA256='$TARTCI_ACTIONS_RUNNER_LINUX_ARM64_SHA256' bash -s"
   else
     tart exec -i "$NAME" env \
       "SRC_REPO=$SRC_REPO" "PULP_SHA=$PULP_SHA" "SKIA_PLATFORM=$SKIA_PLATFORM" \
       "ENABLE_ROSETTA=$ENABLE_ROSETTA" "PARENT_IDENTITY=$BASE" \
+      "ACTIONS_RUNNER_VERSION=$TARTCI_ACTIONS_RUNNER_VERSION" \
+      "ACTIONS_RUNNER_SHA256=$TARTCI_ACTIONS_RUNNER_LINUX_ARM64_SHA256" \
       bash -s
   fi
 }
@@ -254,7 +258,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   libxfixes-dev libxi-dev libxinerama-dev libxkbcommon-dev libxrandr-dev \
   libxrender-dev libxss-dev libxtst-dev libwayland-dev wayland-protocols \
   libicu-dev \
-  cmake ninja-build clang lld ccache git git-lfs python3 \
+  cmake ninja-build clang lld ccache git git-lfs python3 curl \
   gcc-x86-64-linux-gnu g++-x86-64-linux-gnu \
   qemu-user-static binfmt-support
 
@@ -285,6 +289,26 @@ git -C "$HOME/pulp" clean -ffd
 # §3.6 — bake prebuilt Skia into the in-checkout external/skia-build so each CoW
 # clone gets it free. FindSkia auto-discovers it (no SKIA_DIR needed).
 cd "$HOME/pulp"
+
+# Install the exact Linux arm64 Actions Runner archive into the golden. The
+# archive digest is checked before extraction so a release tag cannot drift.
+runner_dir="$HOME/actions-runner"
+runner_tmp="$(mktemp)"
+runner_url="https://github.com/actions/runner/releases/download/v$ACTIONS_RUNNER_VERSION/actions-runner-linux-arm64-$ACTIONS_RUNNER_VERSION.tar.gz"
+curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 300 \
+  "$runner_url" -o "$runner_tmp"
+printf '%s  %s\n' "$ACTIONS_RUNNER_SHA256" "$runner_tmp" | sha256sum -c -
+runner_extract="$(mktemp -d)"
+tar -xzf "$runner_tmp" -C "$runner_extract"
+rm -f "$runner_tmp"
+mkdir -p "$runner_dir"
+find "$runner_dir" -mindepth 1 -maxdepth 1 ! -name .env ! -name .path -exec rm -rf -- {} +
+cp -R "$runner_extract"/. "$runner_dir"/
+rm -rf "$runner_extract"
+[ -x "$runner_dir/bin/Runner.Listener" ]
+[ "$("$runner_dir/bin/Runner.Listener" --version 2>/dev/null | head -n1)" = "$ACTIONS_RUNNER_VERSION" ]
+echo "• pinned Actions Runner $ACTIONS_RUNNER_VERSION ($ACTIONS_RUNNER_SHA256)"
+
 python3 tools/scripts/fetch_skia_for_release.py "$SKIA_PLATFORM"
 ls external/skia-build/build/*-gpu/lib/Release/libskia.a >/dev/null 2>&1 \
   && echo "• Skia baked OK ($SKIA_PLATFORM)" || { echo "✗ Skia bake missing libskia.a"; exit 1; }

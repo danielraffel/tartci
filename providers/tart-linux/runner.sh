@@ -35,6 +35,8 @@ set -euo pipefail
 # fresh auth). See the README 'Scan-blindness self-heal' section.
 
 TARTCI_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=providers/common/actions-runner-pin.lib.sh
+source "$TARTCI_ROOT/providers/common/actions-runner-pin.lib.sh"
 # shellcheck source=providers/common/pool.lib.sh
 source "$TARTCI_ROOT/providers/common/pool.lib.sh"
 # shellcheck source=../common/tart-home.lib.sh
@@ -46,6 +48,8 @@ VM_USER="${TARTCI_VM_USER:-${PULP_VM_USER:-admin}}"
 CACHE_ROOT="${TARTCI_CI_CACHE:-${PULP_CI_CACHE:-$HOME/.cache/tartci}}"
 LOGROOT="${TARTCI_LINUX_LOGS:-${PULP_LINUX_LOGS:-$HOME/VMs/logs/tartci-linux}}"
 GOLDEN="${TARTCI_LINUX_GOLDEN:-${PULP_LINUX_GOLDEN:-pulp-linux-build:latest}}"
+LINUX_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}"
+LINUX_RUNNER_BREAKER_SCRIPT="$TARTCI_ROOT/scripts/runner_breaker.py"
 REPO="${TARTCI_RUNNER_REPO:-${PULP_RUNNER_REPO:-Generous-Corp/pulp}}"
 LABELS="${TARTCI_RUNNER_LABELS:-${PULP_RUNNER_LABELS:-self-hosted,Linux,ARM64,pulp-build-linux}}"
 RUNNER_GROUP_ID="${TARTCI_RUNNER_GROUP_ID:-${PULP_RUNNER_GROUP_ID:-1}}"
@@ -84,6 +88,58 @@ die(){ printf '\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 now_epoch(){ date +%s; }
 elapsed(){ awk -v start="$1" -v end="$2" 'BEGIN { printf "%.1f", end - start }'; }
 prefix_guest_log(){ [ -f "$1" ] && LC_ALL=C sed 's/^/[guest] /' "$1" >&2 || true; }
+tartci_record_incident(){
+  local kind="$1" detail="$2" file
+  detail="$(printf '%s' "$detail" | tr '"\\' "''")"
+  file="${TARTCI_INCIDENTS_FILE:-$HOME/.tartci/state/incidents.jsonl}"
+  mkdir -p "$(dirname "$file")" 2>/dev/null || true
+  printf '{"ts":"%s","incident":"%s","host":"%s","runner":"%s","detail":"%s"}\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$kind" \
+    "$(hostname -s 2>/dev/null || echo unknown)" \
+    "${TARTCI_QUEUE_LANE_ID:-tart-linux}" "$detail" >>"$file" 2>/dev/null || true
+}
+linux_runner_breaker_call(){
+  TARTCI_RUNNER_BREAKER_DIR="$LINUX_RUNNER_BREAKER_DIR" \
+    python3 "$LINUX_RUNNER_BREAKER_SCRIPT" "$@"
+}
+linux_runner_breaker_check(){
+  local action
+  [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
+  action="$(linux_runner_breaker_call check \
+    --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" 2>/dev/null |
+    python3 -c 'import json,sys; print(json.load(sys.stdin).get("action","boot"))' 2>/dev/null || printf boot)"
+  if [ "$action" = backoff ]; then
+    note "runner_version_deprecated breaker is holding Linux lane; no VM will boot"
+    return 75
+  fi
+  return 0
+}
+linux_runner_breaker_record_deprecated(){
+  local vm="$1" out tripped
+  [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
+  out="$(linux_runner_breaker_call record --outcome runner_version_deprecated \
+    --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" \
+    --vm "$vm" --golden "$GOLDEN" --version "$TARTCI_ACTIONS_RUNNER_VERSION" 2>/dev/null || true)"
+  while IFS=$'\t' read -r name detail; do
+    [ -n "$name" ] && note "event=$name $detail"
+  done < <(printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    for name, detail in json.load(sys.stdin).get("events") or []:
+        print("%s\t%s" % (name, detail))
+except (TypeError, ValueError):
+    pass
+' 2>/dev/null)
+  tripped="$(printf '%s' "$out" | python3 -c \
+    'import json,sys; print(json.load(sys.stdin).get("tripped",False))' 2>/dev/null || printf false)"
+  if [ "$tripped" = True ]; then
+    local detail="golden=$GOLDEN version=$TARTCI_ACTIONS_RUNNER_VERSION"
+    note "INCIDENT runner_version_deprecated $detail; no further Linux VMs will boot"
+    tartci_record_incident runner_version_deprecated "$detail"
+    return 75
+  fi
+  return 0
+}
 
 # shellcheck source=providers/common/vm-lease.lib.sh
 source "$TARTCI_ROOT/providers/common/vm-lease.lib.sh"
@@ -315,6 +371,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   local t_start t_booted t_runner_done t_done logdir run_status=0
   local state_dir rpid="" ip=""
   t_start="$(now_epoch)"
+  linux_runner_breaker_check || return 75
   if ! tartci_pool_lock_absent; then
     note "[$i] pool transition lock exists before VM allocation — deferring without boot"
     return 75
@@ -601,6 +658,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   # the listener reports that GitHub retired it.
   if grep -q 'is deprecated and cannot receive messages' "$logdir/runner-output.log" 2>/dev/null; then
     note "[$i] runner_version_deprecated: the golden's Actions runner agent is retired by GitHub; update it (tartci doctor runner-age)"
+    linux_runner_breaker_record_deprecated "$vm" || run_status=75
   fi
   t_done="$(now_epoch)"
   {
@@ -667,6 +725,11 @@ if [ "$LOOP" = 1 ]; then
   blind=0
   BLIND_MAX="${TARTCI_SCAN_BLIND_MAX:-$(( (180 + POLL - 1) / POLL ))}"
   while true; do
+    if ! linux_runner_breaker_check; then
+      linux_heartbeat runner-version-deprecated || true
+      sleep "$POLL"
+      continue
+    fi
     if ! tartci_pool_admission_open; then
       note "pool $(tartci_pool_read_state) — no new Linux admission; waiting ${POLL}s"
       linux_heartbeat pool-off || true

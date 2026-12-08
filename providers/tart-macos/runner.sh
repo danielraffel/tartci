@@ -107,6 +107,8 @@
 set -euo pipefail
 
 TARTCI_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=providers/common/actions-runner-pin.lib.sh
+source "$TARTCI_ROOT/providers/common/actions-runner-pin.lib.sh"
 # shellcheck source=providers/common/pool.lib.sh
 source "$TARTCI_ROOT/providers/common/pool.lib.sh"
 # shellcheck source=providers/tart-macos/lifecycle.lib.sh

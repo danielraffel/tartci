@@ -12,8 +12,14 @@ tartci prepare linux
 This runs `providers/tart-linux/provision.sh`. It is the repository's
 Pulp-oriented Linux bake: it pulls the configured Ubuntu arm64 base, creates a
 Tart VM, installs the build dependencies and ccache, enables Rosetta support,
-and prepares the Pulp dependencies used by the Linux lane. The host cache is
+installs the pinned Linux arm64 Actions Runner release, and prepares the Pulp
+dependencies used by the Linux lane. The host cache is
 mounted when the lane runs; it is not part of this bake command.
+
+The runner release is shared with the macOS lane at version `2.338.2`. The
+recipe verifies the Linux arm64 archive SHA-256 before extracting it into
+`~/actions-runner`. Re-run the recipe when the Actions Runner version is
+retired.
 
 The default image name is `pulp-linux-build`. Use provider options such as
 `--name`, `--base`, `--cpu`, `--memory`, and `--disk` to change the bake. Pin

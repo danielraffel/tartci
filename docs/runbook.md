@@ -3884,12 +3884,18 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
 - **Runtime symptom.** The macOS supervisor backs off and records
   `runner_version_deprecated` when a listener says it is retired. The Linux
   supervisor also logs a named `runner_version_deprecated:` line for the same
-  output, whatever the runner's exit status.
+  output, whatever the runner's exit status. Three consecutive Linux VM
+  retirements open the Linux runner breaker, write a
+  `runner_version_deprecated` incident with the golden and version, and stop
+  new Linux VM boots until the breaker is reset. Linux keeps this breaker in
+  `~/.tartci/state/linux-runner-breaker/breaker.json`, separate from the
+  host-wide runner-connectivity breaker.
 - **Remedy, macOS.** Bump `DEFAULT_RUNNER_VERSION` and its checksum in
   `providers/tart-macos/runner.sh`.
-- **Remedy, Linux.** Boot the golden, replace `~/actions-runner` with the
-  current `actions-runner-linux-arm64` release (keep `.env` and `.path`), shut
-  it down, then record what it now carries:
+- **Remedy, Linux.** Re-run `tartci prepare linux` so the recipe downloads the
+  pinned `actions-runner-linux-arm64` archive and verifies its SHA-256 before
+  replacing the golden's `~/actions-runner`. The current pin is `2.338.2`.
+  After installing the refreshed golden, record what it carries:
 
       python3 scripts/runner_age.py record --golden pulp-linux-build --version <version> --source operator
       tartci fleet-macos tool-freshness --refresh

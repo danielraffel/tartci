@@ -62,7 +62,7 @@ no reads, no writes, no events. TARTCI_RUNNER_BREAKER_K,
 TARTCI_RUNNER_BREAKER_SPAN_SECS and TARTCI_RUNNER_BREAKER_COOLDOWN_SECS
 override the defaults.
 
-Usage: runner_breaker.py check --lane L | record --outcome connected|never_connected
+Usage: runner_breaker.py check --lane L | record --outcome connected|never_connected|runner_version_deprecated
 --lane L [--vm V] [--elapsed S] | cancel --lane L [--reason R] | tick [--pool-state S]
 | drained --rc N [--output TEXT] | operator --action on|off|drain|undrain [--self]
 | status [--json]. Every command but status prints {"action"?, "events": [...]};
@@ -145,7 +145,7 @@ def iso(ts: float) -> str:
 
 
 def closed_state() -> Dict[str, Any]:
-    return {"state": "closed", "streak": [], "failed_probes": 0}
+    return {"state": "closed", "streak": [], "deprecated_streak": [], "failed_probes": 0}
 
 
 def read_state(path: Optional[pathlib.Path] = None) -> Dict[str, Any]:
@@ -278,7 +278,7 @@ def check(lane: str, now: Optional[float] = None) -> Dict[str, Any]:
 
 
 def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
-           now: Optional[float] = None) -> Dict[str, Any]:
+           now: Optional[float] = None, golden: str = "", version: str = "") -> Dict[str, Any]:
     now = time.time() if now is None else now
     events: List[Event] = []
     tripped = False
@@ -298,8 +298,38 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
                 state.update(kept)
             else:
                 state["streak"] = []
+                state["deprecated_streak"] = []
                 state["failed_probes"] = 0
             return {"tripped": False, "state": "closed", "events": events}
+        if outcome == "runner_version_deprecated":
+            if current == "closed":
+                rows = list(state.get("deprecated_streak") or [])
+                rows.append({"vm": vm, "lane": lane, "golden": golden, "version": version, "at": now})
+                state["deprecated_streak"] = rows[-STREAK_KEEP:]
+                if len(rows) >= k_value():
+                    state.update({
+                        "state": "open",
+                        "opened_at": now,
+                        "next_probe_at": now + cooldown_secs(),
+                        "cooldown_s": cooldown_secs(),
+                        "probe": None,
+                        "drain": {"requested_at": now, "by_breaker": False, "rc": None},
+                    })
+                    trips = list(state.get("trips") or [])
+                    trips.append({
+                        "at": iso(now), "cause": "runner_version_deprecated",
+                        "golden": golden, "version": version,
+                        "streak": len(rows),
+                        "vms": ",".join(str(row.get("vm") or "") for row in rows[-k_value():]),
+                    })
+                    state["trips"] = trips[-TRIPS_KEEP:]
+                    events.append((
+                        "runner_version_deprecated",
+                        f"golden={golden} version={version} streak={len(rows)} "
+                        f"vms={','.join(str(row.get('vm') or '') for row in rows[-k_value():])}",
+                    ))
+                    return {"tripped": True, "state": "open", "events": events}
+            return {"tripped": False, "state": state.get("state"), "events": events}
         row = {"vm": vm, "lane": lane, "at": now}
         if elapsed is not None:
             row["listener_s"] = elapsed
@@ -307,6 +337,7 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
         evidence.append(dict(row, at=iso(now)))
         state["evidence"] = evidence[-EVIDENCE_KEEP:]
         if current == "closed":
+            state["deprecated_streak"] = []
             streak = live_streak(state, now)
             # Lanes that failed in the same blip are one event.
             collapse = _int_env("TARTCI_RUNNER_BREAKER_COLLAPSE_SECS", COLLAPSE_SECS, 0)
@@ -416,6 +447,7 @@ def status() -> Dict[str, Any]:
         "enabled": True,
         "state": state.get("state"),
         "streak": len(live_streak(state, now)),
+        "deprecated_streak": len(state.get("deprecated_streak") or []),
         "k": k_value(),
         "span_s": span_secs(),
         "claims_withheld": claims_withheld(state),
@@ -423,7 +455,10 @@ def status() -> Dict[str, Any]:
         "evidence": list(state.get("evidence") or [])[-k_value():],
     }
     if state.get("state") != "closed":
-        out["reason"] = "runner_unreachable"
+        trips = state.get("trips") or []
+        out["reason"] = ("runner_version_deprecated"
+                         if trips and trips[-1].get("cause") == "runner_version_deprecated"
+                         else "runner_unreachable")
         out["opened_at"] = iso(float(state.get("opened_at") or now))
         out["cooldown_s"] = state.get("cooldown_s")
         out["next_probe_in_s"] = max(0, int(float(state.get("next_probe_at") or 0) - now))
@@ -458,10 +493,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("check")
     p.add_argument("--lane", required=True)
     p = sub.add_parser("record")
-    p.add_argument("--outcome", required=True, choices=("connected", "never_connected"))
+    p.add_argument("--outcome", required=True,
+                   choices=("connected", "never_connected", "runner_version_deprecated"))
     p.add_argument("--lane", required=True)
     p.add_argument("--vm", default="")
     p.add_argument("--elapsed", type=int, default=None)
+    p.add_argument("--golden", default="")
+    p.add_argument("--version", default="")
     p = sub.add_parser("cancel")
     p.add_argument("--lane", required=True)
     p.add_argument("--reason", default="pre_launch")
@@ -486,7 +524,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "check":
         result = check(args.lane)
     elif args.command == "record":
-        result = record(args.outcome, args.lane, args.vm, args.elapsed)
+        result = record(args.outcome, args.lane, args.vm, args.elapsed,
+                        golden=args.golden, version=args.version)
     elif args.command == "cancel":
         result = cancel(args.lane, args.reason)
     elif args.command == "tick":

@@ -28,6 +28,7 @@ from test_guest_heartbeat import Listener  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "providers" / "tart-macos" / "runner-breaker.lib.sh"
 RUNNER = ROOT / "providers" / "tart-macos" / "runner.sh"
+LINUX_RUNNER = ROOT / "providers" / "tart-linux" / "runner.sh"
 
 
 class BreakerTestCase(unittest.TestCase):
@@ -51,6 +52,31 @@ class BreakerTestCase(unittest.TestCase):
 
 
 class TripTests(BreakerTestCase):
+    def test_three_deprecated_linux_runner_outcomes_trip_and_report_incident(self) -> None:
+        outcomes = [
+            rb.record("runner_version_deprecated", "linux", f"vm{i}", None,
+                      now=i, golden="fleet-handbook-linux-build", version="2.338.2")
+            for i in range(3)
+        ]
+        self.assertEqual([result["tripped"] for result in outcomes], [False, False, True])
+        self.assertEqual(self.state()["state"], "open")
+        name, detail = outcomes[-1]["events"][0]
+        self.assertEqual(name, "runner_version_deprecated")
+        self.assertIn("golden=fleet-handbook-linux-build", detail)
+        self.assertIn("version=2.338.2", detail)
+        self.assertEqual(rb.check("linux", now=4)["action"], "backoff")
+
+    def test_mixed_linux_runner_outcomes_clear_the_deprecated_streak(self) -> None:
+        rb.record("runner_version_deprecated", "linux", "vm1", None, now=0,
+                  golden="fleet-handbook-linux-build", version="2.338.2")
+        rb.record("never_connected", "linux", "vm2", None, now=1)
+        rb.record("runner_version_deprecated", "linux", "vm3", None, now=2,
+                  golden="fleet-handbook-linux-build", version="2.338.2")
+        rb.record("runner_version_deprecated", "linux", "vm4", None, now=3,
+                  golden="fleet-handbook-linux-build", version="2.338.2")
+        self.assertEqual(self.state()["state"], "closed")
+        self.assertEqual(len(self.state()["deprecated_streak"]), 2)
+
     def test_three_never_connected_vms_spanning_ten_minutes_trip_it(self) -> None:
         self.assertFalse(self.fail_vm(0, vm="v1")["tripped"])
         self.assertFalse(self.fail_vm(360, lane="lane-b", vm="v2")["tripped"])
@@ -462,6 +488,13 @@ class RunnerWiringTests(unittest.TestCase):
         source = RUNNER.read_text()
         gate = source.index('note "pool $(tartci_pool_read_state) — no new macOS admission; waiting ${POLL}s"')
         self.assertIn("tartci_runner_breaker_tick", source[gate:gate + 400])
+
+    def test_linux_runner_records_deprecated_signature_and_checks_before_boot(self) -> None:
+        source = LINUX_RUNNER.read_text()
+        self.assertIn("linux_runner_breaker_record_deprecated", source)
+        self.assertIn("runner_version_deprecated", source)
+        self.assertLess(source.index("linux_runner_breaker_check || return 75"),
+                        source.index('tart clone "$GOLDEN" "$vm"'))
 
 
 if __name__ == "__main__":
