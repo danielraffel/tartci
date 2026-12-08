@@ -394,7 +394,8 @@ class SupervisorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "runner-output.log").write_text(log_text)
             script = ('set -euo pipefail\nnote(){ printf "%s\\n" "$*"; }\n'
-                      f'i=7; logdir="{tmp}"; run_status={run_status}\n' + self.refusal_block())
+                      'linux_runner_breaker_record_deprecated(){ return 0; }\n'
+                      f'i=7; vm=linux-ephr-test-7; logdir="{tmp}"; run_status={run_status}\n' + self.refusal_block())
             done = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
