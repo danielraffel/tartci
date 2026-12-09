@@ -396,7 +396,10 @@ class SurfaceTests(unittest.TestCase):
         # A quarantine file is a recovery contract only when the breaker writes one.
         if ".invalid." not in breaker:
             self.assertNotIn("breaker.json.invalid", section)
-        self.assertIn("automatic stopping applies only to them", section)
+        self.assertIn("Only isolated lanes can create a block", section)
+        self.assertIn("Every lane using the blocked golden obeys that block", section)
+        source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
+        self.assertIn("follow the Linux golden recovery procedure before resetting", source)
         override = 'TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}"'
         # status is lenient, so the reset inventory is gated on the strict validate.
         self.assertLess(section.index(override + " python3 scripts/runner_breaker.py validate"),
@@ -644,6 +647,15 @@ for i in 1 2 3; do attempt || exit $?; done
             cleanup = source[source.index("discard_current_linux_vm(){"):source.index("handle_linux_runner_signal(){")]
             self.assertIn("CURRENT_GUEST_AUTHENTICATED=0", cleanup)
 
+    def test_unexpected_breaker_process_failure_holds_linux_boot(self):
+        source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
+        helpers = source[source.index("linux_runner_floor_key(){"):source.index("linux_runner_retired_version(){")]
+        script = "note(){ echo \"$*\" >&2; }; linux_runner_breaker_call(){ return 1; }; GOLDEN=g\n"
+        out = subprocess.run(["bash", "-c", script + helpers + "linux_runner_breaker_check"],
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 75, out.stderr)
+        self.assertIn("lookup failed unexpectedly (rc=1)", out.stderr)
+
     def test_stale_log_removal_failure_stops_even_in_or_list(self):
         source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
         start = source.index("run_one(){")
@@ -687,14 +699,14 @@ TART_HOME=x LOGROOT=x
             def rc(*args):
                 return subprocess.run(["python3", str(HERE / "runner_breaker.py"), *args],
                                       env=env, capture_output=True, text=True).returncode
-            self.assertEqual(rc("blocked", "--golden", "g"), 1)
+            self.assertEqual(rc("blocked", "--golden", "g"), 3)
             for at in range(3):
                 rc("record", "--outcome", "runner_version_deprecated", "--lane", "l", "--vm", f"v{at}",
                    "--golden", "g", "--version", "2.336.0")
             os.chmod(tmp, 0o500)  # a state write would now fail
             try:
                 self.assertEqual(rc("blocked", "--golden", "g"), 0)
-                self.assertEqual(rc("blocked", "--golden", "other"), 1)
+                self.assertEqual(rc("blocked", "--golden", "other"), 3)
             finally:
                 os.chmod(tmp, 0o700)
             (Path(tmp) / "breaker.json").write_text("{not json")

@@ -220,6 +220,19 @@ class TripTests(BreakerTestCase):
         self.assertEqual(rb.validate(), 2)
         self.assertEqual(rb.main(["validate"]), 2)
 
+    def test_deeply_nested_json_is_unreadable_to_both_breaker_commands(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        depth = sys.getrecursionlimit() + 100
+        raw = "[" * depth + "0" + "]" * depth
+        path.write_text(raw)
+        for command in (("blocked", "--golden", "g"), ("validate",)):
+            with self.subTest(command=command):
+                result = subprocess.run([sys.executable, str(ROOT / "scripts/runner_breaker.py"),
+                                         *command], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(path.read_text(), raw)
+
     def test_validate_zero_means_the_documented_status_inventory_reads(self) -> None:
         directory = self.tmp / "b"
         directory.mkdir()

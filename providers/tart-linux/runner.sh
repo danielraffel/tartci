@@ -121,11 +121,11 @@ linux_runner_breaker_check(){
     rc=0
     linux_runner_breaker_call blocked --golden "$key" 2>/dev/null || rc=$?
     case "$rc" in
-      0) note "runner_version_deprecated breaker is holding $key; no VM will boot (explicit reset required; verify a repaired golden with --smoke first)"
+      0) note "runner_version_deprecated breaker is holding $key; no VM will boot (follow the Linux golden recovery procedure before resetting)"
          return 75;;
       2) note "ERROR runner breaker state unreadable ($LINUX_RUNNER_BREAKER_DIR); holding the Linux lane until it is repaired or reset"
          return 75;;
-      1) ;;
+      3) ;;
       *) note "ERROR runner breaker lookup failed unexpectedly (rc=$rc); holding the Linux lane"
          return 75;;
     esac

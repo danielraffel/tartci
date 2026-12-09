@@ -275,7 +275,7 @@ def validate() -> int:
     except FileNotFoundError:
         print("missing: reads as closed")
         return 0
-    except (OSError, ValueError) as exc:  # includes UnicodeDecodeError
+    except (OSError, ValueError, RecursionError) as exc:  # includes UnicodeDecodeError
         print(f"invalid: {path} cannot be read or parsed ({exc.__class__.__name__})")
         return 2
     problems = []
@@ -308,8 +308,8 @@ def validate() -> int:
 
 
 def blocked(golden: str) -> int:
-    """Read-only: 0 when GOLDEN's retired runner keeps it from booting, 1 when
-    it may boot, 2 when a breaker file exists but cannot be read or understood.
+    """Read-only: 0 when the golden is blocked, 2 when the state is unreadable,
+    and 3 when the golden may boot.
 
     Takes no lock and writes nothing, so a full disk or an unwritable state
     directory cannot turn a recorded block into a boot.
@@ -317,14 +317,14 @@ def blocked(golden: str) -> int:
     try:
         value = json.loads(breaker_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return 1
-    except (OSError, ValueError):  # includes UnicodeDecodeError
+        return 3
+    except (OSError, ValueError, RecursionError):  # includes UnicodeDecodeError
         return 2
     if not isinstance(value, dict):
         return 2
     if "deprecated_blocks" in value and not isinstance(value["deprecated_blocks"], dict):
         return 2
-    return 0 if golden and golden in deprecated_blocks(value) else 1
+    return 0 if golden and golden in deprecated_blocks(value) else 3
 
 
 def check(lane: str, now: Optional[float] = None, golden: str = "") -> Dict[str, Any]:

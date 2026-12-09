@@ -3893,10 +3893,10 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   It stops the affected boots until an operator resets it. Persistent
   writes require successful SSH verification against this boot's virtio host-key
   pin. Unauthenticated observations fail the attempt and log an incident without
-  changing breaker state. Only isolated lanes, whose SSH pins the guest host
-  key, verify guest identity, so automatic stopping applies only to them. On the
-  default non-isolated lane a genuine refusal fails each attempt, and the next
-  poll can boot the same golden again until an operator refreshes it. For an
+  changing breaker state. Only isolated lanes can create a block because they
+  pin the guest host key. Every lane using the blocked golden obeys that block.
+  On a non-isolated lane without a matching block, a refusal fails the current
+  attempt and the next poll may boot the same golden again. For an
   authenticated boot without a refusal, a log line with
   `Listening for Jobs` or `Running job:` clears that golden's streak.
   A missing or unreadable log leaves the streak unchanged.
