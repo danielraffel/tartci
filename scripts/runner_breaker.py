@@ -288,6 +288,9 @@ def validate() -> int:
                            ("deprecated_blocks", dict)):
             if name in value and not isinstance(value[name], kind):
                 problems.append(f"{name} is not a {kind.__name__}")
+        rows = value.get("deprecated_streak")
+        if isinstance(rows, list) and any(not isinstance(row, dict) for row in rows):
+            problems.append("deprecated_streak has a row that is not an object")
     if not problems:
         # The recovery inventory is status's own output, so validation passes only
         # when status renders this file in both forms; no second schema can drift.

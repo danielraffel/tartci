@@ -230,6 +230,7 @@ class TripTests(BreakerTestCase):
             {"state": "closed", "deprecated_blocks": {"g": "2.336.0"}},
             {"state": "closed", "deprecated_blocks": blocks, "trips": 3},
             {"state": "open", "deprecated_blocks": blocks, "opened_at": "soon"},
+            {"state": "closed", "deprecated_streak": ["g"]},
             {"state": "closed", "deprecated_blocks": blocks},
         ]
         for value in cases:
@@ -248,6 +249,10 @@ class TripTests(BreakerTestCase):
         path.write_text(json.dumps(cases[0]))
         with mock.patch("sys.stdout"):
             self.assertEqual(rb.main(["validate"]), 2)  # the reviewer's case
+        # A row the outcome writers would call .get() on must fail validation.
+        path.write_text(json.dumps({"state": "closed", "deprecated_streak": ["g"]}))
+        with mock.patch("sys.stdout"):
+            self.assertEqual(rb.main(["validate"]), 2)
         path.write_text(json.dumps(cases[-1]))
         with mock.patch("sys.stdout"):
             self.assertEqual(rb.main(["validate"]), 0)
