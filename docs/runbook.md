@@ -3890,10 +3890,18 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   the breaker for that golden only, write a
   `runner_version_deprecated` incident with the golden and the version from the
   refusal log, and stop new boots of that golden until an explicit reset. Only the
-  listener's output before it takes a job counts as a refusal. Any completed VM
+  listener's output before it takes a job counts as a refusal, and persistent
+  writes require successful SSH verification against this boot's virtio host-key
+  pin. Unauthenticated observations fail the attempt and log an incident without
+  changing breaker state. Any authenticated completed VM
   of that golden without one clears its streak; other goldens do not affect it.
   Linux keeps this breaker in `~/.tartci/state/linux-runner-breaker/breaker.json`,
   separate from the host-wide runner-connectivity breaker.
+  Invalid breaker JSON or state is an error: a locked update preserves it as
+  `breaker.json.invalid.<timestamp>` and refuses to create fresh state while
+  that quarantined file remains and no repaired `breaker.json` exists. Preserve
+  the evidence and repair the state (including its recorded blocks) before
+  retrying; deleting the live file alone does not clear this error.
 - **Remedy, macOS.** Update the shared version and the platform archive
   checksums in `providers/common/actions-runner-pin.lib.sh`.
 - **Remedy, Linux.** If the version in the shared pin itself is the retired one,
@@ -3923,7 +3931,19 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   once. Only after the refreshed golden is recorded, reset the Linux breaker from
   the TartCI checkout on each affected host. The breaker blocks per golden, so
   the reset releases every blocked golden on the host; check that each one was
-  refreshed first (`runner_breaker.py status` names them):
+  refreshed and verified first. List the blocked Linux goldens using the same
+  state directory as the reset:
+
+      TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py status --json
+
+  For each listed golden (including each version-floor entry), refresh and record
+  its version as above, then run its configured lane's smoke check with that
+  lane's isolation environment and minimum version unchanged:
+
+      TARTCI_LINUX_GOLDEN="<the lane's golden>" providers/tart-linux/runner.sh --smoke
+
+  Verify every listed golden passes before the host-wide reset. If any golden
+  remains unverified, do not reset:
 
       TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py operator --action undrain
 

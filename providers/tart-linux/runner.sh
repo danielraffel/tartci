@@ -79,6 +79,7 @@ CURRENT_RUNNER_PID=""
 CURRENT_VM_LOGDIR=""
 CURRENT_LOG_WRITER_PID=""
 CURRENT_LOG_WRITER_CONNECTED=0
+CURRENT_GUEST_AUTHENTICATED=0
 CURRENT_BREAKER_RECORDED=0
 CURRENT_STATE_DIR=""
 CURRENT_LEASE_ACTIVE=0
@@ -176,6 +177,14 @@ linux_runner_breaker_record_outcome(){
   fi
   [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
   [ "${SMOKE:-0}" = 1 ] && return 0
+  # Neither retirement evidence nor streak resets may come from an unverified peer.
+  if [ "${CURRENT_GUEST_AUTHENTICATED:-0}" != 1 ]; then
+    if [ -n "$version" ]; then
+      note "INCIDENT runner_retirement_unauthenticated golden=$key version=$version; current attempt fails, persistent breaker unchanged"
+      tartci_record_incident runner_retirement_unauthenticated "golden=$key version=$version"
+    fi
+    return 0
+  fi
   out="$(linux_runner_breaker_call record --outcome "$outcome" --lane "$lane" \
     --vm "$vm" --golden "$key" --version "$version" 2>/dev/null)" || {
     note "ERROR [$vm] runner breaker could not record $outcome ($LINUX_RUNNER_BREAKER_DIR); it cannot accumulate retirements until it is writable"
@@ -322,6 +331,7 @@ discard_current_linux_vm(){
   CURRENT_LOG_WRITER_PID=""
   CURRENT_LOG_WRITER_CONNECTED=0
   CURRENT_BREAKER_RECORDED=0
+  CURRENT_GUEST_AUTHENTICATED=0
   CURRENT_STATE_DIR=""
   CURRENT_LEASE_ACTIVE=0
   CURRENT_JIT_REGISTERED=0
@@ -448,6 +458,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   local build_parallel_effective
   local t_start t_booted t_runner_done t_done logdir run_status=0
   local state_dir rpid="" ip="" below_floor="" retired_version=""
+  CURRENT_GUEST_AUTHENTICATED=0
   t_start="$(now_epoch)"
   linux_runner_breaker_check || return 75
   if ! tartci_pool_lock_absent; then
@@ -462,7 +473,10 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   tartci_prepare_and_check_disk_root_observed "$logdir" "" "" tart-linux \
     "${TARTCI_QUEUE_LANE_ID:-tart-linux}" "${TARTCI_RUNNER_NAME:-$vm}" || return $?
   # A reused log directory must not carry a previous VM's refusal into this one.
-  rm -f "$logdir/runner-output.log" "$logdir/runner-output.pipe"
+  if ! rm -f "$logdir/runner-output.log" "$logdir/runner-output.pipe"; then
+    note "ERROR [$i] stale listener log could not be cleared; refusing this attempt"
+    return 1
+  fi
   state_dir="$(tartci_provider_state_dir tart-linux)"
   write_state(){
     TARTCI_STATE_LABELS="$LABELS" \
@@ -555,9 +569,17 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   for _ in $(seq 1 90); do ssh -n ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" true 2>/dev/null && { sshok=1; break; }; sleep 2; done
   if [ "$sshok" != 1 ]; then
     note "[$i] no SSH on $vm after 180s — discarding (won't run a job on an unreachable VM)"
+    if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then
+      tartci_record_incident guest_identity_unverified "vm=$vm pinned SSH verification failed; no persistent retirement record"
+    fi
     discard_current_linux_vm
     runtime_emit_complete fail ssh_failed 1 "$vm" "$vm" "" "$logdir"
     return 1
+  fi
+  # Successful SSH with this boot's virtio pin proves identity. Non-isolated
+  # lanes retain their transport but cannot write persistent retirement state.
+  if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then
+    CURRENT_GUEST_AUTHENTICATED=1
   fi
   t_booted="$(now_epoch)"
   if tartci_linux_guest_harden_enabled; then

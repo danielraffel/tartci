@@ -383,10 +383,15 @@ class SurfaceTests(unittest.TestCase):
         self.assertIn("<the lane's golden>", section)
         self.assertIn("TARTCI_RUNNER_BREAKER_DIR=", section)
         self.assertIn("runner_breaker.py operator --action undrain", section)
+        override = 'TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}"'
+        self.assertIn(override + " python3 scripts/runner_breaker.py status --json", section)
+        self.assertIn(override + " python3 scripts/runner_breaker.py operator --action undrain", section)
+        self.assertIn("Verify every listed golden passes before the host-wide reset", section)
+        self.assertIn("providers/tart-linux/runner.sh --smoke", section)
 
 
 class SupervisorTests(unittest.TestCase):
-    def complete_fake_vms(self, logs, capped=False, runner_status=0, goldens=None, floor_logs=None):
+    def complete_fake_vms(self, logs, capped=False, runner_status=0, goldens=None, floor_logs=None, authenticated=True):
         root = HERE.parent
         supervisor = (root / "providers/tart-linux/runner.sh").read_text()
         helpers = supervisor[supervisor.index("note(){"):supervisor.index("# shellcheck source=providers/common/vm-lease.lib.sh")]
@@ -404,6 +409,9 @@ class SupervisorTests(unittest.TestCase):
                     (logdir / "golden-checks.log").write_text(floor_logs[index])
                 if text is not None:
                     (logdir / ("fixture.log" if capped else "runner-output.log")).write_text(text)
+            (scratch / "breaker").mkdir()
+            initial = '{"state": "closed", "streak": [], "deprecated_blocks": {}, "deprecated_streak": []}'
+            (scratch / "breaker/breaker.json").write_text(initial)
             setup = "open_runner_output(){\n" + log_setup + "}\n"
             script = r"""
 source "$TARTCI_ROOT/providers/tart-linux/lane-isolation.lib.sh"
@@ -416,6 +424,7 @@ for logdir in "$@"; do
     CURRENT_VM_LOGDIR="$logdir"
     CURRENT_VM_OWNED=1
     CURRENT_CLEANED_UP=0 CURRENT_BREAKER_RECORDED=0
+    CURRENT_GUEST_AUTHENTICATED="$TEST_AUTHENTICATED"
     CURRENT_RUNNER_PID="" CURRENT_RPID="" CURRENT_LOG_WRITER_PID=""
     CURRENT_LEASE_ACTIVE=0 CURRENT_STATE_DIR="" CURRENT_JIT_REGISTERED=0
     if [ -n "$MAX_LOG_BYTES" ]; then
@@ -445,13 +454,125 @@ done
                      "LINUX_RUNNER_BREAKER_DIR": str(scratch / "breaker"),
                      "LINUX_RUNNER_BREAKER_SCRIPT": str(HERE / "runner_breaker.py"),
                      "TARTCI_INCIDENTS_FILE": str(scratch / "incidents.jsonl"),
-                     "MAX_LOG_BYTES": "4096" if capped else "", "RUNNER_STATUS": str(runner_status)},
+                     "MAX_LOG_BYTES": "4096" if capped else "", "RUNNER_STATUS": str(runner_status),
+                     "TEST_AUTHENTICATED": "1" if authenticated else "0"},
                 text=True, capture_output=True, timeout=15,
             )
             self.assertEqual(done.returncode, 0, done.stderr)
+            if not authenticated:
+                self.assertEqual((scratch / "breaker/breaker.json").read_text(), initial)
             state = json.loads((scratch / "breaker/breaker.json").read_text())
             incidents = scratch / "incidents.jsonl"
             return state, [json.loads(line) for line in incidents.read_text().splitlines()] if incidents.exists() else []
+
+    def test_unauthenticated_retirement_and_floor_leave_state_unchanged(self):
+        for floor in (None, ["TARTCI_GOLDEN_CHECK RUNNER_BELOW_FLOOR version=2.336.0\n"] * 3):
+            state, incidents = self.complete_fake_vms(
+                [REFUSAL] * 3, floor_logs=floor, authenticated=False)
+            self.assertEqual(state["deprecated_blocks"], {})
+            self.assertEqual([i["incident"] for i in incidents],
+                             ["runner_retirement_unauthenticated"] * 3)
+        # Execute the actual receipt branch: even a zero-exit wrapper must fail.
+        source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
+        start = source.index('  retired_version="$(linux_runner_retired_version')
+        end = source.index('  elif [ "$run_status"', start)
+        script = ("linux_runner_retired_version(){ echo 2.336.0; }; "
+                  "runtime_emit_complete(){ echo receipt:$1:$2:$3; }; "
+                  "attempt(){ local logdir=x vm=x;\n" + source[start:end] + "\nfi\n}; attempt")
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("receipt:fail:runner_nonzero:1", proc.stdout)
+
+    def test_per_boot_pin_match_records_but_mismatch_and_next_boot_do_not(self):
+        # Transport double only: no sockets, SSH server, real keys or VMs.
+        source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
+        helpers = source[source.index("note(){"):source.index("# shellcheck source=providers/common/vm-lease.lib.sh")]
+        pin = source[source.index("isolated_pin_guest_host_key(){"):source.index("SMOKE=0")]
+        start = source.index('  if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then', source.index("run_one(){"))
+        end = source.index('  t_booted="$(now_epoch)"', start)
+        boot = source[start:end]
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            for name in ("pin", "peer"):
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                                "-f", str(scratch / name)], check=True)
+            script = r"""
+source "$TARTCI_ROOT/providers/tart-linux/lane-isolation.lib.sh"
+SSH_BASE_OPTS=(-F /dev/null) SSH_DENY_OPTS=()
+tart(){
+    if [ "${3:-}" = cat ]; then cat "$TEST_ROOT/pin.pub"; fi
+}
+sleep(){ :; }
+seq(){ echo 1; }
+ssh(){
+    # Model host verification using the generated peer key and the exact
+    # options constructed by the production pin helper.
+    local args="$*" key peer
+    [[ "$args" == *"StrictHostKeyChecking=yes"* ]] || return 99
+    [[ "$args" == *"UserKnownHostsFile=$TEST_ROOT/known_hosts"* ]] || return 99
+    key="$(awk '{print $3}' "$TEST_ROOT/known_hosts")"
+    peer="$(awk '{print $2}' "$TEST_ROOT/$PEER.pub")"
+    [ "$key" = "$peer" ] || { echo 'Host key verification failed' >&2; return 255; }
+}
+discard_current_linux_vm(){
+    linux_runner_breaker_record_outcome "$vm" 2.336.0 "$GOLDEN" || true
+}
+runtime_emit_complete(){ echo "receipt:$1:$2:$3"; }
+attempt(){
+    local vm=fake logdir="$TEST_ROOT" ip=unused i=1
+    CURRENT_GUEST_AUTHENTICATED=0
+""" + boot + r"""
+    linux_runner_breaker_record_outcome "$vm" 2.336.0 "$GOLDEN" || true
+}
+for i in 1 2 3; do attempt || exit $?; done
+"""
+            env = {**os.environ, "TARTCI_ROOT": str(HERE.parent), "TEST_ROOT": tmp,
+                   "GOLDEN": "g", "TARTCI_LINUX_ISOLATED_LANE": "1",
+                   "SSH_KEY_PRIV": str(scratch / "peer"), "VM_USER": "test",
+                   "LINUX_RUNNER_BREAKER_SCRIPT": str(HERE / "runner_breaker.py"),
+                   "LINUX_RUNNER_BREAKER_DIR": str(scratch / "breaker"),
+                   "TARTCI_INCIDENTS_FILE": str(scratch / "incidents"),
+                   "TARTCI_RUNNER_BREAKER": "1", "TARTCI_RUNNER_BREAKER_K": "3"}
+            matched = subprocess.run(["bash", "-euc", helpers + pin + script],
+                                     env={**env, "PEER": "pin"}, capture_output=True, text=True)
+            self.assertEqual(matched.returncode, 0, matched.stderr)
+            state = scratch / "breaker/breaker.json"
+            before = state.read_bytes()
+            self.assertIn("g", json.loads(before)["deprecated_blocks"])
+            (scratch / "incidents").write_text("")
+            mismatch = subprocess.run(["bash", "-euc", helpers + pin + script],
+                                      env={**env, "PEER": "peer"}, capture_output=True, text=True)
+            self.assertEqual(mismatch.returncode, 1, mismatch.stderr)
+            self.assertIn("receipt:fail:ssh_failed:1", mismatch.stdout)
+            self.assertEqual(state.read_bytes(), before)
+            self.assertIn("guest_identity_unverified", (scratch / "incidents").read_text())
+            self.assertIn("runner_retirement_unauthenticated", (scratch / "incidents").read_text())
+            # Production resets identity before checking admission on every boot,
+            # and during cleanup, so a previous pin cannot authorize the next VM.
+            run = source[source.index("run_one(){"):]
+            self.assertLess(run.index("CURRENT_GUEST_AUTHENTICATED=0"),
+                            run.index("linux_runner_breaker_check"))
+            cleanup = source[source.index("discard_current_linux_vm(){"):source.index("handle_linux_runner_signal(){")]
+            self.assertIn("CURRENT_GUEST_AUTHENTICATED=0", cleanup)
+
+    def test_stale_log_removal_failure_stops_even_in_or_list(self):
+        source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
+        start = source.index("run_one(){")
+        end = source.index('  state_dir="$(tartci_provider_state_dir', start)
+        script = """
+note(){ echo "$*" >&2; }
+now_epoch(){ echo 1; }
+linux_runner_breaker_check(){ return 0; }
+tartci_pool_lock_absent(){ return 0; }
+tartci_check_disk_floor_observed(){ return 0; }
+tartci_prepare_and_check_disk_root_observed(){ return 0; }
+rm(){ return 1; }
+TART_HOME=x LOGROOT=x
+""" + source[start:end] + '\necho ALLOCATED\n}\nrun_one 1 || exit $?'
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("ALLOCATED", proc.stdout)
+        self.assertIn("stale listener log could not be cleared", proc.stderr)
 
     def test_ordinary_vm_completion_breaks_the_deprecated_streak(self):
         for ordinary in ("runner exited with an ordinary failure\n", None):
