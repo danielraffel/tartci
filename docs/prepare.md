@@ -18,8 +18,10 @@ mounted when the lane runs; it is not part of this bake command.
 
 The runner release is shared with the macOS lane at version `2.338.2`. The
 recipe verifies the Linux arm64 archive SHA-256 before extracting it into
-`~/actions-runner`. Re-run the recipe when the Actions Runner version is
-retired.
+`~/actions-runner`. The recipe installs the same pinned bytes on every run, so
+when the Actions Runner version is retired, first advance
+`TARTCI_ACTIONS_RUNNER_VERSION` and the archive checksums in
+`providers/common/actions-runner-pin.lib.sh` (see the runbook), then re-run it.
 
 The default image name is `pulp-linux-build`. Use provider options such as
 `--name`, `--base`, `--cpu`, `--memory`, and `--disk` to change the bake. Pin

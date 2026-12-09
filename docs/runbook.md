@@ -3893,15 +3893,19 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   listener's output before it takes a job counts as a refusal, and persistent
   writes require successful SSH verification against this boot's virtio host-key
   pin. Unauthenticated observations fail the attempt and log an incident without
-  changing breaker state. Any authenticated completed VM
+  changing breaker state. Only isolated lanes, whose SSH pins the guest host
+  key, verify guest identity, so automatic stopping applies only to them. On the
+  default non-isolated lane a genuine refusal fails each attempt, and the next
+  poll can boot the same golden again until an operator refreshes it. Any
+  authenticated completed VM
   of that golden without one clears its streak; other goldens do not affect it.
   Linux keeps this breaker in `~/.tartci/state/linux-runner-breaker/breaker.json`,
   separate from the host-wide runner-connectivity breaker.
-  Invalid breaker JSON or state is an error: a locked update preserves it as
-  `breaker.json.invalid.<timestamp>` and refuses to create fresh state while
-  that quarantined file remains and no repaired `breaker.json` exists. Preserve
-  the evidence and repair the state (including its recorded blocks) before
-  retrying; deleting the live file alone does not clear this error.
+  The pre-boot lookup is read-only: a missing `breaker.json` allows the boot,
+  and a file that cannot be read or parsed, or whose `deprecated_blocks` is not
+  an object, holds the Linux lane. A locked update treats malformed state as
+  closed and rewrites it, which can drop recorded blocks, so copy a malformed
+  `breaker.json` aside before any lane records to it, then repair it.
 - **Remedy, macOS.** Update the shared version and the platform archive
   checksums in `providers/common/actions-runner-pin.lib.sh`.
 - **Remedy, Linux.** If the version in the shared pin itself is the retired one,

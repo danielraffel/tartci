@@ -389,6 +389,17 @@ class SurfaceTests(unittest.TestCase):
         self.assertIn("Verify every listed golden passes before the host-wide reset", section)
         self.assertIn("providers/tart-linux/runner.sh --smoke", section)
 
+    def test_runbook_breaker_recovery_matches_the_breaker_code(self):
+        runbook = (HERE.parent / "docs/runbook.md").read_text()
+        section = runbook.split("### Runner agent age in the goldens", 1)[1].split("\n### ", 1)[0]
+        breaker = (HERE / "runner_breaker.py").read_text()
+        # A quarantine file is a recovery contract only when the breaker writes one.
+        if ".invalid." not in breaker:
+            self.assertNotIn("breaker.json.invalid", section)
+        self.assertIn("automatic stopping applies only to them", section)
+        prepare = (HERE.parent / "docs/prepare.md").read_text()
+        self.assertIn("advance\n`TARTCI_ACTIONS_RUNNER_VERSION`", prepare)
+
 
 class SupervisorTests(unittest.TestCase):
     def complete_fake_vms(self, logs, capped=False, runner_status=0, goldens=None, floor_logs=None, authenticated=True):
