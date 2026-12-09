@@ -664,6 +664,27 @@ for i in 1 2 3; do attempt || exit $?; done
         self.assertEqual(out.returncode, 75, out.stderr)
         self.assertIn("lookup failed unexpectedly (rc=1)", out.stderr)
 
+    def test_a_floor_block_recorded_after_the_read_only_lookup_holds_linux_boot(self):
+        source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
+        helpers = source[source.index("linux_runner_floor_key(){"):source.index("linux_runner_retired_version(){")]
+        script = r"""
+note(){ echo "$*" >&2; }
+GOLDEN=g
+TARTCI_LINUX_MIN_RUNNER_VERSION=2.338.2
+linux_runner_breaker_call(){
+    [ "$1" != blocked ] || return 3
+    printf '%s\n' '{"state":"closed","streak":[],"deprecated_blocks":{"g#floor-2.338.2":{}}}' \
+        >"$TARTCI_RUNNER_BREAKER_DIR/breaker.json"
+    python3 "$BREAKER" "$@"
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.run(["bash", "-c", script + helpers + "linux_runner_breaker_check"],
+                                 env={**os.environ, "TARTCI_RUNNER_BREAKER": "1",
+                                      "TARTCI_RUNNER_BREAKER_DIR": tmp, "BREAKER": str(HERE / "runner_breaker.py")},
+                                 capture_output=True, text=True)
+        self.assertEqual(out.returncode, 75, out.stderr)
+
     def test_stale_log_removal_failure_stops_even_in_or_list(self):
         source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
         start = source.index("run_one(){")

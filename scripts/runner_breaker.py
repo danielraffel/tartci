@@ -327,12 +327,13 @@ def blocked(golden: str) -> int:
     return 0 if golden and golden in deprecated_blocks(value) else 3
 
 
-def check(lane: str, now: Optional[float] = None, golden: str = "") -> Dict[str, Any]:
+def check(lane: str, now: Optional[float] = None, golden: str = "", floor_key: str = "") -> Dict[str, Any]:
     now = time.time() if now is None else now
     events: List[Event] = []
     with locked() as state:
         current = state.get("state")
-        if golden and golden in deprecated_blocks(state):
+        blocks = deprecated_blocks(state)
+        if any(key and key in blocks for key in (golden, floor_key)):
             return {"action": "backoff", "state": "deprecated", "events": events}
         if current == "closed":
             return {"action": "boot", "state": "closed", "events": events}
@@ -591,6 +592,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("check")
     p.add_argument("--lane", required=True)
     p.add_argument("--golden", default="")
+    p.add_argument("--floor-key", default="")
     p = sub.add_parser("blocked")
     p.add_argument("--golden", required=True)
     p = sub.add_parser("record")
@@ -629,7 +631,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "blocked":
         return blocked(args.golden)
     if args.command == "check":
-        result = check(args.lane, golden=args.golden)
+        result = check(args.lane, golden=args.golden, floor_key=args.floor_key)
     elif args.command == "record":
         result = record(args.outcome, args.lane, args.vm, args.elapsed,
                         golden=args.golden, version=args.version)

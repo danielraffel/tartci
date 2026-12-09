@@ -130,7 +130,7 @@ linux_runner_breaker_check(){
          return 75;;
     esac
   done
-  if ! action="$(linux_runner_breaker_call check --golden "$GOLDEN" \
+  if ! action="$(linux_runner_breaker_call check --golden "$GOLDEN" --floor-key "$(linux_runner_floor_key)" \
     --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" 2>/dev/null |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["action"])' 2>/dev/null)" ||
     [ -z "$action" ]; then
