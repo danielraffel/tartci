@@ -269,14 +269,10 @@ def blocked(golden: str) -> int:
     directory cannot turn a recorded block into a boot.
     """
     try:
-        text = breaker_path().read_text(encoding="utf-8")
+        value = json.loads(breaker_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
         return 1
-    except OSError:
-        return 2
-    try:
-        value = json.loads(text)
-    except ValueError:
+    except (OSError, ValueError):  # includes UnicodeDecodeError
         return 2
     if not isinstance(value, dict):
         return 2

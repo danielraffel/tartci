@@ -439,7 +439,7 @@ done
                 ["bash", "-euc", helpers + cleanup + setup + script, "fake-supervisor",
                  *(str(scratch / str(index)) for index in range(len(logs)))],
                 env={**os.environ, "TARTCI_ROOT": str(root), "GOLDEN": "stale-test-golden",
-                     "TARTCI_ACTIONS_RUNNER_VERSION": "2.338.2", "TARTCI_RUNNER_BREAKER": "1",
+                     "TARTCI_ACTIONS_RUNNER_VERSION": "2.338.2", "TARTCI_LINUX_MIN_RUNNER_VERSION": "2.338.2", "TARTCI_RUNNER_BREAKER": "1",
                      "TARTCI_RUNNER_BREAKER_K": "3", "TARTCI_HOST_MODE_FILE": str(scratch / "mode"),
                      "LINUX_RUNNER_BREAKER_DIR": str(scratch / "breaker"),
                      "LINUX_RUNNER_BREAKER_SCRIPT": str(HERE / "runner_breaker.py"),
@@ -487,6 +487,8 @@ done
                 os.chmod(tmp, 0o700)
             (Path(tmp) / "breaker.json").write_text("{not json")
             self.assertEqual(rc("blocked", "--golden", "g"), 2)
+            (Path(tmp) / "breaker.json").write_bytes(b"\xff\xfe\x00")
+            self.assertEqual(rc("blocked", "--golden", "g"), 2)
 
     def test_refusal_shaped_job_output_is_not_a_refusal(self):
         job = ("2026-12-08 Running job: build\n" + REFUSAL)
@@ -500,8 +502,10 @@ done
     def test_below_floor_golden_trips_the_breaker_without_a_runner_log(self):
         check = "TARTCI_GOLDEN_CHECK FAIL actions runner 2.336.0 is older than 2.338.2\nTARTCI_GOLDEN_CHECK RUNNER_BELOW_FLOOR version=2.336.0\n"
         state, incidents = self.complete_fake_vms([None] * 3, floor_logs=[check] * 3)
-        self.assertEqual(state["deprecated_blocks"]["stale-test-golden"]["version"], "2.336.0")
-        self.assertEqual(incidents[0]["detail"], "golden=stale-test-golden version=2.336.0")
+        key = "stale-test-golden#floor-2.338.2"
+        self.assertEqual(list(state["deprecated_blocks"]), [key])  # not the golden-wide key
+        self.assertEqual(state["deprecated_blocks"][key]["version"], "2.336.0")
+        self.assertEqual(incidents[0]["detail"], f"golden={key} version=2.336.0")
 
     def test_a_healthy_golden_does_not_mask_a_stale_one(self):
         state, incidents = self.complete_fake_vms(

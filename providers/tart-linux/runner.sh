@@ -104,24 +104,30 @@ linux_runner_breaker_call(){
   TARTCI_RUNNER_BREAKER_DIR="$LINUX_RUNNER_BREAKER_DIR" \
     python3 "$LINUX_RUNNER_BREAKER_SCRIPT" "$@"
 }
+# A refusal by GitHub is a fact about the golden. A below-floor result is only a
+# fact about a lane's own minimum, so it is keyed apart and cannot stop a lane
+# sharing the golden with a lower floor.
+linux_runner_floor_key(){ printf '%s#floor-%s' "$GOLDEN" "${TARTCI_LINUX_MIN_RUNNER_VERSION:-none}"; }
 linux_runner_breaker_check(){
-  local action rc
+  local action rc key
   [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
   # A smoke run only boots and checks, never registers: it is how a repaired
   # golden is verified before the reset, and it never changes breaker state.
   [ "${SMOKE:-0}" = 1 ] && return 0
   # Read-only lookup of this golden's recorded block: it cannot be lost to a
   # failed state write. A state file that exists but cannot be read holds the boot.
-  rc=0
-  linux_runner_breaker_call blocked --golden "$GOLDEN" 2>/dev/null || rc=$?
-  case "$rc" in
-    0) note "runner_version_deprecated breaker is holding golden $GOLDEN; no VM will boot (explicit reset required; verify a repaired golden with --smoke first)"
-       return 75;;
-    2) note "ERROR runner breaker state unreadable ($LINUX_RUNNER_BREAKER_DIR); holding the Linux lane until it is repaired or reset"
-       return 75;;
-    1) ;;
-    *) note "WARNING runner breaker check failed (rc=$rc); booting without it"; return 0;;
-  esac
+  for key in "$GOLDEN" "$(linux_runner_floor_key)"; do
+    rc=0
+    linux_runner_breaker_call blocked --golden "$key" 2>/dev/null || rc=$?
+    case "$rc" in
+      0) note "runner_version_deprecated breaker is holding $key; no VM will boot (explicit reset required; verify a repaired golden with --smoke first)"
+         return 75;;
+      2) note "ERROR runner breaker state unreadable ($LINUX_RUNNER_BREAKER_DIR); holding the Linux lane until it is repaired or reset"
+         return 75;;
+      1) ;;
+      *) note "WARNING runner breaker check failed (rc=$rc); booting without it"; return 0;;
+    esac
+  done
   if ! action="$(linux_runner_breaker_call check --golden "$GOLDEN" \
     --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" 2>/dev/null |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["action"])' 2>/dev/null)" ||
@@ -150,19 +156,31 @@ PYTHON
 linux_runner_breaker_record_completion(){
   # The runner wrapper can exit 0 after printing the refusal. Only the part of
   # the log before the listener took a job is trusted: job output follows it.
-  linux_runner_breaker_record_outcome "$1" "$(linux_runner_retired_version "$2")"
+  local version
+  version="$(linux_runner_retired_version "$2")"
+  linux_runner_breaker_record_outcome "$1" "$version" "$GOLDEN"
+  # The golden passed its checks to get here, so it is no longer below any floor.
+  [ -n "$version" ] || linux_runner_breaker_record_outcome "$1" "" "$(linux_runner_floor_key)"
 }
 linux_runner_breaker_record_outcome(){
-  local vm="$1" version="${2:-}" outcome=runner_not_deprecated out tripped name detail
+  local vm="$1" version="${2:-}" key="${3:-$GOLDEN}" outcome=runner_not_deprecated out tripped name detail
   local lane="${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}"
   if [ -n "$version" ]; then
     outcome=runner_version_deprecated
-    note "[$vm] runner_version_deprecated: GitHub retired v$version in $GOLDEN; update it (tartci doctor runner-age)"
+    if [ "$key" = "$GOLDEN" ]; then
+      note "[$vm] runner_version_deprecated: GitHub retired v$version in $GOLDEN; update it (tartci doctor runner-age)"
+    else
+      note "[$vm] runner_below_floor: $GOLDEN carries v$version, below ${TARTCI_LINUX_MIN_RUNNER_VERSION:-the lane floor}; update it (tartci doctor runner-age)"
+    fi
   fi
   [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
   [ "${SMOKE:-0}" = 1 ] && return 0
   out="$(linux_runner_breaker_call record --outcome "$outcome" --lane "$lane" \
-    --vm "$vm" --golden "$GOLDEN" --version "$version" 2>/dev/null || true)"
+    --vm "$vm" --golden "$key" --version "$version" 2>/dev/null)" || {
+    note "ERROR [$vm] runner breaker could not record $outcome ($LINUX_RUNNER_BREAKER_DIR); it cannot accumulate retirements until it is writable"
+    tartci_record_incident runner_breaker_unwritable "golden=$key outcome=$outcome"
+    return 0
+  }
   [ "$outcome" = runner_version_deprecated ] || return 0
   while IFS=$'\t' read -r name detail; do
     [ -n "$name" ] && note "event=$name $detail"
@@ -177,7 +195,7 @@ except (TypeError, ValueError):
   tripped="$(printf '%s' "$out" | python3 -c \
     'import json,sys; print(json.load(sys.stdin).get("tripped",False))' 2>/dev/null || printf false)"
   if [ "$tripped" = True ]; then
-    detail="golden=$GOLDEN version=$version"
+    detail="golden=$key version=$version"
     note "INCIDENT runner_version_deprecated $detail; no further Linux VMs will boot"
     tartci_record_incident runner_version_deprecated "$detail"
     return 75
@@ -581,7 +599,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
         "$logdir/golden-checks.log" 2>/dev/null | head -n 1)"
       if [ -n "$below_floor" ]; then
         CURRENT_BREAKER_RECORDED=1
-        linux_runner_breaker_record_outcome "$vm" "$below_floor" || true
+        linux_runner_breaker_record_outcome "$vm" "$below_floor" "$(linux_runner_floor_key)" || true
       fi
       discard_current_linux_vm
       runtime_emit_complete fail golden_check_failed 1 "$vm" "$vm" "" "$logdir"
