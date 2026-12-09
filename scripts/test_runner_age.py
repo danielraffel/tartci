@@ -726,7 +726,11 @@ PY
 
     def test_locked_parse_failure_holds_linux_and_preserves_invalid_bytes(self):
         nested = b"[" * 2000 + b"0"
-        for raw in (b"{not json", b"\xff\xfe", nested, b'{"state":"closed","extra":NaN}'):
+        wrong_shapes = (b'{"state":"closed","deprecated_blocks":[]}', b'{"state":"closed","deprecated_blocks":null}',
+                        b'{"state":"bogus","deprecated_blocks":{"g":{}}}', b'{"deprecated_blocks":{"g":{}}}',
+                        b'["g"]', b'{"state":"closed","streak":{}}',
+                        b'{"state":"closed","deprecated_streak":["g"]}')
+        for raw in (b"{not json", b"\xff\xfe", nested, b'{"state":"closed","extra":NaN}', *wrong_shapes):
             with self.subTest(raw=raw[:60]), tempfile.TemporaryDirectory() as tmp:
                 scratch = Path(tmp)
                 out = self.linux_admission(scratch, next_state=raw)

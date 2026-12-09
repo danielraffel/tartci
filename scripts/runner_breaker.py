@@ -155,11 +155,44 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+def state_problems(value: Any) -> List[str]:
+    """Why a decoded state file is not a shape every reader and writer accepts."""
+    if not isinstance(value, dict):
+        return ["top level is not an object"]
+    problems = []
+    if value.get("state") not in ("closed", "open", "probing"):
+        problems.append(f"state is {value.get('state')!r}")
+    for name, kind in (("streak", list), ("deprecated_streak", list),
+                       ("deprecated_blocks", dict)):
+        if name in value and not isinstance(value[name], kind):
+            problems.append(f"{name} is not a {kind.__name__}")
+    rows = value.get("deprecated_streak")
+    if isinstance(rows, list) and any(not isinstance(row, dict) for row in rows):
+        problems.append("deprecated_streak has a row that is not an object")
+    return problems
+
+
+def decode_strict(raw: str) -> Dict[str, Any]:
+    """The keyed admission decoder: raises ValueError for anything but a
+    well-formed state (non-finite constants, parser depth, wrong shapes), so
+    admission, `blocked` and `validate` accept exactly the same files."""
+    try:
+        value = json.loads(raw, parse_constant=_reject_json_constant)
+    except RecursionError as exc:
+        raise ValueError("JSON nested beyond the parser's depth limit") from exc
+    problems = state_problems(value)
+    if problems:
+        raise ValueError("; ".join(problems))
+    return value
+
+
 def read_state(path: Optional[pathlib.Path] = None, *, strict: bool = False) -> Dict[str, Any]:
     """Read state. Keyed admission propagates I/O and JSON parsing errors."""
     try:
         raw = (path or breaker_path()).read_text(encoding="utf-8")
-        value = json.loads(raw, parse_constant=_reject_json_constant if strict else None)
+        if strict:
+            return decode_strict(raw)
+        value = json.loads(raw)
     except FileNotFoundError:
         return closed_state()
     except (OSError, ValueError):
@@ -281,26 +314,16 @@ def validate() -> int:
     """
     path = breaker_path()
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        decode_strict(path.read_text(encoding="utf-8"))
+        problems: List[str] = []
     except FileNotFoundError:
         print("missing: reads as closed")
         return 0
-    except (OSError, ValueError, RecursionError) as exc:  # includes UnicodeDecodeError
+    except OSError as exc:
         print(f"invalid: {path} cannot be read or parsed ({exc.__class__.__name__})")
         return 2
-    problems = []
-    if not isinstance(value, dict):
-        problems.append("top level is not an object")
-    else:
-        if value.get("state") not in ("closed", "open", "probing"):
-            problems.append(f"state is {value.get('state')!r}")
-        for name, kind in (("streak", list), ("deprecated_streak", list),
-                           ("deprecated_blocks", dict)):
-            if name in value and not isinstance(value[name], kind):
-                problems.append(f"{name} is not a {kind.__name__}")
-        rows = value.get("deprecated_streak")
-        if isinstance(rows, list) and any(not isinstance(row, dict) for row in rows):
-            problems.append("deprecated_streak has a row that is not an object")
+    except ValueError as exc:  # includes UnicodeDecodeError and every shape problem
+        problems = [str(exc)]
     if not problems:
         # The recovery inventory is status's own output, so validation passes only
         # when status renders this file in both forms; no second schema can drift.
@@ -325,14 +348,10 @@ def blocked(golden: str) -> int:
     directory cannot turn a recorded block into a boot.
     """
     try:
-        value = json.loads(breaker_path().read_text(encoding="utf-8"))
+        value = decode_strict(breaker_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
         return 3
-    except (OSError, ValueError, RecursionError):  # includes UnicodeDecodeError
-        return 2
-    if not isinstance(value, dict):
-        return 2
-    if "deprecated_blocks" in value and not isinstance(value["deprecated_blocks"], dict):
+    except (OSError, ValueError):  # includes UnicodeDecodeError
         return 2
     return 0 if golden and golden in deprecated_blocks(value) else 3
 

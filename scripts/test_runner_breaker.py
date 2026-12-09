@@ -230,6 +230,20 @@ class TripTests(BreakerTestCase):
         self.assertEqual(rb.validate(), 2)
         self.assertEqual(rb.main(["validate"]), 2)
 
+    def test_validate_and_blocked_reject_what_locked_admission_rejects(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for raw in ('{"state":"closed","deprecated_blocks":{"g":{}},"extra":NaN}',
+                    '{"state":"closed","deprecated_blocks":{"g":{}},"extra":Infinity}'):
+            with self.subTest(raw=raw):
+                path.write_text(raw)
+                with mock.patch("sys.stdout"):
+                    self.assertEqual(rb.main(["validate"]), 2)
+                self.assertEqual(rb.blocked("g"), 2)
+                with self.assertRaises(ValueError):
+                    rb.check("a", golden="g")
+                self.assertEqual(path.read_text(), raw)
+
     def test_deeply_nested_json_is_unreadable_to_both_breaker_commands(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()
