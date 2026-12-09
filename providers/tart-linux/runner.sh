@@ -105,29 +105,39 @@ linux_runner_breaker_call(){
     python3 "$LINUX_RUNNER_BREAKER_SCRIPT" "$@"
 }
 linux_runner_breaker_check(){
-  local action
+  local action rc
   [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
+  # A smoke run only boots and checks, never registers: it is how a repaired
+  # golden is verified before the reset, and it never changes breaker state.
+  [ "${SMOKE:-0}" = 1 ] && return 0
+  # Read-only lookup of this golden's recorded block: it cannot be lost to a
+  # failed state write. A state file that exists but cannot be read holds the boot.
+  rc=0
+  linux_runner_breaker_call blocked --golden "$GOLDEN" 2>/dev/null || rc=$?
+  case "$rc" in
+    0) note "runner_version_deprecated breaker is holding golden $GOLDEN; no VM will boot (explicit reset required; verify a repaired golden with --smoke first)"
+       return 75;;
+    2) note "ERROR runner breaker state unreadable ($LINUX_RUNNER_BREAKER_DIR); holding the Linux lane until it is repaired or reset"
+       return 75;;
+    1) ;;
+    *) note "WARNING runner breaker check failed (rc=$rc); booting without it"; return 0;;
+  esac
   if ! action="$(linux_runner_breaker_call check --golden "$GOLDEN" \
     --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" 2>/dev/null |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["action"])' 2>/dev/null)" ||
     [ -z "$action" ]; then
-    # Unreadable breaker state is not a closed breaker: say so, then fail open
-    # as the runner breaker always has.
-    note "WARNING runner breaker state unreadable ($LINUX_RUNNER_BREAKER_DIR); booting without the breaker check"
+    note "WARNING runner breaker state could not be updated ($LINUX_RUNNER_BREAKER_DIR); booting with no block recorded for $GOLDEN"
     return 0
   fi
   if [ "$action" = backoff ]; then
-    note "runner_version_deprecated breaker is holding golden $GOLDEN; no VM will boot (explicit reset required)"
+    note "runner breaker is holding the Linux lane; no VM will boot"
     return 75
   fi
   return 0
 }
-linux_runner_breaker_record_completion(){
-  local vm="$1" log="$2" version=""
-  # The runner wrapper can exit 0 after printing the refusal. Only the part of
-  # the log before the listener took a job is trusted: job output follows it.
-  if [ -f "$log" ]; then
-    version="$(PYTHONPATH="$TARTCI_ROOT/scripts" python3 - "$log" <<'PYTHON'
+linux_runner_retired_version(){ # $1=runner log: the version a trusted refusal names, or nothing
+  [ -f "$1" ] || return 0
+  PYTHONPATH="$TARTCI_ROOT/scripts" python3 - "$1" <<'PYTHON' 2>/dev/null || true
 import sys
 from runner_version import find_deprecated_before_job
 
@@ -136,9 +146,11 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
     if version:
         print(version)
 PYTHON
-)" || version=""
-  fi
-  linux_runner_breaker_record_outcome "$vm" "$version"
+}
+linux_runner_breaker_record_completion(){
+  # The runner wrapper can exit 0 after printing the refusal. Only the part of
+  # the log before the listener took a job is trusted: job output follows it.
+  linux_runner_breaker_record_outcome "$1" "$(linux_runner_retired_version "$2")"
 }
 linux_runner_breaker_record_outcome(){
   local vm="$1" version="${2:-}" outcome=runner_not_deprecated out tripped name detail
@@ -148,6 +160,7 @@ linux_runner_breaker_record_outcome(){
     note "[$vm] runner_version_deprecated: GitHub retired v$version in $GOLDEN; update it (tartci doctor runner-age)"
   fi
   [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
+  [ "${SMOKE:-0}" = 1 ] && return 0
   out="$(linux_runner_breaker_call record --outcome "$outcome" --lane "$lane" \
     --vm "$vm" --golden "$GOLDEN" --version "$version" 2>/dev/null || true)"
   [ "$outcome" = runner_version_deprecated ] || return 0
@@ -415,7 +428,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   local i="$1" vm="linux-ephr-$$-$1" jit="" lease_cores lease_mem lease_priority
   local build_parallel_effective
   local t_start t_booted t_runner_done t_done logdir run_status=0
-  local state_dir rpid="" ip="" below_floor=""
+  local state_dir rpid="" ip="" below_floor="" retired_version=""
   t_start="$(now_epoch)"
   linux_runner_breaker_check || return 75
   if ! tartci_pool_lock_absent; then
@@ -732,7 +745,12 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     printf 'total\t%s\n' "$(elapsed "$t_start" "$t_done")"
   } >"$logdir/timing.tsv"
   note "[$i] timing: boot=$(elapsed "$t_start" "$t_booted")s runner=$(elapsed "$t_booted" "$t_runner_done")s total=$(elapsed "$t_start" "$t_done")s diagnostics=$logdir"
-  if [ "$run_status" -eq 124 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 0 ]; then
+  retired_version="$(linux_runner_retired_version "$logdir/runner-output.log")"
+  if [ -n "$retired_version" ]; then
+    # The wrapper can exit 0 after the refusal, but no job ran: report the failure.
+    runtime_emit_complete fail runner_nonzero 1 "$vm" "$vm" "$logdir/timing.tsv" "$logdir"
+    return 1
+  elif [ "$run_status" -eq 124 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 0 ]; then
     runtime_emit_complete fail idle_timeout "$run_status" "$vm" "$vm" "$logdir/timing.tsv" "$logdir"
   elif [ "$run_status" -eq 125 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 1 ]; then
     runtime_emit_complete fail max_job_time "$run_status" "$vm" "$vm" "$logdir/timing.tsv" "$logdir"

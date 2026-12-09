@@ -261,6 +261,28 @@ def deprecated_blocks(state: Dict[str, Any]) -> Dict[str, Any]:
     return blocks if isinstance(blocks, dict) else {}
 
 
+def blocked(golden: str) -> int:
+    """Read-only: 0 when GOLDEN's retired runner keeps it from booting, 1 when
+    it may boot, 2 when a breaker file exists but cannot be read or understood.
+
+    Takes no lock and writes nothing, so a full disk or an unwritable state
+    directory cannot turn a recorded block into a boot.
+    """
+    try:
+        text = breaker_path().read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return 1
+    except OSError:
+        return 2
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return 2
+    if not isinstance(value, dict):
+        return 2
+    return 0 if golden and golden in deprecated_blocks(value) else 1
+
+
 def check(lane: str, now: Optional[float] = None, golden: str = "") -> Dict[str, Any]:
     now = time.time() if now is None else now
     events: List[Event] = []
@@ -525,6 +547,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("check")
     p.add_argument("--lane", required=True)
     p.add_argument("--golden", default="")
+    p = sub.add_parser("blocked")
+    p.add_argument("--golden", required=True)
     p = sub.add_parser("record")
     p.add_argument("--outcome", required=True,
                    choices=("connected", "never_connected", "runner_version_deprecated",
@@ -555,6 +579,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not enabled():
         print(json.dumps({"action": "boot", "events": []}))
         return 0
+    if args.command == "blocked":
+        return blocked(args.golden)
     if args.command == "check":
         result = check(args.lane, golden=args.golden)
     elif args.command == "record":

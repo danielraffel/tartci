@@ -463,6 +463,31 @@ done
         self.assertIn("stale-test-golden", state["deprecated_blocks"])
         self.assertEqual(len(incidents), 1)
 
+    def test_retired_runner_is_a_failed_receipt_and_smoke_never_touches_the_breaker(self):
+        text = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
+        receipt = text[text.index("retired_version=\"$(linux_runner_retired_version"):]
+        self.assertLess(receipt.index("runner_nonzero 1"), receipt.index("runtime_emit_complete pass"))
+        self.assertIn('[ "${SMOKE:-0}" = 1 ] && return 0', text)
+
+    def test_blocked_is_read_only_and_distinguishes_unreadable_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "TARTCI_RUNNER_BREAKER_DIR": tmp}
+            def rc(*args):
+                return subprocess.run(["python3", str(HERE / "runner_breaker.py"), *args],
+                                      env=env, capture_output=True, text=True).returncode
+            self.assertEqual(rc("blocked", "--golden", "g"), 1)
+            for at in range(3):
+                rc("record", "--outcome", "runner_version_deprecated", "--lane", "l", "--vm", f"v{at}",
+                   "--golden", "g", "--version", "2.336.0")
+            os.chmod(tmp, 0o500)  # a state write would now fail
+            try:
+                self.assertEqual(rc("blocked", "--golden", "g"), 0)
+                self.assertEqual(rc("blocked", "--golden", "other"), 1)
+            finally:
+                os.chmod(tmp, 0o700)
+            (Path(tmp) / "breaker.json").write_text("{not json")
+            self.assertEqual(rc("blocked", "--golden", "g"), 2)
+
     def test_refusal_shaped_job_output_is_not_a_refusal(self):
         job = ("2026-12-08 Running job: build\n" + REFUSAL)
         for _ in range(1):
