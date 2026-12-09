@@ -646,6 +646,18 @@ class ProfileTests(unittest.TestCase):
             self.assertNotIn("TARTCI_CI_CACHE", env)
             self.assertTrue(value["ProgramArguments"][0].endswith("tartci-launcher"))
 
+    def test_the_profile_breaker_switch_reaches_the_linux_lane(self) -> None:
+        for setting, expected in ((False, "0"), (None, None)):
+            data = copy.deepcopy(self.data())
+            data["linux_lane"][0]["enabled"] = True
+            data["host"].pop("runner_breaker", None)
+            if setting is not None:
+                data["host"]["runner_breaker"] = setting
+            envs = [plistlib.loads(v)["EnvironmentVariables"]
+                    for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
+            self.assertEqual(len(envs), 1)
+            self.assertEqual(envs[0].get("TARTCI_RUNNER_BREAKER"), expected)
+
     def test_schema_refuses_anything_wider(self) -> None:
         def mutated(**changes):
             data = copy.deepcopy(self.data())

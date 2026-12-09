@@ -419,7 +419,7 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
     now = time.time() if now is None else now
     events: List[Event] = []
     tripped = False
-    with locked() as state:
+    with locked(strict=bool(golden)) as state:
         current = state.get("state")
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
         is_probe = bool(probe and probe.get("lane") == lane)

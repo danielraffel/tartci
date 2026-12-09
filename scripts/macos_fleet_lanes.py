@@ -1806,6 +1806,8 @@ def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,
             "SHIPYARD_GITHUB_APP_PRIVATE_KEY_PATH": github_app["private_key_path"],
             "SHIPYARD_GITHUB_APP_CACHE_DIR": github_app["cache_dir"],
         })
+    if host.get("runner_breaker") is False:
+        env["TARTCI_RUNNER_BREAKER"] = "0"
     if "github_api_timeout_seconds" in host:
         env["TARTCI_GH_TIMEOUT_SECS"] = str(host["github_api_timeout_seconds"])
     launch = str(launch_entrypoint or Path(host["home"]) / ".local/bin/tartci")

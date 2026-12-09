@@ -244,6 +244,18 @@ class TripTests(BreakerTestCase):
                     rb.check("a", golden="g")
                 self.assertEqual(path.read_text(), raw)
 
+    def test_golden_outcome_recording_preserves_state_it_cannot_read(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for raw in ('{"state":"closed","deprecated_blocks":{"other":{}},"x":NaN}',
+                    '{"state":"closed","deprecated_blocks":[]}', "{nope"):
+            for outcome in ("runner_not_deprecated", "runner_version_deprecated"):
+                with self.subTest(raw=raw, outcome=outcome):
+                    path.write_text(raw)
+                    with self.assertRaises(ValueError):
+                        rb.record(outcome, "a", "vm1", None, golden="g", version="2.1.0")
+                    self.assertEqual(path.read_text(), raw)
+
     def test_deeply_nested_json_is_unreadable_to_both_breaker_commands(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()
