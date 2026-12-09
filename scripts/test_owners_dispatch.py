@@ -168,17 +168,34 @@ class ConfigTests(unittest.TestCase):
     def test_vm_sizes_are_optional_and_validated(self) -> None:
         cfg = od.parse_config({"owners": ["x"]})
         self.assertEqual(cfg.vm_size, {})
-        self.assertEqual(cfg.vm_size_view(), {"macos": {"cores": None, "mem_mb": None},
-                                              "linux": {"cores": None, "mem_mb": None}})
+        self.assertEqual(cfg.vm_size_view(), {"macos": {"cores": None, "mem_mb": None, "disk_growth_gb": None}, "linux": {"cores": None, "mem_mb": None, "disk_growth_gb": None}})
         cfg = od.parse_config({"owners": ["x"], "macos_vm_cores": 4, "macos_vm_mem_mb": 10240,
-                               "linux_vm_mem_mb": 8192})
-        self.assertEqual(cfg.vm_size_view(), {"macos": {"cores": 4, "mem_mb": 10240},
-                                              "linux": {"cores": None, "mem_mb": 8192}})
+                               "linux_vm_mem_mb": 8192, "linux_vm_disk_growth_gb": 4})
+        self.assertEqual(cfg.vm_size_view(),
+                         {"macos": {"cores": 4, "mem_mb": 10240, "disk_growth_gb": None},
+                          "linux": {"cores": None, "mem_mb": 8192, "disk_growth_gb": 4}})
         for key, value in (("macos_vm_cores", 0), ("linux_vm_cores", 65), ("macos_vm_cores", "4"),
                            ("linux_vm_cores", True), ("macos_vm_mem_mb", 10), ("linux_vm_mem_mb", 2047),
-                           ("macos_vm_mem_mb", 524289), ("linux_vm_mem_mb", 8192.0), ("windows_vm_cores", 2)):
+                           ("macos_vm_mem_mb", 524289), ("linux_vm_mem_mb", 8192.0), ("windows_vm_cores", 2),
+                           ("linux_vm_disk_growth_gb", 0), ("macos_vm_disk_growth_gb", 513),
+                           ("linux_vm_disk_growth_gb", "4"), ("linux_vm_disk_growth_gb", 4.5),
+                           ("macos_vm_disk_growth_gb", True), ("linux_vm_disk_growth_gb", -1)):
             with self.subTest(key=key, value=value), self.assertRaises(od.ConfigError):
                 od.parse_config({"owners": ["x"], key: value})
+
+    def test_disk_growth_bounds_are_accepted(self) -> None:
+        for value in (1, 512):
+            cfg = od.parse_config({"owners": ["x"], "linux_vm_disk_growth_gb": value})
+            self.assertEqual(cfg.vm_env("linux"), {"TARTCI_LINUX_VM_DISK_GROWTH_GB": str(value)})
+            self.assertEqual(cfg.vm_env("macos"), {})
+
+    def test_an_invalid_disk_growth_exits_2_with_the_reason(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(od, "load_config", side_effect=lambda path: od.parse_config(
+                {"owners": ["x"], "linux_vm_disk_growth_gb": 0})), contextlib.redirect_stderr(err):
+            code = od.main(["--config", "x", "dry-run"])
+        self.assertEqual(code, 2)
+        self.assertIn("linux_vm_disk_growth_gb must be an integer between 1 and 512", err.getvalue())
 
     def test_an_invalid_vm_size_exits_2_with_the_reason(self) -> None:
         err = io.StringIO()
@@ -198,8 +215,10 @@ class ConfigTests(unittest.TestCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 od.main(["--root", root, "status"])
-            self.assertIn("  child VM size: macos cores=host profile mem_mb=derived from cores; "
-                          "linux cores=3 mem_mb=derived from cores\n", out.getvalue())
+            self.assertIn("  child VM size: macos cores=host profile mem_mb=derived from cores "
+                          "disk_growth_gb=lane default 24; "
+                          "linux cores=3 mem_mb=derived from cores disk_growth_gb=lane default 24\n",
+                          out.getvalue())
             with open(os.path.join(root, "state", "dispatcher.json"), "w", encoding="utf-8") as handle:
                 json.dump({"pid": os.getpid(), "running": True}, handle)  # written by an older dispatcher
             out = io.StringIO()
@@ -209,12 +228,17 @@ class ConfigTests(unittest.TestCase):
 
     def test_vm_size_line_names_configured_and_lane_default_sizes(self) -> None:
         self.assertEqual(od.format_vm_size(od.parse_config({"owners": ["x"]}).vm_size_view()),
-                         "child VM size: macos cores=host profile mem_mb=derived from cores; "
-                         "linux cores=host profile mem_mb=derived from cores")
+                         "child VM size: macos cores=host profile mem_mb=derived from cores "
+                         "disk_growth_gb=lane default 24; "
+                         "linux cores=host profile mem_mb=derived from cores disk_growth_gb=lane default 24")
         view = od.parse_config({"owners": ["x"], "macos_vm_cores": 4, "macos_vm_mem_mb": 10240,
-                                "linux_vm_cores": 3}).vm_size_view()
+                                "linux_vm_cores": 3, "linux_vm_disk_growth_gb": 4}).vm_size_view()
         self.assertEqual(od.format_vm_size(view),
-                         "child VM size: macos cores=4 mem_mb=10240; linux cores=3 mem_mb=derived from cores")
+                         "child VM size: macos cores=4 mem_mb=10240 disk_growth_gb=lane default 24; "
+                         "linux cores=3 mem_mb=derived from cores disk_growth_gb=4")
+        legacy = {"macos": {"cores": 4, "mem_mb": None}, "linux": {"cores": None, "mem_mb": None}}
+        self.assertIn("macos cores=4 mem_mb=derived from cores disk_growth_gb=lane default 24",
+                      od.format_vm_size(legacy))  # a snapshot from before the disk key existed
 
 
 class DirectoryTests(unittest.TestCase):
@@ -875,7 +899,8 @@ class ChildEnvTests(SchedulerHarness):
         self.assertEqual(env["TARTCI_RUNNER_NAME"], child.name)
         self.assertEqual(env["TARTCI_QUEUE_LANE_ID"], child.name)
         self.assertEqual(env["TARTCI_RUNNER_IDLE_TIMEOUT_SECS"], "120")
-        for key in ("TARTCI_MACOS_VM_CORES", "TARTCI_MACOS_VM_MEM_MB", "TARTCI_LINUX_VM_CORES"):
+        for key in ("TARTCI_MACOS_VM_CORES", "TARTCI_MACOS_VM_MEM_MB", "TARTCI_LINUX_VM_CORES",
+                    "TARTCI_MACOS_VM_DISK_GROWTH_GB", "TARTCI_LINUX_VM_DISK_GROWTH_GB"):
             self.assertNotIn(key, env)  # unset in owners.toml: the lane sizes the VM
         for key in ("TARTCI_STATE_DIR", "TARTCI_MACOS_STATE_DIR", "TARTCI_CI_CACHE", "TARTCI_MACOS_LOGS"):
             self.assertTrue(env[key].startswith(self.root), key)
@@ -887,7 +912,8 @@ class ChildEnvTests(SchedulerHarness):
         x64 = sched.start("o/r", "linux-x64")
         env_arm, env_x64 = self.spawned[0][1], self.spawned[1][1]
         for env in (env_arm, env_x64):
-            for key in ("TARTCI_LINUX_VM_CORES", "TARTCI_LINUX_VM_MEM_MB", "TARTCI_MACOS_VM_CORES"):
+            for key in ("TARTCI_LINUX_VM_CORES", "TARTCI_LINUX_VM_MEM_MB", "TARTCI_MACOS_VM_CORES",
+                        "TARTCI_LINUX_VM_DISK_GROWTH_GB", "TARTCI_MACOS_VM_DISK_GROWTH_GB"):
                 self.assertNotIn(key, env)
         self.assertEqual(env_arm["TARTCI_LINUX_ROSETTA"], "0")
         self.assertEqual(env_x64["TARTCI_LINUX_ROSETTA"], "1")
@@ -903,6 +929,16 @@ class ChildEnvTests(SchedulerHarness):
         self.assertEqual((linux_env["TARTCI_LINUX_VM_CORES"], linux_env["TARTCI_LINUX_VM_MEM_MB"]), ("3", "8192"))
         self.assertFalse({"TARTCI_LINUX_VM_CORES", "TARTCI_LINUX_VM_MEM_MB"} & set(macos_env))
         self.assertFalse({"TARTCI_MACOS_VM_CORES", "TARTCI_MACOS_VM_MEM_MB"} & set(linux_env))
+
+    def test_configured_disk_growth_reaches_only_its_own_os(self) -> None:
+        sched = self.sched(linux_vm_disk_growth_gb=4)
+        sched.start("o/r", "macos-a64")
+        sched.start("o/r", "linux-x64")
+        macos_env, linux_env = self.spawned[0][1], self.spawned[1][1]
+        self.assertEqual(linux_env["TARTCI_LINUX_VM_DISK_GROWTH_GB"], "4")
+        self.assertNotIn("TARTCI_MACOS_VM_DISK_GROWTH_GB", macos_env)
+        self.assertNotIn("TARTCI_LINUX_VM_DISK_GROWTH_GB", macos_env)
+        self.assertNotIn("TARTCI_MACOS_VM_DISK_GROWTH_GB", linux_env)
 
     def test_every_child_charges_its_lease_a_max_jobs_share(self) -> None:
         # The configured size is a ceiling: the lease charges 1/max_jobs of the host budget,
@@ -931,7 +967,8 @@ class ChildEnvTests(SchedulerHarness):
     def test_an_inherited_size_override_does_not_reach_a_child(self) -> None:
         # Only owners.toml sizes a child: the operator's shell overrides are scrubbed like any TARTCI_*.
         inherited = {"PATH": "/usr/bin", "TARTCI_MACOS_VM_CORES": "8", "TARTCI_MACOS_VM_MEM_MB": "16384",
-                     "TARTCI_LINUX_VM_CORES": "8", "TARTCI_LINUX_VM_MEM_MB": "16384"}
+                     "TARTCI_LINUX_VM_CORES": "8", "TARTCI_LINUX_VM_MEM_MB": "16384",
+                     "TARTCI_LINUX_VM_DISK_GROWTH_GB": "64", "TARTCI_MACOS_VM_DISK_GROWTH_GB": "64"}
         sched = self.sched(inherited)
         sched.start("o/r", "macos-a64")
         sched.start("o/r", "linux-a64")
@@ -1454,8 +1491,7 @@ class DispatcherTests(SchedulerHarness):
 
     def test_snapshot_records_the_configured_vm_size(self) -> None:
         disp = self.dispatcher({})
-        self.assertEqual(disp.snapshot()["vm_size"], {"macos": {"cores": None, "mem_mb": None},
-                                                      "linux": {"cores": None, "mem_mb": None}})
+        self.assertEqual(disp.snapshot()["vm_size"], {"macos": {"cores": None, "mem_mb": None, "disk_growth_gb": None}, "linux": {"cores": None, "mem_mb": None, "disk_growth_gb": None}})
 
     def test_repo_that_turns_public_is_dropped_and_not_served_again(self) -> None:
         routes = scan_routes("org1/a", [run_json(1, "org1/a")], {1: [job_json(10, ["linux-a64"])]},
@@ -2510,7 +2546,8 @@ class GhEnvTests(unittest.TestCase):
         self.assertFalse(set(self.TOKENS) & set(captured["env"]))
 
     def test_dry_run_prints_the_child_vm_size(self) -> None:
-        cfg = od.parse_config({"owners": ["o"], "macos_vm_cores": 4, "macos_vm_mem_mb": 10240})
+        cfg = od.parse_config({"owners": ["o"], "macos_vm_cores": 4, "macos_vm_mem_mb": 10240,
+                               "linux_vm_disk_growth_gb": 4})
         for as_json in (False, True):
             out = io.StringIO()
             with mock.patch.object(od, "load_config", return_value=cfg), \
@@ -2520,8 +2557,9 @@ class GhEnvTests(unittest.TestCase):
             if as_json:
                 self.assertEqual(json.loads(out.getvalue())["vm_size"], cfg.vm_size_view())
             else:
-                self.assertIn("child VM size: macos cores=4 mem_mb=10240; "
-                              "linux cores=host profile mem_mb=derived from cores\n", out.getvalue())
+                self.assertIn("child VM size: macos cores=4 mem_mb=10240 disk_growth_gb=lane default 24; "
+                              "linux cores=host profile mem_mb=derived from cores disk_growth_gb=4\n",
+                              out.getvalue())
 
     def test_tart_gets_a_working_scrubbed_environment(self) -> None:
         seen: List[Dict[str, str]] = []

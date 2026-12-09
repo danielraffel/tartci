@@ -172,6 +172,8 @@ for push discovery, a second `gh` login that only the forwarders use
    # macos_vm_mem_mb = 10240 # a key left unset leaves the lane's own sizing (step 2)
    # linux_vm_cores = 3
    # linux_vm_mem_mb = 8192
+   # linux_vm_disk_growth_gb = 4  # GiB the lease store reserves per VM (1-512; lane default 24);
+   # macos_vm_disk_growth_gb = 24 # a reservation, not a cap on what the guest writes
 
    [golden]                  # optional; these are the defaults
    macos-a64 = "owners-macos"
@@ -297,6 +299,17 @@ The dispatcher adds an outer cap. It does not replace the inner one:
   without the sizes capping concurrency. `status` and `dry-run` print, per
   OS, the size its children request: the configured value, or the lane
   default that applies.
+
+  `linux_vm_disk_growth_gb` and `macos_vm_disk_growth_gb` (integer GiB,
+  1-512) set the disk the lease store reserves per VM, reaching the children
+  as `TARTCI_{LINUX,MACOS}_VM_DISK_GROWTH_GB`. Unset, the lane default of 24
+  GiB applies, so with 2 Linux VMs' worth of free disk the pool refuses a
+  third (exit 75, `disk_capacity_exceeded`) and backs off. The value is a
+  reservation, not a cap: the guest can write more, and the 25 GiB floor the
+  store keeps free absorbs an overrun. Set it near what a real job writes (a
+  long Linux job writes about 4-5 GB, so `4` lets 4 Linux VMs run at once),
+  and no lower than the typical job needs. `status` and `dry-run` print it
+  as `disk_growth_gb`, or `lane default 24`.
 - **Environment.** Children get an allowlisted environment (`PATH`, `HOME`,
   `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TERM`, `GH_CONFIG_DIR`,
   `XDG_CONFIG_HOME`, `TARTCI_MACOS_VM_CAP`) plus what the dispatcher sets:

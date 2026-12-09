@@ -119,6 +119,8 @@ only organization owners create the organization webhook the pool listens on.
    max_macos = 2                           # macOS jobs at once (Apple allows 2 macOS VMs)
    # linux_vm_cores = 4                    # optional per-job VM ceilings
    # linux_vm_mem_mb = 10240
+   # linux_vm_disk_growth_gb = 4           # GiB reserved per Linux VM (lane default 24): a
+   #                                       # reservation, not a cap; the 25 GiB floor absorbs overruns
    ```
 
    A personal account cannot go in `owners`: GitHub has no account-wide

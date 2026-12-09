@@ -117,16 +117,24 @@ RUN_STATUSES = ("pending", "queued", "in_progress")  # runs whose jobs are scann
 # `completed` runs are inert (a re-run flips the status back, which the next scan sees).
 GUARD_STATUSES = RUN_STATUSES + ("action_required", "waiting", "requested")
 RUNS_PER_PAGE = 100
-# The child VM sizes owners.toml may set, per OS: (cores key, its variable), (memory key, its
-# variable). The variables are the lanes' documented size overrides (providers/common/
-# vm-lease.lib.sh). A key left unset puts nothing in the child's environment, so the lane sizes
-# the VM as for any serve: cores from the host profile, memory derived from the granted cores.
-VM_SIZE_KEYS: Dict[str, Tuple[Tuple[str, str], Tuple[str, str]]] = {
-    "macos": (("macos_vm_cores", "TARTCI_MACOS_VM_CORES"), ("macos_vm_mem_mb", "TARTCI_MACOS_VM_MEM_MB")),
-    "linux": (("linux_vm_cores", "TARTCI_LINUX_VM_CORES"), ("linux_vm_mem_mb", "TARTCI_LINUX_VM_MEM_MB")),
+# The child VM sizes owners.toml may set, per OS and size axis: (key, variable). The variables are
+# the lanes' documented overrides (providers/common/vm-lease.lib.sh). A key left unset puts nothing
+# in the child's environment, so the lane sizes the VM as for any serve: cores from the host
+# profile, memory derived from the granted cores, disk charge the lane default.
+VM_SIZE_KEYS: Dict[str, Dict[str, Tuple[str, str]]] = {
+    "macos": {"cores": ("macos_vm_cores", "TARTCI_MACOS_VM_CORES"),
+              "mem_mb": ("macos_vm_mem_mb", "TARTCI_MACOS_VM_MEM_MB"),
+              "disk_growth_gb": ("macos_vm_disk_growth_gb", "TARTCI_MACOS_VM_DISK_GROWTH_GB")},
+    "linux": {"cores": ("linux_vm_cores", "TARTCI_LINUX_VM_CORES"),
+              "mem_mb": ("linux_vm_mem_mb", "TARTCI_LINUX_VM_MEM_MB"),
+              "disk_growth_gb": ("linux_vm_disk_growth_gb", "TARTCI_LINUX_VM_DISK_GROWTH_GB")},
 }
-VM_CORES_RANGE = (1, 64)
-VM_MEM_MB_RANGE = (2048, 524288)  # MB; refuses a size given in GB (10) or a core count by mistake
+VM_SIZE_RANGES = {
+    "cores": (1, 64),
+    "mem_mb": (2048, 524288),  # MB; refuses a size given in GB (10) or a core count by mistake
+    "disk_growth_gb": (1, 512),  # GiB the lease store reserves per VM; a reservation, not a cap
+}
+LANE_DEFAULT_DISK_GROWTH_GB = 24  # vm-lease.lib.sh's TARTCI_VM_DISK_GROWTH_GB default, shown by status
 OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 
@@ -179,13 +187,13 @@ class Config:
 
     def vm_env(self, os_name: str) -> Dict[str, str]:
         """The size variables a child of `os_name` gets: one per key owners.toml sets."""
-        return {variable: str(self.vm_size[key]) for key, variable in VM_SIZE_KEYS[os_name]
+        return {variable: str(self.vm_size[key]) for key, variable in VM_SIZE_KEYS[os_name].values()
                 if key in self.vm_size}
 
     def vm_size_view(self) -> Dict[str, Dict[str, Optional[int]]]:
-        """Per OS, the configured cores and mem_mb (None: the lane's default applies)."""
-        return {os_name: {"cores": self.vm_size.get(cores_key), "mem_mb": self.vm_size.get(mem_key)}
-                for os_name, ((cores_key, _), (mem_key, _)) in VM_SIZE_KEYS.items()}
+        """Per OS, the configured size axes (None: the lane's default applies)."""
+        return {os_name: {axis: self.vm_size.get(key) for axis, (key, _) in axes.items()}
+                for os_name, axes in VM_SIZE_KEYS.items()}
 
 
 def format_vm_size(view: Dict[str, Dict[str, Optional[int]]]) -> str:
@@ -195,8 +203,10 @@ def format_vm_size(view: Dict[str, Dict[str, Optional[int]]]) -> str:
         size = view.get(os_name) or {}
         cores = size.get("cores")
         mem_mb = size.get("mem_mb")
+        disk = size.get("disk_growth_gb")  # absent from a snapshot written before it was configurable
         parts.append(f"{os_name} cores={cores if cores else 'host profile'} "
-                     f"mem_mb={mem_mb if mem_mb else 'derived from cores'}")
+                     f"mem_mb={mem_mb if mem_mb else 'derived from cores'} "
+                     f"disk_growth_gb={disk if disk else f'lane default {LANE_DEFAULT_DISK_GROWTH_GB}'}")
     return "child VM size: " + "; ".join(parts)
 
 
@@ -223,7 +233,7 @@ def parse_config(data: Dict[str, Any]) -> Config:
         raise ConfigError("; ".join(removed) + ". Delete the line(s) from the config (docs/owner-pool.md)")
     known = {"owners", "repos", "exclude_repos", "max_jobs", "max_macos", "golden", "gh_cli",
              "forwarder_gh_config_dir", "forwarder_port", "rotate_seconds"}
-    known.update(key for pairs in VM_SIZE_KEYS.values() for key, _ in pairs)
+    known.update(key for axes in VM_SIZE_KEYS.values() for key, _ in axes.values())
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)}")
@@ -244,8 +254,9 @@ def parse_config(data: Dict[str, Any]) -> Config:
     if isinstance(rotate, bool) or not isinstance(rotate, int) or not (rotate == 0 or 600 <= rotate <= 86400):
         raise ConfigError("rotate_seconds must be 0 (off) or an integer between 600 and 86400")
     vm_size: Dict[str, int] = {}
-    for (cores_key, _), (mem_key, _) in VM_SIZE_KEYS.values():
-        for key, (low, high) in ((cores_key, VM_CORES_RANGE), (mem_key, VM_MEM_MB_RANGE)):
+    for axes in VM_SIZE_KEYS.values():
+        for axis, (key, _) in axes.items():
+            low, high = VM_SIZE_RANGES[axis]
             if key in data:
                 vm_size[key] = _int(data, key, low, low, high)
     cfg = Config(
