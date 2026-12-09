@@ -110,14 +110,17 @@ linux_runner_breaker_call(){
 # sharing the golden with a lower floor.
 linux_runner_floor_key(){ printf '%s#floor-%s' "$GOLDEN" "${TARTCI_LINUX_MIN_RUNNER_VERSION:-none}"; }
 linux_runner_breaker_check(){
-  local action rc key
+  local action out rc key floor_key=""
   [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
   # A smoke run only boots and checks, never registers: it is how a repaired
   # golden is verified before the reset, and it never changes breaker state.
   [ "${SMOKE:-0}" = 1 ] && return 0
   # Read-only lookup of this golden's recorded block: it cannot be lost to a
   # failed state write. A state file that exists but cannot be read holds the boot.
-  for key in "$GOLDEN" "$(linux_runner_floor_key)"; do
+  if [ -n "${TARTCI_LINUX_GOLDEN_CHECKS:-}" ]; then
+    floor_key="$(linux_runner_floor_key)"
+  fi
+  for key in "$GOLDEN" ${floor_key:+"$floor_key"}; do
     rc=0
     linux_runner_breaker_call blocked --golden "$key" 2>/dev/null || rc=$?
     case "$rc" in
@@ -130,18 +133,17 @@ linux_runner_breaker_check(){
          return 75;;
     esac
   done
-  if ! action="$(linux_runner_breaker_call check --golden "$GOLDEN" --floor-key "$(linux_runner_floor_key)" \
-    --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" 2>/dev/null |
-    python3 -c 'import json,sys; print(json.load(sys.stdin)["action"])' 2>/dev/null)" ||
-    [ -z "$action" ]; then
-    note "WARNING runner breaker state could not be updated ($LINUX_RUNNER_BREAKER_DIR); booting with no block recorded for $GOLDEN"
-    return 0
+  if out="$(linux_runner_breaker_call check --golden "$GOLDEN" --floor-key "$floor_key" \
+    --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" 2>/dev/null)" &&
+    action="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["action"])' 2>/dev/null <<<"$out")"; then
+    case "$action" in
+      boot|probe) return 0;;
+      backoff) note "runner breaker is holding the Linux lane; no VM will boot"
+               return 75;;
+    esac
   fi
-  if [ "$action" = backoff ]; then
-    note "runner breaker is holding the Linux lane; no VM will boot"
-    return 75
-  fi
-  return 0
+  note "ERROR runner breaker did not return a usable decision ($LINUX_RUNNER_BREAKER_DIR); holding the Linux lane"
+  return 75
 }
 linux_runner_retired_version(){ # $1=runner log: the version a trusted refusal names, or nothing
   [ -f "$1" ] || return 0

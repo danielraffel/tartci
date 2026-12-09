@@ -664,26 +664,99 @@ for i in 1 2 3; do attempt || exit $?; done
         self.assertEqual(out.returncode, 75, out.stderr)
         self.assertIn("lookup failed unexpectedly (rc=1)", out.stderr)
 
-    def test_a_floor_block_recorded_after_the_read_only_lookup_holds_linux_boot(self):
+    def linux_admission(self, scratch, *, checks="fleet-ci", next_state=None, fail_replace=False, smoke=False):
         source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
         helpers = source[source.index("linux_runner_floor_key(){"):source.index("linux_runner_retired_version(){")]
         script = r"""
+set -euo pipefail
 note(){ echo "$*" >&2; }
 GOLDEN=g
 TARTCI_LINUX_MIN_RUNNER_VERSION=2.338.2
+source "$LANE_CONFIG"
+tartci_linux_lane_config_problems self-hosted,Linux "" ""
 linux_runner_breaker_call(){
-    [ "$1" != blocked ] || return 3
-    printf '%s\n' '{"state":"closed","streak":[],"deprecated_blocks":{"g#floor-2.338.2":{}}}' \
-        >"$TARTCI_RUNNER_BREAKER_DIR/breaker.json"
-    python3 "$BREAKER" "$@"
+    if [ "$1" = check ] && [ -f "$NEXT_STATE" ]; then
+        cp "$NEXT_STATE" "$TARTCI_RUNNER_BREAKER_DIR/breaker.json" || return
+    fi
+    if [ "$1" = check ] && [ "$FAIL_REPLACE" = 1 ]; then
+        "$PYTHON" - "$BREAKER" "$@" <<'PY'
+import errno
+import runpy
+import sys
+from unittest import mock
+
+sys.argv.pop(0)
+with mock.patch("os.replace", side_effect=OSError(errno.ENOSPC, "fixture disk full")):
+    runpy.run_path(sys.argv[0], run_name="__main__")
+PY
+    else
+        "$PYTHON" "$BREAKER" "$@"
+    fi
 }
 """
+        replacement = scratch / "next-state"
+        if next_state is not None:
+            replacement.write_bytes(next_state)
+        env = {
+            "HOME": str(scratch), "PATH": os.environ["PATH"], "PYTHON": sys.executable,
+            "LANE_CONFIG": str(HERE.parent / "providers/tart-linux/lane-isolation.lib.sh"),
+            "TARTCI_RUNNER_BREAKER": "1", "TARTCI_LINUX_GOLDEN_CHECKS": checks,
+            "TARTCI_RUNNER_BREAKER_DIR": str(scratch), "LINUX_RUNNER_BREAKER_DIR": str(scratch),
+            "BREAKER": str(HERE / "runner_breaker.py"), "NEXT_STATE": str(replacement),
+            "FAIL_REPLACE": str(int(fail_replace)), "SMOKE": str(int(smoke)),
+        }
+        return subprocess.run(["bash", "-c", script + helpers + "linux_runner_breaker_check"],
+                              env=env, capture_output=True, text=True)
+
+    def test_a_floor_block_recorded_after_the_read_only_lookup_holds_linux_boot(self):
+        blocked = b'{"state":"closed","streak":[],"deprecated_blocks":{"g#floor-2.338.2":{}}}'
         with tempfile.TemporaryDirectory() as tmp:
-            out = subprocess.run(["bash", "-c", script + helpers + "linux_runner_breaker_check"],
-                                 env={**os.environ, "TARTCI_RUNNER_BREAKER": "1",
-                                      "TARTCI_RUNNER_BREAKER_DIR": tmp, "BREAKER": str(HERE / "runner_breaker.py")},
-                                 capture_output=True, text=True)
-        self.assertEqual(out.returncode, 75, out.stderr)
+            out = self.linux_admission(Path(tmp), next_state=blocked)
+            self.assertEqual(out.returncode, 75, out.stderr)
+            self.assertIn("breaker is holding the Linux lane", out.stderr)
+
+    def test_locked_write_failure_does_not_let_a_linux_lane_boot(self):
+        blocked = b'{"state":"closed","streak":[],"deprecated_blocks":{"g":{}}}'
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            out = self.linux_admission(scratch, next_state=blocked, fail_replace=True)
+            self.assertEqual(out.returncode, 75, out.stderr)
+            self.assertIn("did not return a usable decision", out.stderr)
+            self.assertEqual((scratch / "breaker.json").read_bytes(), blocked)
+
+    def test_locked_parse_failure_holds_linux_and_preserves_invalid_bytes(self):
+        nested = b"[" * 2000 + b"0"
+        for raw in (b"{not json", b"\xff\xfe", nested, b'{"state":"closed","extra":NaN}'):
+            with self.subTest(raw=raw[:60]), tempfile.TemporaryDirectory() as tmp:
+                scratch = Path(tmp)
+                out = self.linux_admission(scratch, next_state=raw)
+                self.assertEqual(out.returncode, 75, out.stderr)
+                self.assertEqual((scratch / "breaker.json").read_bytes(), raw)
+
+    def test_floor_block_applies_only_when_golden_checks_are_configured(self):
+        floor = b'{"state":"closed","streak":[],"deprecated_blocks":{"g#floor-2.338.2":{}}}'
+        retired = b'{"state":"closed","streak":[],"deprecated_blocks":{"g":{}}}'
+        # Exercise floor selection in the read-only lookup and under the lock.
+        for after_lookup in (False, True):
+            for checks, state, expected in (("", floor, 0), ("fleet-ci", floor, 75), ("", retired, 75)):
+                with self.subTest(after_lookup=after_lookup, checks=checks, state=state):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        scratch = Path(tmp)
+                        if not after_lookup:
+                            (scratch / "breaker.json").write_bytes(state)
+                        out = self.linux_admission(scratch, checks=checks,
+                                                   next_state=state if after_lookup else None)
+                        self.assertEqual(out.returncode, expected, out.stderr)
+
+    def test_linux_smoke_admission_leaves_breaker_state_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            state = scratch / "breaker.json"
+            state.write_bytes(b"{not json")
+            out = self.linux_admission(scratch, smoke=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(state.read_bytes(), b"{not json")
+            self.assertFalse((scratch / "breaker.lock").exists())
 
     def test_stale_log_removal_failure_stops_even_in_or_list(self):
         source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()

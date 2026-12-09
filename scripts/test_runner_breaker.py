@@ -198,6 +198,16 @@ class TripTests(BreakerTestCase):
         (self.tmp / "b" / "breaker.json").write_text("{nope")
         self.assertEqual(rb.check("a", now=0)["action"], "boot")
 
+    def test_keyed_check_propagates_a_locked_read_error(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        before = '{"state":"closed","streak":[],"deprecated_blocks":{"g":{}}}'
+        path.write_text(before)
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("fixture unreadable")):
+            with self.assertRaises(PermissionError):
+                rb.check("a", golden="g")
+        self.assertEqual(path.read_text(), before)
+
     def test_validate_is_strict_where_status_is_lenient(self) -> None:
         directory = self.tmp / "b"
         directory.mkdir()

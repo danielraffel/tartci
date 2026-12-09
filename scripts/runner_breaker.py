@@ -53,8 +53,9 @@ probing, so a travelling host turned back on at home proves one VM and then
 serves. `tartci pool drain` / `off` take the pool out of the breaker's hands:
 it never undrains a drain it did not make.
 
-Fail open: an unreadable or corrupt breaker reads as closed. Writes are
-atomic (tmp + rename) under an exclusive lock.
+The connectivity breaker reads unreadable or corrupt state as closed.
+Keyed Linux admission requires readable, parseable state when a file exists.
+Writes are atomic (tmp + rename) under an exclusive lock.
 
 Python 3.9-safe: lanes call it with a bare `python3`.
 
@@ -150,11 +151,20 @@ def closed_state() -> Dict[str, Any]:
             "failed_probes": 0}
 
 
-def read_state(path: Optional[pathlib.Path] = None) -> Dict[str, Any]:
-    """The breaker, or closed when it is missing, unreadable or malformed."""
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def read_state(path: Optional[pathlib.Path] = None, *, strict: bool = False) -> Dict[str, Any]:
+    """Read state. Keyed admission propagates I/O and JSON parsing errors."""
     try:
-        value = json.loads((path or breaker_path()).read_text(encoding="utf-8"))
+        raw = (path or breaker_path()).read_text(encoding="utf-8")
+        value = json.loads(raw, parse_constant=_reject_json_constant if strict else None)
+    except FileNotFoundError:
+        return closed_state()
     except (OSError, ValueError):
+        if strict:
+            raise
         return closed_state()
     if not isinstance(value, dict) or value.get("state") not in ("closed", "open", "probing"):
         return closed_state()
@@ -164,7 +174,7 @@ def read_state(path: Optional[pathlib.Path] = None) -> Dict[str, Any]:
 
 
 @contextlib.contextmanager
-def locked() -> Iterator[Dict[str, Any]]:
+def locked(*, strict: bool = False) -> Iterator[Dict[str, Any]]:
     """Read-modify-write the breaker under an exclusive lock."""
     if fcntl is None:
         raise OSError("runner breaker requires fcntl")
@@ -173,7 +183,7 @@ def locked() -> Iterator[Dict[str, Any]]:
     with (directory / "breaker.lock").open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
-            state = read_state()
+            state = read_state(strict=strict)
             yield state
             tmp = directory / f"breaker.json.{os.getpid()}.tmp"
             tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -330,7 +340,7 @@ def blocked(golden: str) -> int:
 def check(lane: str, now: Optional[float] = None, golden: str = "", floor_key: str = "") -> Dict[str, Any]:
     now = time.time() if now is None else now
     events: List[Event] = []
-    with locked() as state:
+    with locked(strict=bool(golden or floor_key)) as state:
         current = state.get("state")
         blocks = deprecated_blocks(state)
         if any(key and key in blocks for key in (golden, floor_key)):
