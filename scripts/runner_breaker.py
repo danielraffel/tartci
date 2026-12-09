@@ -169,10 +169,13 @@ def state_problems(value: Any) -> List[str]:
     problems = []
     if value.get("state") not in ("closed", "open", "probing"):
         problems.append(f"state is {value.get('state')!r}")
-    for name, kind in (("streak", list), ("deprecated_streak", list),
+    for name, kind in (("streak", list), ("deprecated_streak", list), ("trips", list),
                        ("deprecated_blocks", dict)):
         if name in value and not isinstance(value[name], kind):
             problems.append(f"{name} is not a {kind.__name__}")
+    probes = value.get("failed_probes")
+    if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int)):
+        problems.append("failed_probes is not an integer")
     if value.get("probe") is not None and not isinstance(value["probe"], dict):
         problems.append("probe is not an object")
     rows = value.get("deprecated_streak")

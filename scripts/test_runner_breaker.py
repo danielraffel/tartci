@@ -245,6 +245,20 @@ class TripTests(BreakerTestCase):
         path.write_text(json.dumps({"state": "probing", "probe": None, "streak": []}))
         self.assertEqual(rb.validate(), 0)
 
+    def test_malformed_trips_and_failed_probes_hold_admission(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for extra in ({"trips": 3}, {"trips": {}}, {"failed_probes": "2"}, {"failed_probes": []},
+                      {"failed_probes": True}):
+            raw = json.dumps({"state": "closed", "streak": [], **extra})
+            with self.subTest(extra=extra):
+                path.write_text(raw)
+                self.assertEqual(rb.validate(), 2)
+                self.assertEqual(rb.blocked("g"), 2)
+                with self.assertRaises(ValueError):
+                    rb.check("a", golden="g")
+                self.assertEqual(path.read_text(), raw)
+
     def test_validate_and_blocked_reject_what_locked_admission_rejects(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()
