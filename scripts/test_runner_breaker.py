@@ -245,6 +245,10 @@ class TripTests(BreakerTestCase):
         path.write_text(json.dumps({"state": "probing", "probe": None, "streak": []}))
         self.assertEqual(rb.validate(), 0)
 
+    def test_a_disabled_breaker_reports_blocked_lookup_as_allowed(self) -> None:
+        with mock.patch.dict(os.environ, {"TARTCI_RUNNER_BREAKER": "0"}):
+            self.assertEqual(rb.main(["blocked", "--golden", "g"]), 3)
+
     def test_malformed_evidence_and_duplicate_members_hold_admission(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()

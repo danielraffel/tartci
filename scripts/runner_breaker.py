@@ -691,6 +691,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(value, sort_keys=True) if args.json else human(value))
         return 0
     if not enabled():
+        if args.command == "blocked":
+            return 3  # a disabled breaker never holds a golden
         print(json.dumps({"action": "boot", "events": []}))
         return 0
     if args.command == "blocked":
