@@ -125,7 +125,8 @@ linux_runner_breaker_check(){
       2) note "ERROR runner breaker state unreadable ($LINUX_RUNNER_BREAKER_DIR); holding the Linux lane until it is repaired or reset"
          return 75;;
       1) ;;
-      *) note "WARNING runner breaker check failed (rc=$rc); booting without it"; return 0;;
+      *) note "ERROR runner breaker lookup failed unexpectedly (rc=$rc); holding the Linux lane"
+         return 75;;
     esac
   done
   if ! action="$(linux_runner_breaker_call check --golden "$GOLDEN" \
@@ -460,6 +461,8 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   logdir="$LOGROOT/$vm"
   tartci_prepare_and_check_disk_root_observed "$logdir" "" "" tart-linux \
     "${TARTCI_QUEUE_LANE_ID:-tart-linux}" "${TARTCI_RUNNER_NAME:-$vm}" || return $?
+  # A reused log directory must not carry a previous VM's refusal into this one.
+  rm -f "$logdir/runner-output.log" "$logdir/runner-output.pipe"
   state_dir="$(tartci_provider_state_dir tart-linux)"
   write_state(){
     TARTCI_STATE_LABELS="$LABELS" \

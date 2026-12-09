@@ -3896,7 +3896,11 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   separate from the host-wide runner-connectivity breaker.
 - **Remedy, macOS.** Update the shared version and the platform archive
   checksums in `providers/common/actions-runner-pin.lib.sh`.
-- **Remedy, Linux.** Refresh the golden the lane actually clones: the
+- **Remedy, Linux.** If the version in the shared pin itself is the retired one,
+  first advance `TARTCI_ACTIONS_RUNNER_VERSION` and the archive checksums in
+  `providers/common/actions-runner-pin.lib.sh`: rebuilding from the same pin
+  reinstalls the retired runner, and `--smoke` cannot tell, because it never
+  registers with GitHub. Then refresh the golden the lane actually clones: the
   `golden` in its `[[linux_lane]]` profile (the enabled fleet-handbook lane
   uses `fleet-handbook-linux-build`, a derivative of `pulp-linux-build:latest`
   with its own supervisor-only `authorized_keys` and SSH host keys, rebuild

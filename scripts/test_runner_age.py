@@ -379,6 +379,7 @@ class SurfaceTests(unittest.TestCase):
         section = runbook.split("### Runner agent age in the goldens", 1)[1].split("\n### ", 1)[0]
         self.assertIn("installs the shared pinned release", section)
         self.assertIn("fleet-handbook-linux-build", section)
+        self.assertIn("advance `TARTCI_ACTIONS_RUNNER_VERSION`", section)
         self.assertIn("<the lane's golden>", section)
         self.assertIn("TARTCI_RUNNER_BREAKER_DIR=", section)
         self.assertIn("runner_breaker.py operator --action undrain", section)
@@ -492,6 +493,12 @@ done
             self.assertEqual(rc("blocked", "--golden", "g"), 2)
             (Path(tmp) / "breaker.json").write_bytes(b"\xff\xfe\x00")
             self.assertEqual(rc("blocked", "--golden", "g"), 2)
+
+    def test_a_reused_log_dir_is_cleared_before_the_new_vm(self):
+        text = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
+        self.assertLess(text.index('rm -f "$logdir/runner-output.log"'),
+                        text.index('tart clone "$GOLDEN" "$vm"'))
+        self.assertIn("unexpectedly (rc=$rc); holding the Linux lane", text)
 
     def test_refusal_shaped_job_output_is_not_a_refusal(self):
         job = ("2026-12-08 Running job: build\n" + REFUSAL)
