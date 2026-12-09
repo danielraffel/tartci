@@ -3902,16 +3902,15 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   A missing or unreadable log leaves the streak unchanged.
   Linux keeps this breaker in `~/.tartci/state/linux-runner-breaker/breaker.json`,
   separate from the host-wide runner-connectivity breaker.
-  The readers validate differently. The pre-boot lookup is read-only: a
-  missing `breaker.json` allows the boot, and a file that cannot be read or
-  parsed, or whose `deprecated_blocks` is not an object, holds the Linux lane.
-  `status` and locked updates are lenient: they read unparseable JSON as closed
-  with no blocks and can show an empty block map for a file the lookup is
-  holding on, and a locked update (including `undrain`) rewrites it, dropping
-  recorded blocks. `runner_breaker.py validate` is the strict check (exit 0
-  for a missing or valid file, 2 for anything else). When it exits 2, copy
-  `breaker.json` aside, repair it, and do not trust `status` or reset until
-  `validate` exits 0.
+  The read-only lookup and the locked Linux admission check use the same
+  strict decoder. A missing state file starts closed. An unreadable or
+  malformed file holds the lane, as does a failed write during admission.
+  `status` can read malformed state as closed with no blocks. An unkeyed
+  update such as `undrain` can then overwrite that state. Before taking
+  inventory or resetting, run `runner_breaker.py validate`. It exits 0
+  for missing or valid state and 2 if the file fails to read, decode, or
+  render. On exit 2, copy `breaker.json` aside, repair it, and rerun
+  `validate` before using `status` or resetting.
 - **Remedy, macOS.** Update the shared version and the platform archive
   checksums in `providers/common/actions-runner-pin.lib.sh`.
 - **Remedy, Linux.** If the version in the shared pin itself is the retired one,

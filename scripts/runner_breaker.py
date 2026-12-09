@@ -313,12 +313,11 @@ def deprecated_blocks(state: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def validate() -> int:
-    """Strict read-only check of the state file: 0 when it is missing or valid,
-    2 when it cannot be read or parsed, any field has the wrong type, or status
-    cannot render it (so a 0 means `status --json` lists the blocks).
+    """Return 0 for missing state or state that passes the strict decoder and
+    renders in both status formats. Return 2 on read, decode, or render errors.
 
-    status() and locked updates read malformed state leniently, so recovery
-    gates on this before trusting status as the inventory of blocks.
+    Recovery checks this before taking inventory because status can read
+    malformed state as closed. Keyed admission uses the same strict decoder.
     """
     path = breaker_path()
     try:

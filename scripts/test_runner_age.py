@@ -724,6 +724,19 @@ PY
             self.assertIn("did not return a usable decision", out.stderr)
             self.assertEqual((scratch / "breaker.json").read_bytes(), blocked)
 
+    def test_locked_write_failure_holds_an_unblocked_linux_lane(self):
+        unblocked = b'{"state":"closed","streak":[],"deprecated_blocks":{}}'
+        with tempfile.TemporaryDirectory() as tmp:
+            allowed = self.linux_admission(Path(tmp), next_state=unblocked)
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            held = self.linux_admission(scratch, next_state=unblocked, fail_replace=True)
+            self.assertEqual(held.returncode, 75, held.stderr)
+            self.assertIn("did not return a usable decision", held.stderr)
+            self.assertEqual((scratch / "breaker.json").read_bytes(), unblocked)
+
     def test_locked_parse_failure_holds_linux_and_preserves_invalid_bytes(self):
         nested = b"[" * 2000 + b"0"
         wrong_shapes = (b'{"state":"closed","deprecated_blocks":[]}', b'{"state":"closed","deprecated_blocks":null}',
