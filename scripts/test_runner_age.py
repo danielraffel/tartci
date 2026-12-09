@@ -383,7 +383,7 @@ class SurfaceTests(unittest.TestCase):
         self.assertIn("<the lane's golden>", section)
         self.assertIn("TARTCI_RUNNER_BREAKER_DIR=", section)
         self.assertIn("runner_breaker.py operator --action undrain", section)
-        override = 'TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}"'
+        override = 'TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}"'
         self.assertIn(override + " python3 scripts/runner_breaker.py status --json", section)
         self.assertIn(override + " python3 scripts/runner_breaker.py operator --action undrain", section)
         self.assertIn("Verify every listed golden passes before the host-wide reset", section)
@@ -397,13 +397,49 @@ class SurfaceTests(unittest.TestCase):
         if ".invalid." not in breaker:
             self.assertNotIn("breaker.json.invalid", section)
         self.assertIn("automatic stopping applies only to them", section)
-        override = 'TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}"'
+        override = 'TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}"'
         # status is lenient, so the reset inventory is gated on the strict validate.
         self.assertLess(section.index(override + " python3 scripts/runner_breaker.py validate"),
                         section.index(override + " python3 scripts/runner_breaker.py status --json"))
         self.assertIn("unless `validate` exits 0", section)
         prepare = (HERE.parent / "docs/prepare.md").read_text()
         self.assertIn("advance\n`TARTCI_ACTIONS_RUNNER_VERSION`", prepare)
+
+
+class RecoveryCommandTests(unittest.TestCase):
+    """Runs the runbook's own Linux recovery commands, as written."""
+
+    def commands(self):
+        runbook = (HERE.parent / "docs/runbook.md").read_text()
+        section = runbook.split("### Runner agent age in the goldens", 1)[1].split("\n### ", 1)[0]
+        lines = [line.strip() for line in section.splitlines()
+                 if "python3 scripts/runner_breaker.py" in line and line.startswith("      ")]
+        return {line.split("runner_breaker.py ", 1)[1]: line for line in lines}
+
+    def test_recovery_sequence_works_with_the_breaker_switched_off(self):
+        cmds = self.commands()
+        self.assertEqual(set(cmds), {"validate", "status --json", "operator --action undrain"})
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "linux-runner-breaker"
+            state.mkdir()
+            (state / "breaker.json").write_text(json.dumps({
+                "state": "closed", "streak": [], "deprecated_streak": [],
+                "deprecated_blocks": {"g": {"version": "2.336.0", "at": "2026-12-09T00:00:00Z"}}}))
+            env = dict(os.environ, HOME=td, TARTCI_RUNNER_BREAKER="0",
+                       TARTCI_LINUX_RUNNER_BREAKER_DIR=str(state))
+            env.pop("TARTCI_RUNNER_BREAKER_DIR", None)
+
+            def run(key):
+                return subprocess.run(["bash", "-c", cmds[key]], cwd=HERE.parent, env=env,
+                                      capture_output=True, text=True)
+
+            self.assertEqual(run("validate").returncode, 0)
+            listed = run("status --json")
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertIn("g", json.loads(listed.stdout)["deprecated_blocks"])
+            self.assertEqual(run("operator --action undrain").returncode, 0)
+            after = json.loads((state / "breaker.json").read_text())
+            self.assertEqual(after.get("deprecated_blocks") or {}, {})
 
 
 class SupervisorTests(unittest.TestCase):

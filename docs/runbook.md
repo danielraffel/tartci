@@ -3942,10 +3942,14 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   the reset releases every blocked golden on the host; check that each one was
   refreshed and verified first. Confirm the state file is valid, then list the
   blocked Linux goldens, both using the same state directory as the reset. Do
-  not use `status` as the inventory unless `validate` exits 0:
+  not use `status` as the inventory unless `validate` exits 0. Each command sets
+  `TARTCI_RUNNER_BREAKER=1`: with the breaker switched off (the supported
+  `TARTCI_RUNNER_BREAKER=0`, or a profile's `runner_breaker = false`), `status`
+  reports it disabled with no blocks and `undrain` clears nothing, though the
+  recorded blocks stay in the file and hold the lane once it is switched on:
 
-      TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py validate
-      TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py status --json
+      TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py validate
+      TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py status --json
 
   For each listed golden (including each version-floor entry), refresh and record
   its version as above, then run its configured lane's smoke check with that
@@ -3956,7 +3960,7 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   Verify every listed golden passes before the host-wide reset. If any golden
   remains unverified, do not reset:
 
-      TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py operator --action undrain
+      TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py operator --action undrain
 
 ### Keep agents off raw `launchctl` (`tartci launchd guard`)
 
