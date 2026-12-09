@@ -164,8 +164,6 @@ linux_runner_breaker_record_completion(){
     return 0
   fi
   linux_runner_breaker_record_outcome "$1" "$version" "$GOLDEN"
-  # The golden passed its checks to get here, so it is no longer below any floor.
-  linux_runner_breaker_record_outcome "$1" "" "$(linux_runner_floor_key)"
 }
 linux_runner_breaker_record_outcome(){
   local vm="$1" version="${2:-}" key="${3:-$GOLDEN}" outcome=runner_not_deprecated out tripped name detail
@@ -634,6 +632,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
       return 1
     fi
     prefix_guest_log "$logdir/golden-checks.log"
+    linux_runner_breaker_record_outcome "$vm" "" "$(linux_runner_floor_key)"
   fi
   if [ "$SMOKE" = 1 ]; then
     note "[$i] smoke: boot, hardening and golden checks passed; discarding VM without registering a runner"

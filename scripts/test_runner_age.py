@@ -528,7 +528,11 @@ for logdir in "$@"; do
     fi
     if [ -f "$logdir/golden-checks.log" ]; then
         vm="$CURRENT_VM"
+        if grep -q '^TARTCI_GOLDEN_CHECK RUNNER_BELOW_FLOOR ' "$logdir/golden-checks.log"; then
 $FLOOR_BLOCK
+        else
+$FLOOR_PASS_BLOCK
+        fi
     fi
     discard_current_linux_vm
     discard_current_linux_vm
@@ -536,6 +540,10 @@ done
 """
             f_start = supervisor.index('      below_floor="$(sed')
             f_end = supervisor.index("\n      fi\n", f_start) + len("\n      fi\n")
+            success_log = '    prefix_guest_log "$logdir/golden-checks.log"\n'
+            pass_start = supervisor.index(success_log, f_end) + len(success_log)
+            pass_end = supervisor.index("\n  fi", pass_start - 1)
+            script = script.replace("$FLOOR_PASS_BLOCK", supervisor[pass_start:pass_end] or ":")
             script = script.replace("$FLOOR_BLOCK", supervisor[f_start:f_end])
             done = subprocess.run(
                 ["bash", "-euc", helpers + cleanup + setup + script, "fake-supervisor",
@@ -746,6 +754,12 @@ TART_HOME=x LOGROOT=x
             with self.subTest(attempt=attempt):
                 state, _ = self.complete_fake_vms([REFUSAL, REFUSAL, attempt, REFUSAL])
                 self.assertEqual("stale-test-golden" in state["deprecated_blocks"], blocked)
+
+    def test_passing_golden_checks_clear_the_floor_streak_without_a_listener(self):
+        below = "TARTCI_GOLDEN_CHECK RUNNER_BELOW_FLOOR version=2.336.0\n"
+        passed = "TARTCI_GOLDEN_CHECK ok actions runner 2.338.2\n"
+        state, _ = self.complete_fake_vms([None] * 5, floor_logs=[below, below, passed, below, below])
+        self.assertEqual(state["deprecated_blocks"], {})
 
     def test_a_healthy_golden_does_not_mask_a_stale_one(self):
         state, incidents = self.complete_fake_vms(
