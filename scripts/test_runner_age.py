@@ -397,7 +397,9 @@ class SurfaceTests(unittest.TestCase):
         if ".invalid." not in breaker:
             self.assertNotIn("breaker.json.invalid", section)
         self.assertIn("Only isolated lanes can create a block", section)
-        self.assertIn("Every lane using the blocked golden obeys that block", section)
+        normalized = " ".join(section.split())
+        self.assertIn("A retirement block covers every lane using that golden.", normalized)
+        self.assertIn("A floor block covers lanes with golden checks enabled for the same golden and minimum version.", normalized)
         source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
         self.assertIn("follow the Linux golden recovery procedure before resetting", source)
         override = 'TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}"'
@@ -446,7 +448,9 @@ class RecoveryCommandTests(unittest.TestCase):
         self.assertIn(wait, section)
         stop = "Run `tartci pool off` without force"
         self.assertIn(stop, section)
-        self.assertIn("Confirm that any independently launched Linux supervisors are stopped too.", section)
+        self.assertIn("Linux LaunchAgents outside the pool's ownership and manually started supervisors", section)
+        self.assertLess(section.index("Reopen pool admission"),
+                        section.index("Restore the independent lanes that were running before the drain"))
         self.assertLess(section.index("`tartci pool drain`"), section.index(wait))
         self.assertLess(section.index(wait), section.index(stop))
         self.assertLess(section.index(stop), section.index("python3 scripts/runner_breaker.py validate"))
@@ -506,7 +510,7 @@ class RecoveryCommandTests(unittest.TestCase):
 
 class SupervisorTests(unittest.TestCase):
     def complete_fake_vms(self, logs, capped=False, runner_status=0, goldens=None,
-                          floor_logs=None, authenticated=True, expected_trip_message=None):
+                          floor_logs=None, authenticated=True, expected_messages=()):
         root = HERE.parent
         supervisor = (root / "providers/tart-linux/runner.sh").read_text()
         helpers = supervisor[supervisor.index("note(){"):supervisor.index("# shellcheck source=providers/common/vm-lease.lib.sh")]
@@ -582,8 +586,8 @@ done
                 text=True, capture_output=True, timeout=15,
             )
             self.assertEqual(done.returncode, 0, done.stderr)
-            if expected_trip_message:
-                self.assertIn(expected_trip_message, done.stderr)
+            for message in expected_messages:
+                self.assertIn(message, done.stderr)
             if not authenticated:
                 self.assertEqual((scratch / "breaker/breaker.json").read_text(), initial)
             state = json.loads((scratch / "breaker/breaker.json").read_text())
@@ -880,7 +884,8 @@ TART_HOME=x LOGROOT=x
         check = "TARTCI_GOLDEN_CHECK FAIL actions runner 2.336.0 is older than 2.338.2\nTARTCI_GOLDEN_CHECK RUNNER_BELOW_FLOOR version=2.336.0\n"
         state, incidents = self.complete_fake_vms(
             [None] * 3, floor_logs=[check] * 3,
-            expected_trip_message=". Matching Linux boots are blocked.")
+            expected_messages=(". Matching Linux boots are blocked.",
+                               "See golden-checks.log and the Linux breaker inventory"))
         key = "stale-test-golden#floor-2.338.2"
         self.assertEqual(list(state["deprecated_blocks"]), [key])  # not the golden-wide key
         self.assertEqual(state["deprecated_blocks"][key]["version"], "2.336.0")

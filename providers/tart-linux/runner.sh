@@ -175,7 +175,7 @@ linux_runner_breaker_record_outcome(){
     if [ "$key" = "$GOLDEN" ]; then
       note "[$vm] runner_version_deprecated: GitHub retired v$version in $GOLDEN; update it (tartci doctor runner-age)"
     else
-      note "[$vm] runner_below_floor: $GOLDEN carries v$version, below ${TARTCI_LINUX_MIN_RUNNER_VERSION:-the lane floor}; update it (tartci doctor runner-age)"
+      note "[$vm] runner_below_floor: $GOLDEN carries v$version, below ${TARTCI_LINUX_MIN_RUNNER_VERSION:-the lane floor}. See golden-checks.log and the Linux breaker inventory in docs/runbook.md"
     fi
   fi
   [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0

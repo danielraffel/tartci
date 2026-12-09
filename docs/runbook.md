@@ -3948,8 +3948,9 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   that shares the breaker directory to finish cleanup, including lanes that
   use other images. A finishing attempt can still write a block. Run
   `tartci pool off` without force and wait for it to succeed. It waits for
-  the managed supervisors to unload. Confirm that any independently launched
-  Linux supervisors are stopped too. Keep admission closed through inventory
+  the managed supervisors to unload. Record and stop Linux LaunchAgents
+  outside the pool's ownership and manually started supervisors that share
+  the breaker directory. Wait for their cleanup. Keep admission closed through inventory
   and reset. Use `tart rename` to move
   the old images to unused backup names and give the staged images their
   configured names. Keep the backups through the cutover. Name the lane's
@@ -3984,7 +3985,9 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
 
       TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py operator --action undrain
 
-  Reopen pool admission with `tartci pool on` after the reset.
+  Reopen pool admission with `tartci pool on` after the reset. Restore the
+  independent lanes that were running before the drain through their own
+  service manager or launcher.
 
 ### Keep agents off raw `launchctl` (`tartci launchd guard`)
 
