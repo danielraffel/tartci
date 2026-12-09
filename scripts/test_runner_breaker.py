@@ -230,6 +230,21 @@ class TripTests(BreakerTestCase):
         self.assertEqual(rb.validate(), 2)
         self.assertEqual(rb.main(["validate"]), 2)
 
+    def test_a_non_object_probe_holds_every_reader_and_keyed_check(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for probe in ([], [1], "x", 3, True):
+            raw = json.dumps({"state": "probing", "probe": probe, "streak": []})
+            with self.subTest(probe=probe):
+                path.write_text(raw)
+                self.assertEqual(rb.validate(), 2)
+                self.assertEqual(rb.blocked("g"), 2)
+                with self.assertRaises(ValueError):
+                    rb.check("a", golden="g")
+                self.assertEqual(path.read_text(), raw)
+        path.write_text(json.dumps({"state": "probing", "probe": None, "streak": []}))
+        self.assertEqual(rb.validate(), 0)
+
     def test_validate_and_blocked_reject_what_locked_admission_rejects(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()

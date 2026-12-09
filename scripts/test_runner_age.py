@@ -594,6 +594,14 @@ done
             incidents = scratch / "incidents.jsonl"
             return state, [json.loads(line) for line in incidents.read_text().splitlines()] if incidents.exists() else []
 
+    def test_a_refusal_is_recorded_once_across_repeated_cleanup(self):
+        # The harness runs discard_current_linux_vm twice per VM, as the EXIT
+        # trap does after the normal path: two refusals stay two observations.
+        state, incidents = self.complete_fake_vms([REFUSAL] * 2)
+        self.assertEqual(len(state["deprecated_streak"]), 2)
+        self.assertEqual(state["deprecated_blocks"], {})
+        self.assertEqual(incidents, [])
+
     def test_unauthenticated_retirement_and_floor_leave_state_unchanged(self):
         for floor in (None, ["TARTCI_GOLDEN_CHECK RUNNER_BELOW_FLOOR version=2.336.0\n"] * 3):
             state, incidents = self.complete_fake_vms(
