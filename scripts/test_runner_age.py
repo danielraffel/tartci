@@ -432,6 +432,24 @@ class RecoveryCommandTests(unittest.TestCase):
         self.assertLess(section.index(smoke), section.index("`tart rename`"))
         self.assertIn("while pool admission is open", " ".join(section.split()))
 
+    def test_recovery_verifies_the_refreshed_pin_after_isolated_smoke(self):
+        section = " ".join(self.section().split())
+        verification = "Compare the reported version with the refreshed pin."
+        smoke = section.index("providers/tart-linux/runner.sh --smoke")
+        self.assertIn("TARTCI_GOLDEN_CHECK ok actions runner", section)
+        self.assertLess(smoke, section.index(verification))
+        self.assertLess(section.index(verification), section.index("`tart rename`"))
+
+    def test_recovery_waits_for_every_breaker_writer_before_inventory(self):
+        section = " ".join(self.section().split())
+        wait = "Wait for every Linux lane that shares the breaker directory to finish cleanup"
+        self.assertIn(wait, section)
+        self.assertIn("`tartci pool drain`", section)
+        self.assertLess(section.index("`tartci pool drain`"), section.index(wait))
+        self.assertLess(section.index(wait), section.index("python3 scripts/runner_breaker.py validate"))
+        self.assertLess(section.index("python3 scripts/runner_breaker.py operator --action undrain"),
+                        section.index("Reopen pool admission"))
+
     def test_recovery_gives_non_isolated_lanes_a_supported_verification_path(self):
         section = " ".join(self.section().split())
         self.assertRegex(section, r"For a non-isolated lane[^.]*disposable clone")

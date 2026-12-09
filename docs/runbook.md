@@ -3933,16 +3933,22 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
 
       TARTCI_LINUX_GOLDEN="<the staged golden>" providers/tart-linux/runner.sh --smoke
 
+  In the smoke output, find `TARTCI_GOLDEN_CHECK ok actions runner`.
+  Compare the reported version with the refreshed pin. Proceed only when
+  they match. The lane's minimum can still allow the retired version.
+
   For a non-isolated lane, including the default Linux lane, boot a disposable
   clone of the staged golden. Run `~/actions-runner/bin/Runner.Listener --version`
   inside the clone and compare the result with the refreshed pin. Stop the
   clone before cutover.
 
-  Drain the lanes that clone either image, then use `tart rename` to
-  move the old images to unused backup names and give the staged images their
-  configured names. Keep the backups through the cutover and leave the lanes
-  drained while recording the replacements and checking the breaker. Name
-  the lane's configured golden in the record:
+  Close host admission with `tartci pool drain`. Wait for every Linux lane
+  that shares the breaker directory to finish cleanup, including lanes that
+  use other images. A finishing attempt can still write a block. Keep
+  admission closed through inventory and reset. Use `tart rename` to move
+  the old images to unused backup names and give the staged images their
+  configured names. Keep the backups through the cutover. Name the lane's
+  configured golden in the record:
 
       python3 scripts/runner_age.py record --golden <the lane's golden> --version <version> --source operator
       tartci fleet-macos tool-freshness --refresh
