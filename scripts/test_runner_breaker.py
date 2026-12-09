@@ -234,7 +234,8 @@ class TripTests(BreakerTestCase):
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()
         for raw in ('{"state":"closed","deprecated_blocks":{"g":{}},"extra":NaN}',
-                    '{"state":"closed","deprecated_blocks":{"g":{}},"extra":Infinity}'):
+                    '{"state":"closed","deprecated_blocks":{"g":{}},"extra":Infinity}',
+                    '{"state":"closed","deprecated_blocks":{"g":{}},"extra":1e309}'):
             with self.subTest(raw=raw):
                 path.write_text(raw)
                 with mock.patch("sys.stdout"):

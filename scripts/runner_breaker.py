@@ -155,6 +155,13 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise ValueError(f"non-finite JSON number: {text}")
+    return value
+
+
 def state_problems(value: Any) -> List[str]:
     """Why a decoded state file is not a shape every reader and writer accepts."""
     if not isinstance(value, dict):
@@ -177,7 +184,7 @@ def decode_strict(raw: str) -> Dict[str, Any]:
     well-formed state (non-finite constants, parser depth, wrong shapes), so
     admission, `blocked` and `validate` accept exactly the same files."""
     try:
-        value = json.loads(raw, parse_constant=_reject_json_constant)
+        value = json.loads(raw, parse_constant=_reject_json_constant, parse_float=_finite_float)
     except RecursionError as exc:
         raise ValueError("JSON nested beyond the parser's depth limit") from exc
     problems = state_problems(value)
@@ -219,7 +226,8 @@ def locked(*, strict: bool = False) -> Iterator[Dict[str, Any]]:
             state = read_state(strict=strict)
             yield state
             tmp = directory / f"breaker.json.{os.getpid()}.tmp"
-            tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            tmp.write_text(json.dumps(state, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                           encoding="utf-8")
             os.replace(tmp, directory / "breaker.json")
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
