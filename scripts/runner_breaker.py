@@ -162,6 +162,15 @@ def _finite_float(text: str) -> float:
     return value
 
 
+def _no_duplicate_members(pairs: List[Any]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, member in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object member: {key!r}")
+        result[key] = member
+    return result
+
+
 def state_problems(value: Any) -> List[str]:
     """Why a decoded state file is not a shape every reader and writer accepts."""
     if not isinstance(value, dict):
@@ -189,6 +198,12 @@ def state_problems(value: Any) -> List[str]:
     rows = value.get("deprecated_streak")
     if isinstance(rows, list) and any(not isinstance(row, dict) for row in rows):
         problems.append("deprecated_streak has a row that is not an object")
+    evidence = value.get("evidence")
+    if evidence is not None:
+        if not isinstance(evidence, list):
+            problems.append("evidence is not a list")
+        elif any(not isinstance(row, dict) for row in evidence):
+            problems.append("evidence has a row that is not an object")
     return problems
 
 
@@ -197,7 +212,8 @@ def decode_strict(raw: str) -> Dict[str, Any]:
     well-formed state (non-finite constants, parser depth, wrong shapes), so
     admission, `blocked` and `validate` accept exactly the same files."""
     try:
-        value = json.loads(raw, parse_constant=_reject_json_constant, parse_float=_finite_float)
+        value = json.loads(raw, parse_constant=_reject_json_constant, parse_float=_finite_float,
+                           object_pairs_hook=_no_duplicate_members)
     except RecursionError as exc:
         raise ValueError("JSON nested beyond the parser's depth limit") from exc
     problems = state_problems(value)

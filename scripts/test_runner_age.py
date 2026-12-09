@@ -442,6 +442,14 @@ class RecoveryCommandTests(unittest.TestCase):
         self.assertLess(smoke, section.index(verification))
         self.assertLess(section.index(verification), section.index("`tart rename`"))
 
+    def test_recovery_selects_the_lane_tart_store_before_rename(self):
+        section = " ".join(self.section().split())
+        self.assertIn("`tart rename` with that same `TART_HOME` exported", section)
+        self.assertLess(section.index("TART_HOME=<the lane's tart_home> tart list"),
+                        section.index("`tart rename`"))
+        self.assertIn("Verify the replacement derivative is installed under the configured name before the raised",
+                      section)
+
     def test_recovery_waits_for_every_breaker_writer_before_inventory(self):
         section = " ".join(self.section().split())
         wait = "Wait for every Linux lane that shares the breaker directory to finish cleanup"

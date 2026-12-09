@@ -3951,9 +3951,18 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   the managed supervisors to unload. Record and stop Linux LaunchAgents
   outside the pool's ownership and manually started supervisors that share
   the breaker directory. Wait for their cleanup. Keep admission closed through inventory
-  and reset. Use `tart rename` to move
+  and reset. Select the lane's Tart store for every raw Tart command in this
+  cutover: export the `tart_home` the lane's profile sets (for the m5studio
+  macOS fleet, `/Volumes/Atelier/VMs`), because raw Tart otherwise defaults to
+  `~/.tart` and can miss the fleet golden or touch an unrelated image with the
+  same name. Run `TART_HOME=<the lane's tart_home> tart list` and confirm the
+  configured golden name is in that store before you rename anything. Use
+  `tart rename` with that same `TART_HOME` exported to move
   the old images to unused backup names and give the staged images their
-  configured names. Keep the backups through the cutover. Name the lane's
+  configured names. Keep the backups through the cutover. Verify the
+  replacement derivative is installed under the configured name before the
+  raised `min_runner_version` reaches the lane (profile install or
+  activation); the floor blocks the lane until then. Name the lane's
   configured golden in the record:
 
       python3 scripts/runner_age.py record --golden <the lane's golden> --version <version> --source operator

@@ -245,6 +245,25 @@ class TripTests(BreakerTestCase):
         path.write_text(json.dumps({"state": "probing", "probe": None, "streak": []}))
         self.assertEqual(rb.validate(), 0)
 
+    def test_malformed_evidence_and_duplicate_members_hold_admission(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        blocks = '{"g": {"version": "2.336.0", "at": "2026-12-09T00:00:00Z"}}'
+        raws = [json.dumps({"state": "closed", "evidence": evidence})
+                for evidence in (7, "x", {}, [1], ["g"], [None])]
+        raws.append('{"state": "closed", "deprecated_blocks": %s, "deprecated_blocks": {}}' % blocks)
+        raws.append('{"state": "closed", "state": "open", "streak": []}')
+        for raw in raws:
+            with self.subTest(raw=raw):
+                path.write_text(raw)
+                self.assertEqual(rb.validate(), 2)
+                self.assertEqual(rb.blocked("g"), 2)
+                with self.assertRaises(ValueError):
+                    rb.check("a", golden="g")
+                self.assertEqual(path.read_text(), raw)
+        path.write_text(json.dumps({"state": "closed", "evidence": [{"vm": "a"}]}))
+        self.assertEqual(rb.validate(), 0)
+
     def test_malformed_trips_and_failed_probes_hold_admission(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()
