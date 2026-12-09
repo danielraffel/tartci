@@ -3894,7 +3894,9 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   writes require successful SSH verification against this boot's virtio host-key
   pin. Unauthenticated observations fail the attempt and log an incident without
   changing breaker state. Only isolated lanes can create a block because they
-  pin the guest host key. Every lane using the blocked golden obeys that block.
+  pin the guest host key. A retirement block covers every lane using that
+  golden. A floor block covers lanes with golden checks enabled for the same
+  golden and minimum version.
   On a non-isolated lane without a matching block, a refusal fails the current
   attempt and the next poll may boot the same golden again. For an
   authenticated boot without a refusal, a log line with
@@ -3944,8 +3946,11 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
 
   Close host admission with `tartci pool drain`. Wait for every Linux lane
   that shares the breaker directory to finish cleanup, including lanes that
-  use other images. A finishing attempt can still write a block. Keep
-  admission closed through inventory and reset. Use `tart rename` to move
+  use other images. A finishing attempt can still write a block. Run
+  `tartci pool off` without force and wait for it to succeed. It waits for
+  the managed supervisors to unload. Confirm that any independently launched
+  Linux supervisors are stopped too. Keep admission closed through inventory
+  and reset. Use `tart rename` to move
   the old images to unused backup names and give the staged images their
   configured names. Keep the backups through the cutover. Name the lane's
   configured golden in the record:
@@ -3979,7 +3984,7 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
 
       TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py operator --action undrain
 
-  Reopen pool admission after the reset.
+  Reopen pool admission with `tartci pool on` after the reset.
 
 ### Keep agents off raw `launchctl` (`tartci launchd guard`)
 

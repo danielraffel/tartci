@@ -209,7 +209,7 @@ except (TypeError, ValueError):
     'import json,sys; print(json.load(sys.stdin).get("tripped",False))' 2>/dev/null || printf false)"
   if [ "$tripped" = True ]; then
     detail="golden=$key version=$version"
-    note "INCIDENT runner_version_deprecated $detail; no further Linux VMs will boot"
+    note "INCIDENT runner_version_deprecated $detail. Matching Linux boots are blocked."
     tartci_record_incident runner_version_deprecated "$detail"
     return 75
   fi
