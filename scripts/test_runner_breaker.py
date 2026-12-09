@@ -248,9 +248,10 @@ class TripTests(BreakerTestCase):
     def test_malformed_trips_and_failed_probes_hold_admission(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()
-        for extra in ({"trips": 3}, {"trips": {}}, {"failed_probes": "2"}, {"failed_probes": []},
+        for extra in ({"probe": {"lane": "a", "granted_at": "soon"}}, {"probe": {"granted_at": True}},
+                      {"trips": 3}, {"trips": {}}, {"failed_probes": "2"}, {"failed_probes": []},
                       {"failed_probes": True}):
-            raw = json.dumps({"state": "closed", "streak": [], **extra})
+            raw = json.dumps({"state": "probing", "streak": [], **extra})
             with self.subTest(extra=extra):
                 path.write_text(raw)
                 self.assertEqual(rb.validate(), 2)

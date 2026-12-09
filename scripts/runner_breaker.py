@@ -176,8 +176,13 @@ def state_problems(value: Any) -> List[str]:
     probes = value.get("failed_probes")
     if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int)):
         problems.append("failed_probes is not an integer")
-    if value.get("probe") is not None and not isinstance(value["probe"], dict):
+    probe = value.get("probe")
+    if probe is not None and not isinstance(probe, dict):
         problems.append("probe is not an object")
+    elif isinstance(probe, dict) and "granted_at" in probe:
+        granted = probe["granted_at"]
+        if isinstance(granted, bool) or not isinstance(granted, (int, float)):
+            problems.append("probe.granted_at is not a number")
     rows = value.get("deprecated_streak")
     if isinstance(rows, list) and any(not isinstance(row, dict) for row in rows):
         problems.append("deprecated_streak has a row that is not an object")
