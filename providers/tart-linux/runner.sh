@@ -160,7 +160,7 @@ linux_runner_breaker_record_completion(){
   version="$(linux_runner_retired_version "$2")"
   linux_runner_breaker_record_outcome "$1" "$version" "$GOLDEN"
   # The golden passed its checks to get here, so it is no longer below any floor.
-  [ -n "$version" ] || linux_runner_breaker_record_outcome "$1" "" "$(linux_runner_floor_key)"
+  linux_runner_breaker_record_outcome "$1" "" "$(linux_runner_floor_key)"
 }
 linux_runner_breaker_record_outcome(){
   local vm="$1" version="${2:-}" key="${3:-$GOLDEN}" outcome=runner_not_deprecated out tripped name detail

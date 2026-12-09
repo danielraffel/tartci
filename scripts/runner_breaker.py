@@ -276,6 +276,8 @@ def blocked(golden: str) -> int:
         return 2
     if not isinstance(value, dict):
         return 2
+    if "deprecated_blocks" in value and not isinstance(value["deprecated_blocks"], dict):
+        return 2
     return 0 if golden and golden in deprecated_blocks(value) else 1
 
 

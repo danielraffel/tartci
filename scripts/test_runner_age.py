@@ -487,6 +487,9 @@ done
                 os.chmod(tmp, 0o700)
             (Path(tmp) / "breaker.json").write_text("{not json")
             self.assertEqual(rc("blocked", "--golden", "g"), 2)
+            (Path(tmp) / "breaker.json").write_text(
+                '{"state": "closed", "streak": [], "deprecated_blocks": []}')
+            self.assertEqual(rc("blocked", "--golden", "g"), 2)
             (Path(tmp) / "breaker.json").write_bytes(b"\xff\xfe\x00")
             self.assertEqual(rc("blocked", "--golden", "g"), 2)
 
