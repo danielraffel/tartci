@@ -220,6 +220,38 @@ class TripTests(BreakerTestCase):
         self.assertEqual(rb.validate(), 2)
         self.assertEqual(rb.main(["validate"]), 2)
 
+    def test_validate_zero_means_the_documented_status_inventory_reads(self) -> None:
+        directory = self.tmp / "b"
+        directory.mkdir()
+        path = directory / "breaker.json"
+        blocks = {"g": {"version": "2.336.0", "at": "2026-12-09T00:00:00Z"}}
+        cases = [
+            {"state": "closed", "deprecated_blocks": blocks, "evidence": 7},
+            {"state": "closed", "deprecated_blocks": {"g": "2.336.0"}},
+            {"state": "closed", "deprecated_blocks": blocks, "trips": 3},
+            {"state": "open", "deprecated_blocks": blocks, "opened_at": "soon"},
+            {"state": "closed", "deprecated_blocks": blocks},
+        ]
+        for value in cases:
+            with self.subTest(value=value):
+                path.write_text(json.dumps(value))
+                with mock.patch("sys.stdout"):
+                    code = rb.main(["validate"])
+                if code == 0:
+                    # The runbook's next step: it must list the blocks.
+                    with mock.patch("sys.stdout") as out:
+                        self.assertEqual(rb.main(["status", "--json"]), 0)
+                    printed = "".join(c.args[0] for c in out.write.call_args_list)
+                    self.assertEqual(json.loads(printed)["deprecated_blocks"], blocks)
+                else:
+                    self.assertEqual(code, 2)
+        path.write_text(json.dumps(cases[0]))
+        with mock.patch("sys.stdout"):
+            self.assertEqual(rb.main(["validate"]), 2)  # the reviewer's case
+        path.write_text(json.dumps(cases[-1]))
+        with mock.patch("sys.stdout"):
+            self.assertEqual(rb.main(["validate"]), 0)
+
 
 class RecoveryTests(BreakerTestCase):
     def trip(self) -> None:

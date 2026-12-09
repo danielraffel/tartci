@@ -263,7 +263,8 @@ def deprecated_blocks(state: Dict[str, Any]) -> Dict[str, Any]:
 
 def validate() -> int:
     """Strict read-only check of the state file: 0 when it is missing or valid,
-    2 when it cannot be read or parsed or any field has the wrong type.
+    2 when it cannot be read or parsed, any field has the wrong type, or status
+    cannot render it (so a 0 means `status --json` lists the blocks).
 
     status() and locked updates read malformed state leniently, so recovery
     gates on this before trusting status as the inventory of blocks.
@@ -287,6 +288,15 @@ def validate() -> int:
                            ("deprecated_blocks", dict)):
             if name in value and not isinstance(value[name], kind):
                 problems.append(f"{name} is not a {kind.__name__}")
+    if not problems:
+        # The recovery inventory is status's own output, so validation passes only
+        # when status renders this file in both forms; no second schema can drift.
+        try:
+            rendered = status()
+            json.dumps(rendered, sort_keys=True)
+            human(rendered)
+        except Exception as exc:  # noqa: BLE001 - any failure means no usable inventory
+            problems.append(f"status cannot read it ({exc.__class__.__name__}: {exc})")
     if problems:
         print(f"invalid: {path}: " + "; ".join(problems))
         return 2
