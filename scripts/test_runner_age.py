@@ -422,6 +422,32 @@ class RecoveryCommandTests(unittest.TestCase):
         self.assertIsNotNone(command)
         self.assertNotEqual(command.group(1), "pulp-linux-build")
 
+    def test_recovery_smokes_the_isolated_stage_before_draining_for_cutover(self):
+        section = self.section()
+        smoke = 'TARTCI_LINUX_GOLDEN="<the staged golden>" providers/tart-linux/runner.sh --smoke'
+        self.assertIn(smoke, section)
+        self.assertLess(section.index(smoke), section.index("`tart rename`"))
+        self.assertIn("while pool admission is open", " ".join(section.split()))
+
+    def test_recovery_gives_non_isolated_lanes_a_supported_verification_path(self):
+        section = " ".join(self.section().split())
+        self.assertRegex(section, r"For a non-isolated lane[^.]*disposable clone")
+        reasons = json.loads((HERE / "fleet_reasons.json").read_text())
+        remedy = reasons["reasons"]["tool_freshness_stale"]["remedy"]
+        self.assertIn("For isolated lanes, run", remedy)
+        self.assertIn("For non-isolated lanes, verify the version in a disposable clone", remedy)
+
+    def test_recovery_diagnostic_bakes_the_base_under_a_staging_name(self):
+        reasons = json.loads((HERE / "fleet_reasons.json").read_text())
+        remedy = reasons["reasons"]["tool_freshness_stale"]["remedy"]
+        command = re.search(r"`tartci prepare linux --name ([^ `]+)`", remedy)
+        self.assertIsNotNone(command)
+        self.assertNotEqual(command.group(1), "pulp-linux-build")
+        self.assertNotIn("`tartci prepare linux`", remedy)
+
+    def test_recovery_calls_three_observations_the_configurable_default(self):
+        self.assertIn("`TARTCI_RUNNER_BREAKER_K` defaults to three", self.section())
+
     def commands(self):
         lines = [line.strip() for line in self.section().splitlines()
                  if "python3 scripts/runner_breaker.py" in line and line.startswith("      ")]
