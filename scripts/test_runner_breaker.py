@@ -198,6 +198,28 @@ class TripTests(BreakerTestCase):
         (self.tmp / "b" / "breaker.json").write_text("{nope")
         self.assertEqual(rb.check("a", now=0)["action"], "boot")
 
+    def test_validate_is_strict_where_status_is_lenient(self) -> None:
+        directory = self.tmp / "b"
+        directory.mkdir()
+        path = directory / "breaker.json"
+        self.assertEqual(rb.validate(), 0)  # missing reads as closed
+        path.write_text(json.dumps({"state": "closed", "deprecated_blocks": {"g": {"version": "2.336.0"}}}))
+        self.assertEqual(rb.validate(), 0)
+        for raw in ("{nope",
+                    json.dumps({"state": "closed", "deprecated_blocks": []}),
+                    json.dumps({"state": "bogus"}),
+                    json.dumps({"state": "closed", "streak": {}}),
+                    json.dumps([])):
+            with self.subTest(raw=raw):
+                path.write_text(raw)
+                self.assertEqual(rb.validate(), 2)
+                self.assertEqual(path.read_text(), raw)  # read-only
+        # The case the runbook warns about: the boot lookup holds while status shows no blocks.
+        path.write_text(json.dumps({"state": "closed", "deprecated_blocks": []}))
+        self.assertEqual(rb.blocked("g"), 2)
+        self.assertEqual(rb.validate(), 2)
+        self.assertEqual(rb.main(["validate"]), 2)
+
 
 class RecoveryTests(BreakerTestCase):
     def trip(self) -> None:

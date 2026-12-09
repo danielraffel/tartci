@@ -3901,11 +3901,16 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   of that golden without one clears its streak; other goldens do not affect it.
   Linux keeps this breaker in `~/.tartci/state/linux-runner-breaker/breaker.json`,
   separate from the host-wide runner-connectivity breaker.
-  The pre-boot lookup is read-only: a missing `breaker.json` allows the boot,
-  and a file that cannot be read or parsed, or whose `deprecated_blocks` is not
-  an object, holds the Linux lane. A locked update treats malformed state as
-  closed and rewrites it, which can drop recorded blocks, so copy a malformed
-  `breaker.json` aside before any lane records to it, then repair it.
+  The readers validate differently. The pre-boot lookup is read-only: a
+  missing `breaker.json` allows the boot, and a file that cannot be read or
+  parsed, or whose `deprecated_blocks` is not an object, holds the Linux lane.
+  `status` and locked updates are lenient: they read unparseable JSON as closed
+  with no blocks and can show an empty block map for a file the lookup is
+  holding on, and a locked update (including `undrain`) rewrites it, dropping
+  recorded blocks. `runner_breaker.py validate` is the strict check (exit 0
+  for a missing or valid file, 2 for anything else). When it exits 2, copy
+  `breaker.json` aside, repair it, and do not trust `status` or reset until
+  `validate` exits 0.
 - **Remedy, macOS.** Update the shared version and the platform archive
   checksums in `providers/common/actions-runner-pin.lib.sh`.
 - **Remedy, Linux.** If the version in the shared pin itself is the retired one,
@@ -3935,9 +3940,11 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   once. Only after the refreshed golden is recorded, reset the Linux breaker from
   the TartCI checkout on each affected host. The breaker blocks per golden, so
   the reset releases every blocked golden on the host; check that each one was
-  refreshed and verified first. List the blocked Linux goldens using the same
-  state directory as the reset:
+  refreshed and verified first. Confirm the state file is valid, then list the
+  blocked Linux goldens, both using the same state directory as the reset. Do
+  not use `status` as the inventory unless `validate` exits 0:
 
+      TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py validate
       TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py status --json
 
   For each listed golden (including each version-floor entry), refresh and record

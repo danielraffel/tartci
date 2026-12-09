@@ -66,7 +66,7 @@ override the defaults.
 Usage: runner_breaker.py check --lane L | record --outcome connected|never_connected|runner_version_deprecated|runner_not_deprecated
 --lane L [--vm V] [--elapsed S] | cancel --lane L [--reason R] | tick [--pool-state S]
 | drained --rc N [--output TEXT] | operator --action on|off|drain|undrain [--self]
-| status [--json]. Every command but status prints {"action"?, "events": [...]};
+| status [--json] | validate. Every command but status and validate prints {"action"?, "events": [...]};
 the caller emits the events.
 """
 from __future__ import annotations
@@ -259,6 +259,39 @@ def deprecated_blocks(state: Dict[str, Any]) -> Dict[str, Any]:
     """
     blocks = state.get("deprecated_blocks")
     return blocks if isinstance(blocks, dict) else {}
+
+
+def validate() -> int:
+    """Strict read-only check of the state file: 0 when it is missing or valid,
+    2 when it cannot be read or parsed or any field has the wrong type.
+
+    status() and locked updates read malformed state leniently, so recovery
+    gates on this before trusting status as the inventory of blocks.
+    """
+    path = breaker_path()
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        print("missing: reads as closed")
+        return 0
+    except (OSError, ValueError) as exc:  # includes UnicodeDecodeError
+        print(f"invalid: {path} cannot be read or parsed ({exc.__class__.__name__})")
+        return 2
+    problems = []
+    if not isinstance(value, dict):
+        problems.append("top level is not an object")
+    else:
+        if value.get("state") not in ("closed", "open", "probing"):
+            problems.append(f"state is {value.get('state')!r}")
+        for name, kind in (("streak", list), ("deprecated_streak", list),
+                           ("deprecated_blocks", dict)):
+            if name in value and not isinstance(value[name], kind):
+                problems.append(f"{name} is not a {kind.__name__}")
+    if problems:
+        print(f"invalid: {path}: " + "; ".join(problems))
+        return 2
+    print(f"valid: {path}")
+    return 0
 
 
 def blocked(golden: str) -> int:
@@ -569,7 +602,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--self", dest="self_call", action="store_true")
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
+    sub.add_parser("validate")
     args = parser.parse_args(argv)
+    if args.command == "validate":
+        return validate()
     if args.command == "status":
         value = status()
         print(json.dumps(value, sort_keys=True) if args.json else human(value))

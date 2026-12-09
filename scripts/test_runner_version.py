@@ -33,6 +33,12 @@ class LagTests(unittest.TestCase):
 
 
 class LogTests(unittest.TestCase):
+    def test_retirement_points_at_the_shared_pin(self):
+        verdict, text = rv.evaluate("2.336.0", "2.338.2", [{"version": "2.336.0", "log": "x.log"}])
+        self.assertEqual(verdict, "problem")
+        self.assertIn("providers/common/actions-runner-pin.lib.sh", text)
+        self.assertNotIn("providers/tart-macos/runner.sh", text)
+
     def test_find_deprecated(self):
         self.assertEqual(rv.find_deprecated("x\n" + MSG + "\n"), "2.336.0")
         self.assertIsNone(rv.find_deprecated("Listening for Jobs"))

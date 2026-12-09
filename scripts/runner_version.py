@@ -137,7 +137,7 @@ def scan_logs(state_dir, pinned):
 def evaluate(pinned, latest, deprecated_hits):
     if deprecated_hits:
         return "problem", ("runner v%s is deprecated and cannot receive messages "
-                           "(seen in %s); bump the pin in providers/tart-macos/runner.sh"
+                           "(seen in %s); bump the version and digests in providers/common/actions-runner-pin.lib.sh"
                            % (deprecated_hits[0]["version"], deprecated_hits[0]["log"]))
     lag = minor_lag(pinned, latest)
     if lag is None:

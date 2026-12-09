@@ -397,6 +397,11 @@ class SurfaceTests(unittest.TestCase):
         if ".invalid." not in breaker:
             self.assertNotIn("breaker.json.invalid", section)
         self.assertIn("automatic stopping applies only to them", section)
+        override = 'TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}"'
+        # status is lenient, so the reset inventory is gated on the strict validate.
+        self.assertLess(section.index(override + " python3 scripts/runner_breaker.py validate"),
+                        section.index(override + " python3 scripts/runner_breaker.py status --json"))
+        self.assertIn("unless `validate` exits 0", section)
         prepare = (HERE.parent / "docs/prepare.md").read_text()
         self.assertIn("advance\n`TARTCI_ACTIONS_RUNNER_VERSION`", prepare)
 
