@@ -173,6 +173,9 @@ def state_problems(value: Any) -> List[str]:
                        ("deprecated_blocks", dict)):
         if name in value and not isinstance(value[name], kind):
             problems.append(f"{name} is not a {kind.__name__}")
+    blocks = value.get("deprecated_blocks")
+    if isinstance(blocks, dict) and any(not isinstance(row, dict) for row in blocks.values()):
+        problems.append("deprecated_blocks has an entry that is not an object")
     probes = value.get("failed_probes")
     if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int)):
         problems.append("failed_probes is not an integer")

@@ -248,7 +248,8 @@ class TripTests(BreakerTestCase):
     def test_malformed_trips_and_failed_probes_hold_admission(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()
-        for extra in ({"probe": {"lane": "a", "granted_at": "soon"}}, {"probe": {"granted_at": True}},
+        for extra in ({"deprecated_blocks": {"other": "2.336.0"}}, {"deprecated_blocks": {"o": None}},
+                      {"probe": {"lane": "a", "granted_at": "soon"}}, {"probe": {"granted_at": True}},
                       {"trips": 3}, {"trips": {}}, {"failed_probes": "2"}, {"failed_probes": []},
                       {"failed_probes": True}):
             raw = json.dumps({"state": "probing", "streak": [], **extra})
