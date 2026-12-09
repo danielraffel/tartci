@@ -160,6 +160,9 @@ linux_runner_breaker_record_completion(){
   # the log before the listener took a job is trusted: job output follows it.
   local version
   version="$(linux_runner_retired_version "$2")"
+  if [ -z "$version" ] && ! grep -Eq 'Listening for Jobs|Running job:' "$2" 2>/dev/null; then
+    return 0
+  fi
   linux_runner_breaker_record_outcome "$1" "$version" "$GOLDEN"
   # The golden passed its checks to get here, so it is no longer below any floor.
   linux_runner_breaker_record_outcome "$1" "" "$(linux_runner_floor_key)"

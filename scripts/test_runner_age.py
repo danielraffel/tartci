@@ -409,10 +409,21 @@ class SurfaceTests(unittest.TestCase):
 class RecoveryCommandTests(unittest.TestCase):
     """Runs the runbook's own Linux recovery commands, as written."""
 
-    def commands(self):
+    def section(self):
         runbook = (HERE.parent / "docs/runbook.md").read_text()
-        section = runbook.split("### Runner agent age in the goldens", 1)[1].split("\n### ", 1)[0]
-        lines = [line.strip() for line in section.splitlines()
+        return runbook.split("### Runner agent age in the goldens", 1)[1].split("\n### ", 1)[0]
+
+    def test_recovery_requires_listener_evidence_to_reset_a_streak(self):
+        self.assertIn("`Listening for Jobs` or `Running job:`", self.section())
+        self.assertIn("A missing or unreadable log leaves the streak unchanged.", self.section())
+
+    def test_recovery_bakes_under_a_staging_name(self):
+        command = re.search(r"`tartci prepare linux --name ([^ `]+)`", self.section())
+        self.assertIsNotNone(command)
+        self.assertNotEqual(command.group(1), "pulp-linux-build")
+
+    def commands(self):
+        lines = [line.strip() for line in self.section().splitlines()
                  if "python3 scripts/runner_breaker.py" in line and line.startswith("      ")]
         return {line.split("runner_breaker.py ", 1)[1]: line for line in lines}
 
@@ -626,8 +637,9 @@ TART_HOME=x LOGROOT=x
         self.assertNotIn("ALLOCATED", proc.stdout)
         self.assertIn("stale listener log could not be cleared", proc.stderr)
 
-    def test_ordinary_vm_completion_breaks_the_deprecated_streak(self):
-        for ordinary in ("runner exited with an ordinary failure\n", None):
+    def test_listener_activity_breaks_the_deprecated_streak(self):
+        for ordinary in ("Listening for Jobs\nrunner exited with an ordinary failure\n",
+                         "Running job: build\n"):
             with self.subTest(ordinary=ordinary):
                 state, incidents = self.complete_fake_vms([REFUSAL, REFUSAL, ordinary, REFUSAL])
                 self.assertEqual(state["state"], "closed")
@@ -689,6 +701,13 @@ TART_HOME=x LOGROOT=x
         self.assertEqual(list(state["deprecated_blocks"]), [key])  # not the golden-wide key
         self.assertEqual(state["deprecated_blocks"][key]["version"], "2.336.0")
         self.assertEqual(incidents[0]["detail"], f"golden={key} version=2.336.0")
+
+    def test_only_a_listening_runner_clears_a_retirement_streak(self):
+        for attempt, blocked in ((None, True), ("runner exited with an ordinary failure\n", True),
+                                 ("Listening for Jobs\n", False)):
+            with self.subTest(attempt=attempt):
+                state, _ = self.complete_fake_vms([REFUSAL, REFUSAL, attempt, REFUSAL])
+                self.assertEqual("stale-test-golden" in state["deprecated_blocks"], blocked)
 
     def test_a_healthy_golden_does_not_mask_a_stale_one(self):
         state, incidents = self.complete_fake_vms(

@@ -3311,7 +3311,7 @@ run_one(){
     return 75
   fi
   if runner_version_backoff_active; then
-    note "[$i] pinned Actions Runner v$RUNNER_VERSION is deprecated — no VM will boot for another ${RUNNER_VERSION_BACKOFF_REMAINING}s; update providers/common/actions-runner-pin.lib.sh or set TARTCI_RUNNER_VERSION"
+    note "[$i] pinned Actions Runner v$RUNNER_VERSION is deprecated. Boots resume in ${RUNNER_VERSION_BACKOFF_REMAINING}s. Update providers/common/actions-runner-pin.lib.sh or set TARTCI_RUNNER_VERSION"
     heartbeat runner-version-deprecated
     return 75
   fi

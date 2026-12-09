@@ -3884,21 +3884,21 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
 - **Runtime symptom.** The macOS supervisor backs off and records
   `runner_version_deprecated` when a listener says it is retired. The Linux
   supervisor also logs a named `runner_version_deprecated:` line for the same
-  output, whatever the runner's exit status. Three consecutive Linux VM
-  retirements of the same golden (or a golden whose runner is below the
-  lane's version floor, reported by the golden checks before registration) open
-  the breaker for that golden only, write a
-  `runner_version_deprecated` incident with the golden and the version from the
-  refusal log, and stop new boots of that golden until an explicit reset. Only the
-  listener's output before it takes a job counts as a refusal, and persistent
+  output, whatever the runner's exit status. A listener refusal counts before
+  the listener takes a job. The golden checks can also report a runner below
+  the lane's version floor before registration. After three consecutive
+  observations for the same golden or golden-and-floor pair, the breaker
+  records a `runner_version_deprecated` incident with the golden and observed
+  version. It stops the affected boots until an operator resets it. Persistent
   writes require successful SSH verification against this boot's virtio host-key
   pin. Unauthenticated observations fail the attempt and log an incident without
   changing breaker state. Only isolated lanes, whose SSH pins the guest host
   key, verify guest identity, so automatic stopping applies only to them. On the
   default non-isolated lane a genuine refusal fails each attempt, and the next
-  poll can boot the same golden again until an operator refreshes it. Any
-  authenticated completed VM
-  of that golden without one clears its streak; other goldens do not affect it.
+  poll can boot the same golden again until an operator refreshes it. For an
+  authenticated boot without a refusal, a log line with
+  `Listening for Jobs` or `Running job:` clears that golden's streak.
+  A missing or unreadable log leaves the streak unchanged.
   Linux keeps this breaker in `~/.tartci/state/linux-runner-breaker/breaker.json`,
   separate from the host-wide runner-connectivity breaker.
   The readers validate differently. The pre-boot lookup is read-only: a
@@ -3917,16 +3917,19 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   first advance `TARTCI_ACTIONS_RUNNER_VERSION` and the archive checksums in
   `providers/common/actions-runner-pin.lib.sh`: rebuilding from the same pin
   reinstalls the retired runner, and `--smoke` cannot tell, because it never
-  registers with GitHub. Then refresh the golden the lane actually clones: the
-  `golden` in its `[[linux_lane]]` profile (the enabled fleet-handbook lane
-  uses `fleet-handbook-linux-build`, a derivative of `pulp-linux-build:latest`
-  with its own supervisor-only `authorized_keys` and SSH host keys, rebuild
-  steps in tartci#1530). Refreshing `pulp-linux-build` alone does not change
-  that derivative. Re-run `tartci prepare linux` so the recipe downloads the
-  pinned `actions-runner-linux-arm64` archive and verifies its SHA-256 before
-  replacing `~/actions-runner`, then rebuild the derivative from it and keep its
-  isolation checks passing (`TARTCI_LINUX_GOLDEN_CHECKS=fleet-ci` requires the
-  supervisor's key only and the minimum runner version). Then record what that
+  registers with GitHub. Refresh the golden named by `golden` in the lane's
+  `[[linux_lane]]` profile. The fleet-handbook lane uses
+  `fleet-handbook-linux-build`, a derivative of `pulp-linux-build:latest`
+  with its own supervisor-only `authorized_keys` and SSH host keys.
+  Choose an unused staging name and bake the base with
+  `tartci prepare linux --name pulp-linux-build-staged`. The recipe verifies
+  the pinned `actions-runner-linux-arm64` archive before installing it.
+  Follow the [derivative rebuild steps](https://github.com/danielraffel/tartci/pull/1530)
+  using that staged base and an unused derivative name. The `fleet-ci` checks
+  require the supervisor's key only and the configured minimum runner version.
+  Once the lanes that clone either image have drained, use `tart rename` to
+  move the old images to unused backup names and give the staged images their
+  configured names. Keep the backups until the smoke check passes. Record what the
   golden carries, naming the lane's golden, not `pulp-linux-build`:
 
       python3 scripts/runner_age.py record --golden <the lane's golden> --version <version> --source operator
