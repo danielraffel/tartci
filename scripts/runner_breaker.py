@@ -146,7 +146,8 @@ def iso(ts: float) -> str:
 
 
 def closed_state() -> Dict[str, Any]:
-    return {"state": "closed", "streak": [], "deprecated_streak": [], "failed_probes": 0}
+    return {"state": "closed", "streak": [], "deprecated_streak": [], "deprecated_blocks": {},
+            "failed_probes": 0}
 
 
 def read_state(path: Optional[pathlib.Path] = None) -> Dict[str, Any]:
@@ -249,24 +250,26 @@ def _open(state: Dict[str, Any], now: float, cause: str) -> List[Event]:
     return [("runner_unreachable", detail)]
 
 
-def open_reason(state: Dict[str, Any]) -> str:
-    trips = state.get("trips") or []
-    if trips and trips[-1].get("cause") == "runner_version_deprecated":
-        return "runner_version_deprecated"
-    return "runner_unreachable"
+def deprecated_blocks(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Goldens whose retired runner version keeps them from booting, by golden.
+
+    Kept apart from the host-wide connectivity state: a retired runner is a fact
+    about one golden, so it must neither be reset by another golden's healthy
+    VMs nor stop them.
+    """
+    blocks = state.get("deprecated_blocks")
+    return blocks if isinstance(blocks, dict) else {}
 
 
-def check(lane: str, now: Optional[float] = None) -> Dict[str, Any]:
+def check(lane: str, now: Optional[float] = None, golden: str = "") -> Dict[str, Any]:
     now = time.time() if now is None else now
     events: List[Event] = []
     with locked() as state:
         current = state.get("state")
+        if golden and golden in deprecated_blocks(state):
+            return {"action": "backoff", "state": "deprecated", "events": events}
         if current == "closed":
             return {"action": "boot", "state": "closed", "events": events}
-        if open_reason(state) == "runner_version_deprecated":
-            # Older supervisors could leave this cause in probing.
-            state.update({"state": "open", "probe": None})
-            return {"action": "backoff", "state": "open", "events": events}
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
         if probe and now - float(probe.get("granted_at") or 0) > PROBE_REPORT_SECS:
             events.append(("runner_unreachable_probe",
@@ -289,6 +292,32 @@ def check(lane: str, now: Optional[float] = None) -> Dict[str, Any]:
                 "events": events}
 
 
+def _record_deprecated(state: Dict[str, Any], lane: str, vm: str, golden: str,
+                       version: str, now: float, current: Any) -> Dict[str, Any]:
+    events: List[Event] = []
+    if golden in deprecated_blocks(state):
+        return {"tripped": False, "state": current, "events": events}
+    rows = [row for row in state.get("deprecated_streak") or [] if row.get("golden") == golden]
+    others = [row for row in state.get("deprecated_streak") or [] if row.get("golden") != golden]
+    rows.append({"vm": vm, "lane": lane, "golden": golden, "version": version, "at": now})
+    rows = rows[-STREAK_KEEP:]
+    if len(rows) < k_value():
+        state["deprecated_streak"] = others + rows
+        return {"tripped": False, "state": current, "events": events}
+    vms = ",".join(str(row.get("vm") or "") for row in rows[-k_value():])
+    state["deprecated_streak"] = others
+    blocks = dict(deprecated_blocks(state))
+    blocks[golden] = {"at": iso(now), "version": version, "streak": len(rows), "vms": vms, "lane": lane}
+    state["deprecated_blocks"] = blocks
+    trips = list(state.get("trips") or [])
+    trips.append({"at": iso(now), "cause": "runner_version_deprecated", "golden": golden,
+                  "version": version, "streak": len(rows), "vms": vms})
+    state["trips"] = trips[-TRIPS_KEEP:]
+    events.append(("runner_version_deprecated",
+                   f"golden={golden} version={version} streak={len(rows)} vms={vms}"))
+    return {"tripped": True, "state": "deprecated", "events": events}
+
+
 def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
            now: Optional[float] = None, golden: str = "", version: str = "") -> Dict[str, Any]:
     now = time.time() if now is None else now
@@ -298,11 +327,14 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
         current = state.get("state")
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
         is_probe = bool(probe and probe.get("lane") == lane)
-        if current != "closed" and open_reason(state) == "runner_version_deprecated":
-            return {"tripped": False, "state": current, "events": events}
         if outcome == "runner_not_deprecated":
-            state["deprecated_streak"] = []
+            # Only this golden's streak: a healthy golden says nothing about a stale one.
+            state["deprecated_streak"] = [
+                row for row in state.get("deprecated_streak") or []
+                if row.get("golden") != golden]
             return {"tripped": False, "state": current, "events": events}
+        if outcome == "runner_version_deprecated":
+            return _record_deprecated(state, lane, vm, golden, version, now, current)
         if outcome == "connected":
             state["last_connected_at"] = iso(now)
             if current != "closed":
@@ -310,43 +342,17 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
                 events.append(("runner_reachable",
                                f"open_s={int(now - opened)} lane={lane} vm={vm} probe={1 if is_probe else 0}"))
                 kept = {key: state[key] for key in ("trips", "last_connected_at") if key in state}
+                blocks = deprecated_blocks(state)
+                streak_keep = list(state.get("deprecated_streak") or [])
                 state.clear()
                 state.update(closed_state())
                 state.update(kept)
+                state["deprecated_blocks"] = blocks
+                state["deprecated_streak"] = streak_keep
             else:
                 state["streak"] = []
-                state["deprecated_streak"] = []
                 state["failed_probes"] = 0
             return {"tripped": False, "state": "closed", "events": events}
-        if outcome == "runner_version_deprecated":
-            if current == "closed":
-                rows = list(state.get("deprecated_streak") or [])
-                rows.append({"vm": vm, "lane": lane, "golden": golden, "version": version, "at": now})
-                state["deprecated_streak"] = rows[-STREAK_KEEP:]
-                if len(rows) >= k_value():
-                    state.pop("next_probe_at", None)
-                    state.pop("cooldown_s", None)
-                    state.update({
-                        "state": "open",
-                        "opened_at": now,
-                        "probe": None,
-                        "drain": {"requested_at": now, "by_breaker": False, "rc": None},
-                    })
-                    trips = list(state.get("trips") or [])
-                    trips.append({
-                        "at": iso(now), "cause": "runner_version_deprecated",
-                        "golden": golden, "version": version,
-                        "streak": len(rows),
-                        "vms": ",".join(str(row.get("vm") or "") for row in rows[-k_value():]),
-                    })
-                    state["trips"] = trips[-TRIPS_KEEP:]
-                    events.append((
-                        "runner_version_deprecated",
-                        f"golden={golden} version={version} streak={len(rows)} "
-                        f"vms={','.join(str(row.get('vm') or '') for row in rows[-k_value():])}",
-                    ))
-                    return {"tripped": True, "state": "open", "events": events}
-            return {"tripped": False, "state": state.get("state"), "events": events}
         row = {"vm": vm, "lane": lane, "at": now}
         if elapsed is not None:
             row["listener_s"] = elapsed
@@ -354,7 +360,6 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
         evidence.append(dict(row, at=iso(now)))
         state["evidence"] = evidence[-EVIDENCE_KEEP:]
         if current == "closed":
-            state["deprecated_streak"] = []
             streak = live_streak(state, now)
             # Lanes that failed in the same blip are one event.
             collapse = _int_env("TARTCI_RUNNER_BREAKER_COLLAPSE_SECS", COLLAPSE_SECS, 0)
@@ -399,7 +404,6 @@ def tick(pool_state: str, now: Optional[float] = None) -> Dict[str, Any]:
         # Probing with the drain still the breaker's means an earlier undrain
         # did not complete: ask again. `pool undrain` clears by_breaker.
         due = (state.get("state") in ("open", "probing") and drain.get("by_breaker")
-               and open_reason(state) != "runner_version_deprecated"
                and pool_state == "draining" and now >= float(state.get("next_probe_at") or 0))
         if not due:
             return {"action": "wait", "events": events}
@@ -440,10 +444,13 @@ def operator(action: str, self_call: bool) -> Dict[str, Any]:
             if before != "closed" or state.get("streak"):
                 events.append(("runner_breaker_reset", f"by=pool_undrain was={before}"))
             kept = {key: state[key] for key in ("trips", "last_connected_at") if key in state}
+            if deprecated_blocks(state):
+                events.append(("runner_breaker_reset",
+                               "by=pool_undrain golden_blocks=" + ",".join(sorted(deprecated_blocks(state)))))
             state.clear()
             state.update(closed_state())
             state.update(kept)
-        elif action == "on" and before == "open" and open_reason(state) != "runner_version_deprecated":
+        elif action == "on" and before == "open":
             state["state"] = "probing"
             state["probe"] = None
             state["next_probe_at"] = time.time()
@@ -466,6 +473,7 @@ def status() -> Dict[str, Any]:
         "state": state.get("state"),
         "streak": len(live_streak(state, now)),
         "deprecated_streak": len(state.get("deprecated_streak") or []),
+        "deprecated_blocks": deprecated_blocks(state),
         "k": k_value(),
         "span_s": span_secs(),
         "claims_withheld": claims_withheld(state),
@@ -473,11 +481,10 @@ def status() -> Dict[str, Any]:
         "evidence": list(state.get("evidence") or [])[-k_value():],
     }
     if state.get("state") != "closed":
-        out["reason"] = open_reason(state)
+        out["reason"] = "runner_unreachable"
         out["opened_at"] = iso(float(state.get("opened_at") or now))
         out["cooldown_s"] = state.get("cooldown_s")
-        out["next_probe_in_s"] = (None if out["reason"] == "runner_version_deprecated"
-                                  else max(0, int(float(state.get("next_probe_at") or 0) - now)))
+        out["next_probe_in_s"] = max(0, int(float(state.get("next_probe_at") or 0) - now))
         out["failed_probes"] = int(state.get("failed_probes") or 0)
         probe = state.get("probe")
         out["probe_lane"] = probe.get("lane") if isinstance(probe, dict) else None
@@ -489,23 +496,27 @@ def status() -> Dict[str, Any]:
     return out
 
 
+def _blocks_text(value: Dict[str, Any]) -> str:
+    return "; ".join(
+        f"golden={golden} version={info.get('version')} since {info.get('at')}"
+        for golden, info in sorted((value.get("deprecated_blocks") or {}).items()))
+
+
 def human(value: Dict[str, Any]) -> str:
     if not value.get("enabled"):
         return "runner breaker: off"
+    blocks = _blocks_text(value)
+    suffix = (f"; runner_version_deprecated, no VM boots for: {blocks}. Explicit reset required"
+              if blocks else "")
     if value.get("state") == "closed":
         tail = f" (unconnected streak {value['streak']}/{value['k']}; claims withheld)" \
             if value.get("streak") else ""
-        return f"runner breaker: closed{tail}"
+        return f"runner breaker: closed{tail}{suffix}"
     vms = ", ".join(str(row.get("vm")) for row in value.get("evidence") or [])
-    reason = value["reason"]
-    if reason == "runner_version_deprecated":
-        trip = value["last_trip"]
-        return (f"runner breaker: {value['state'].upper()} ({reason} since {value['opened_at']}; "
-                f"golden={trip.get('golden')} version={trip.get('version')}). Explicit reset required")
-    return (f"runner breaker: {value['state'].upper()} ({reason} since "
+    return (f"runner breaker: {value['state'].upper()} ({value['reason']} since "
             f"{value.get('opened_at')}; next probe in {value.get('next_probe_in_s')}s; "
             f"failed probes {value.get('failed_probes')}; drain rc={value.get('drain', {}).get('rc')}; "
-            f"never connected: {vms}). Reset: tartci pool undrain")
+            f"never connected: {vms}). Reset: tartci pool undrain{suffix}")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -513,6 +524,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("check")
     p.add_argument("--lane", required=True)
+    p.add_argument("--golden", default="")
     p = sub.add_parser("record")
     p.add_argument("--outcome", required=True,
                    choices=("connected", "never_connected", "runner_version_deprecated",
@@ -544,7 +556,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps({"action": "boot", "events": []}))
         return 0
     if args.command == "check":
-        result = check(args.lane)
+        result = check(args.lane, golden=args.golden)
     elif args.command == "record":
         result = record(args.outcome, args.lane, args.vm, args.elapsed,
                         golden=args.golden, version=args.version)

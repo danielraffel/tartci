@@ -79,6 +79,7 @@ CURRENT_RUNNER_PID=""
 CURRENT_VM_LOGDIR=""
 CURRENT_LOG_WRITER_PID=""
 CURRENT_LOG_WRITER_CONNECTED=0
+CURRENT_BREAKER_RECORDED=0
 CURRENT_STATE_DIR=""
 CURRENT_LEASE_ACTIVE=0
 CURRENT_JIT_REGISTERED=0
@@ -106,33 +107,42 @@ linux_runner_breaker_call(){
 linux_runner_breaker_check(){
   local action
   [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
-  action="$(linux_runner_breaker_call check \
+  if ! action="$(linux_runner_breaker_call check --golden "$GOLDEN" \
     --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" 2>/dev/null |
-    python3 -c 'import json,sys; print(json.load(sys.stdin).get("action","boot"))' 2>/dev/null || printf boot)"
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["action"])' 2>/dev/null)" ||
+    [ -z "$action" ]; then
+    # Unreadable breaker state is not a closed breaker: say so, then fail open
+    # as the runner breaker always has.
+    note "WARNING runner breaker state unreadable ($LINUX_RUNNER_BREAKER_DIR); booting without the breaker check"
+    return 0
+  fi
   if [ "$action" = backoff ]; then
-    note "runner_version_deprecated breaker is holding Linux lane; no VM will boot"
+    note "runner_version_deprecated breaker is holding golden $GOLDEN; no VM will boot (explicit reset required)"
     return 75
   fi
   return 0
 }
 linux_runner_breaker_record_completion(){
-  local vm="$1" log="$2" version="" outcome=runner_not_deprecated out tripped name detail
-  local lane="${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}"
-  # The runner wrapper can exit 0 after printing the refusal.
+  local vm="$1" log="$2" version=""
+  # The runner wrapper can exit 0 after printing the refusal. Only the part of
+  # the log before the listener took a job is trusted: job output follows it.
   if [ -f "$log" ]; then
     version="$(PYTHONPATH="$TARTCI_ROOT/scripts" python3 - "$log" <<'PYTHON'
 import sys
-from runner_version import find_deprecated
+from runner_version import find_deprecated_before_job
 
 with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
-    for line in log:
-        version = find_deprecated(line)
-        if version:
-            print(version)
-            break
+    version = find_deprecated_before_job(log)
+    if version:
+        print(version)
 PYTHON
 )" || version=""
   fi
+  linux_runner_breaker_record_outcome "$vm" "$version"
+}
+linux_runner_breaker_record_outcome(){
+  local vm="$1" version="${2:-}" outcome=runner_not_deprecated out tripped name detail
+  local lane="${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}"
   if [ -n "$version" ]; then
     outcome=runner_version_deprecated
     note "[$vm] runner_version_deprecated: GitHub retired v$version in $GOLDEN; update it (tartci doctor runner-age)"
@@ -252,7 +262,7 @@ discard_current_linux_vm(){
     wait "$CURRENT_LOG_WRITER_PID" 2>/dev/null || true
     rm -f "$CURRENT_VM_LOGDIR/runner-output.pipe"
   fi
-  if [ -n "$CURRENT_VM_LOGDIR" ]; then
+  if [ -n "$CURRENT_VM_LOGDIR" ] && [ "$CURRENT_BREAKER_RECORDED" = 0 ]; then
     linux_runner_breaker_record_completion "$CURRENT_VM" "$CURRENT_VM_LOGDIR/runner-output.log" || true
   fi
   if [ -n "$CURRENT_RPID" ]; then
@@ -279,6 +289,7 @@ discard_current_linux_vm(){
   CURRENT_VM_LOGDIR=""
   CURRENT_LOG_WRITER_PID=""
   CURRENT_LOG_WRITER_CONNECTED=0
+  CURRENT_BREAKER_RECORDED=0
   CURRENT_STATE_DIR=""
   CURRENT_LEASE_ACTIVE=0
   CURRENT_JIT_REGISTERED=0
@@ -404,7 +415,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   local i="$1" vm="linux-ephr-$$-$1" jit="" lease_cores lease_mem lease_priority
   local build_parallel_effective
   local t_start t_booted t_runner_done t_done logdir run_status=0
-  local state_dir rpid="" ip=""
+  local state_dir rpid="" ip="" below_floor=""
   t_start="$(now_epoch)"
   linux_runner_breaker_check || return 75
   if ! tartci_pool_lock_absent; then
@@ -551,6 +562,14 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
       >"$logdir/golden-checks.log" 2>&1; then
       note "[$i] golden checks failed — discarding VM before any runner is registered"
       prefix_guest_log "$logdir/golden-checks.log"
+      # A golden below the version floor is a retired runner too: no listener runs,
+      # so the breaker is fed from the structured check line, not a runner log.
+      below_floor="$(sed -n 's/^TARTCI_GOLDEN_CHECK RUNNER_BELOW_FLOOR version=\([0-9][0-9.]*\)$/\1/p' \
+        "$logdir/golden-checks.log" 2>/dev/null | head -n 1)"
+      if [ -n "$below_floor" ]; then
+        CURRENT_BREAKER_RECORDED=1
+        linux_runner_breaker_record_outcome "$vm" "$below_floor" || true
+      fi
       discard_current_linux_vm
       runtime_emit_complete fail golden_check_failed 1 "$vm" "$vm" "" "$logdir"
       return 1

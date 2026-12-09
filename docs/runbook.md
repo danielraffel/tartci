@@ -3885,20 +3885,30 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   `runner_version_deprecated` when a listener says it is retired. The Linux
   supervisor also logs a named `runner_version_deprecated:` line for the same
   output, whatever the runner's exit status. Three consecutive Linux VM
-  retirements open the Linux runner breaker, write a
+  retirements of the same golden (or a golden whose runner is below the
+  lane's version floor, reported by the golden checks before registration) open
+  the breaker for that golden only, write a
   `runner_version_deprecated` incident with the golden and the version from the
-  refusal log, and stop new Linux VM boots until an explicit reset. Any
-  completed VM without a refusal clears the retirement streak before it trips.
+  refusal log, and stop new boots of that golden until an explicit reset. Only the
+  listener's output before it takes a job counts as a refusal. Any completed VM
+  of that golden without one clears its streak; other goldens do not affect it.
   Linux keeps this breaker in `~/.tartci/state/linux-runner-breaker/breaker.json`,
   separate from the host-wide runner-connectivity breaker.
 - **Remedy, macOS.** Update the shared version and the platform archive
   checksums in `providers/common/actions-runner-pin.lib.sh`.
-- **Remedy, Linux.** Re-run `tartci prepare linux` so the recipe downloads the
+- **Remedy, Linux.** Refresh the golden the lane actually clones: the
+  `golden` in its `[[linux_lane]]` profile (the enabled fleet-handbook lane
+  uses `fleet-handbook-linux-build`, a derivative of `pulp-linux-build:latest`
+  with its own supervisor-only `authorized_keys` and SSH host keys, rebuild
+  steps in tartci#1530). Refreshing `pulp-linux-build` alone does not change
+  that derivative. Re-run `tartci prepare linux` so the recipe downloads the
   pinned `actions-runner-linux-arm64` archive and verifies its SHA-256 before
-  replacing the golden's `~/actions-runner`.
-  After installing the refreshed golden, record what it carries:
+  replacing `~/actions-runner`, then rebuild the derivative from it and keep its
+  isolation checks passing (`TARTCI_LINUX_GOLDEN_CHECKS=fleet-ci` requires the
+  supervisor's key only and the minimum runner version). Then record what that
+  golden carries, naming the lane's golden, not `pulp-linux-build`:
 
-      python3 scripts/runner_age.py record --golden pulp-linux-build --version <version> --source operator
+      python3 scripts/runner_age.py record --golden <the lane's golden> --version <version> --source operator
       tartci fleet-macos tool-freshness --refresh
 
   `~/actions-runner/bin/Runner.Listener --version` inside the golden prints the
@@ -3906,8 +3916,10 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   golden, including after a golden sync. Recording a version other than the
   refused one clears the `fail`, unless a log written after the record still
   shows a refusal; the refresh makes the watchdog's stored result catch up at
-  once. Once the refreshed golden is installed, run this from the TartCI
-  checkout on each affected host to reset the Linux breaker:
+  once. Only after the refreshed golden is recorded, reset the Linux breaker from
+  the TartCI checkout on each affected host. The breaker blocks per golden, so
+  the reset releases every blocked golden on the host; check that each one was
+  refreshed first (`runner_breaker.py status` names them):
 
       TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py operator --action undrain
 

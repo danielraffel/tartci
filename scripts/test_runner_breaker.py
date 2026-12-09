@@ -59,46 +59,65 @@ class TripTests(BreakerTestCase):
             for i in range(3)
         ]
         self.assertEqual([result["tripped"] for result in outcomes], [False, False, True])
-        self.assertEqual(self.state()["state"], "open")
+        self.assertEqual(self.state()["state"], "closed")
         name, detail = outcomes[-1]["events"][0]
         self.assertEqual(name, "runner_version_deprecated")
         self.assertIn("golden=fleet-handbook-linux-build", detail)
         self.assertIn("version=2.338.2", detail)
-        self.assertEqual(rb.check("linux", now=4)["action"], "backoff")
+        self.assertEqual(rb.check("linux", now=4, golden="fleet-handbook-linux-build")["action"], "backoff")
 
     def test_deprecated_trip_stays_blocked_after_cooldown(self) -> None:
         for at in range(3):
-            rb.record("runner_version_deprecated", "linux", f"vm{at}", None, now=at)
+            rb.record("runner_version_deprecated", "linux", f"vm{at}", None, now=at, golden="g")
         later = 3 + rb.cooldown_secs()
-        first_check = rb.check("linux", now=later)
-        rb.record("runner_version_deprecated", "linux", "in-flight", None, now=later + 1)
-        self.assertEqual(rb.check("linux", now=later + 2)["action"], "backoff")
-        self.assertEqual(first_check["action"], "backoff")
-        self.assertIsNone(self.state()["probe"])
+        self.assertEqual(rb.check("linux", now=later, golden="g")["action"], "backoff")
+        rb.record("runner_version_deprecated", "linux", "in-flight", None, now=later + 1, golden="g")
+        self.assertEqual(rb.check("linux", now=later + 2, golden="g")["action"], "backoff")
+        self.assertIsNone(self.state().get("probe"))
         rb.record("connected", "sibling", "in-flight-healthy", None, now=later + 3)
         rb.operator("on", self_call=False)
-        self.assertEqual(rb.check("linux", now=later + 4)["action"], "backoff")
+        self.assertEqual(rb.check("linux", now=later + 4, golden="g")["action"], "backoff")
         rb.operator("undrain", self_call=False)
-        self.assertEqual(rb.check("linux", now=later + 5)["action"], "boot")
+        self.assertEqual(rb.check("linux", now=later + 5, golden="g")["action"], "boot")
+
+    def test_a_trip_blocks_only_its_own_golden(self) -> None:
+        for at in range(3):
+            rb.record("runner_version_deprecated", "lane-a", f"vm{at}", None, now=at,
+                      golden="stale", version="2.336.0")
+        self.assertEqual(rb.check("lane-a", now=9, golden="stale")["action"], "backoff")
+        self.assertEqual(rb.check("lane-b", now=9, golden="healthy")["action"], "boot")
+        self.assertEqual(self.state()["state"], "closed")
+
+    def test_interleaved_completions_from_two_goldens_keep_separate_streaks(self) -> None:
+        for at in range(3):
+            rb.record("runner_version_deprecated", "a", f"s{at}", None, now=at * 3, golden="stale")
+            rb.record("runner_not_deprecated", "b", f"h{at}", None, now=at * 3 + 1, golden="healthy")
+        self.assertEqual(rb.check("a", now=20, golden="stale")["action"], "backoff")
+        self.assertEqual(rb.check("b", now=20, golden="healthy")["action"], "boot")
+        # and a healthy completion does not clear the stale golden's streak
+        rb.operator("undrain", self_call=False)
+        rb.record("runner_version_deprecated", "a", "s9", None, now=30, golden="stale")
+        rb.record("runner_not_deprecated", "b", "h9", None, now=31, golden="healthy")
+        rb.record("runner_not_deprecated", "a", "ok", None, now=32, golden="stale")
+        self.assertEqual(self.state()["deprecated_streak"], [])
 
     def test_human_status_names_the_deprecated_version(self) -> None:
         for at in range(3):
             rb.record("runner_version_deprecated", "linux", f"vm{at}", None, now=at,
                       golden="old-golden", version="2.336.0")
         status = rb.human(rb.status())
-        self.assertIn("OPEN (runner_version_deprecated", status)
+        self.assertIn("runner_version_deprecated", status)
         self.assertIn("golden=old-golden version=2.336.0", status)
 
     def test_mixed_linux_runner_outcomes_clear_the_deprecated_streak(self) -> None:
-        rb.record("runner_version_deprecated", "linux", "vm1", None, now=0,
-                  golden="fleet-handbook-linux-build", version="2.338.2")
-        rb.record("never_connected", "linux", "vm2", None, now=1)
-        rb.record("runner_version_deprecated", "linux", "vm3", None, now=2,
-                  golden="fleet-handbook-linux-build", version="2.338.2")
-        rb.record("runner_version_deprecated", "linux", "vm4", None, now=3,
-                  golden="fleet-handbook-linux-build", version="2.338.2")
+        g = dict(golden="fleet-handbook-linux-build", version="2.338.2")
+        rb.record("runner_version_deprecated", "linux", "vm1", None, now=0, **g)
+        rb.record("runner_not_deprecated", "linux", "vm2", None, now=1, golden=g["golden"])
+        rb.record("runner_version_deprecated", "linux", "vm3", None, now=2, **g)
+        rb.record("runner_version_deprecated", "linux", "vm4", None, now=3, **g)
         self.assertEqual(self.state()["state"], "closed")
         self.assertEqual(len(self.state()["deprecated_streak"]), 2)
+        self.assertEqual(rb.check("linux", now=4, golden=g["golden"])["action"], "boot")
 
     def test_three_never_connected_vms_spanning_ten_minutes_trip_it(self) -> None:
         self.assertFalse(self.fail_vm(0, vm="v1")["tripped"])

@@ -378,12 +378,14 @@ class SurfaceTests(unittest.TestCase):
         runbook = (HERE.parent / "docs/runbook.md").read_text()
         section = runbook.split("### Runner agent age in the goldens", 1)[1].split("\n### ", 1)[0]
         self.assertIn("installs the shared pinned release", section)
+        self.assertIn("fleet-handbook-linux-build", section)
+        self.assertIn("<the lane's golden>", section)
         self.assertIn("TARTCI_RUNNER_BREAKER_DIR=", section)
         self.assertIn("runner_breaker.py operator --action undrain", section)
 
 
 class SupervisorTests(unittest.TestCase):
-    def complete_fake_vms(self, logs, capped=False, runner_status=0):
+    def complete_fake_vms(self, logs, capped=False, runner_status=0, goldens=None, floor_logs=None):
         root = HERE.parent
         supervisor = (root / "providers/tart-linux/runner.sh").read_text()
         helpers = supervisor[supervisor.index("note(){"):supervisor.index("# shellcheck source=providers/common/vm-lease.lib.sh")]
@@ -395,6 +397,10 @@ class SupervisorTests(unittest.TestCase):
             for index, text in enumerate(logs):
                 logdir = scratch / str(index)
                 logdir.mkdir()
+                if goldens and goldens[index]:
+                    (logdir / "golden").write_text(goldens[index])
+                if floor_logs and floor_logs[index]:
+                    (logdir / "golden-checks.log").write_text(floor_logs[index])
                 if text is not None:
                     (logdir / ("fixture.log" if capped else "runner-output.log")).write_text(text)
             setup = "open_runner_output(){\n" + log_setup + "}\n"
@@ -403,10 +409,12 @@ source "$TARTCI_ROOT/providers/tart-linux/lane-isolation.lib.sh"
 tartci_pool_lock_release(){ :; }
 tart(){ :; }
 for logdir in "$@"; do
+    GOLDEN="stale-test-golden"
+    if [ -f "$logdir/golden" ]; then GOLDEN="$(cat "$logdir/golden")"; fi
     CURRENT_VM="fake-vm-${logdir##*/}"
     CURRENT_VM_LOGDIR="$logdir"
     CURRENT_VM_OWNED=1
-    CURRENT_CLEANED_UP=0
+    CURRENT_CLEANED_UP=0 CURRENT_BREAKER_RECORDED=0
     CURRENT_RUNNER_PID="" CURRENT_RPID="" CURRENT_LOG_WRITER_PID=""
     CURRENT_LEASE_ACTIVE=0 CURRENT_STATE_DIR="" CURRENT_JIT_REGISTERED=0
     if [ -n "$MAX_LOG_BYTES" ]; then
@@ -416,10 +424,17 @@ for logdir in "$@"; do
         exec 8>&-
         wait "$CURRENT_RUNNER_PID" || true
     fi
+    if [ -f "$logdir/golden-checks.log" ]; then
+        vm="$CURRENT_VM"
+$FLOOR_BLOCK
+    fi
     discard_current_linux_vm
     discard_current_linux_vm
 done
 """
+            f_start = supervisor.index('      below_floor="$(sed')
+            f_end = supervisor.index("\n      fi\n", f_start) + len("\n      fi\n")
+            script = script.replace("$FLOOR_BLOCK", supervisor[f_start:f_end])
             done = subprocess.run(
                 ["bash", "-euc", helpers + cleanup + setup + script, "fake-supervisor",
                  *(str(scratch / str(index)) for index in range(len(logs)))],
@@ -445,8 +460,29 @@ done
                 self.assertEqual([row["vm"] for row in state["deprecated_streak"]], ["fake-vm-3"])
                 self.assertEqual(incidents, [])
         state, incidents = self.complete_fake_vms([REFUSAL] * 3)
-        self.assertEqual(state["state"], "open")
+        self.assertIn("stale-test-golden", state["deprecated_blocks"])
         self.assertEqual(len(incidents), 1)
+
+    def test_refusal_shaped_job_output_is_not_a_refusal(self):
+        job = ("2026-12-08 Running job: build\n" + REFUSAL)
+        for _ in range(1):
+            state, incidents = self.complete_fake_vms([job] * 4)
+        self.assertEqual(state.get("deprecated_blocks"), {})
+        self.assertEqual(incidents, [])
+        genuine, incidents = self.complete_fake_vms([REFUSAL] * 3)
+        self.assertIn("stale-test-golden", genuine["deprecated_blocks"])
+
+    def test_below_floor_golden_trips_the_breaker_without_a_runner_log(self):
+        check = "TARTCI_GOLDEN_CHECK FAIL actions runner 2.336.0 is older than 2.338.2\nTARTCI_GOLDEN_CHECK RUNNER_BELOW_FLOOR version=2.336.0\n"
+        state, incidents = self.complete_fake_vms([None] * 3, floor_logs=[check] * 3)
+        self.assertEqual(state["deprecated_blocks"]["stale-test-golden"]["version"], "2.336.0")
+        self.assertEqual(incidents[0]["detail"], "golden=stale-test-golden version=2.336.0")
+
+    def test_a_healthy_golden_does_not_mask_a_stale_one(self):
+        state, incidents = self.complete_fake_vms(
+            [REFUSAL, "ok\n", REFUSAL, "ok\n", REFUSAL],
+            goldens=["stale", "healthy", "stale", "healthy", "stale"])
+        self.assertEqual(list(state["deprecated_blocks"]), ["stale"])
 
     def test_incident_reports_the_version_carried_by_the_golden(self):
         for runner_status in (0, 1):

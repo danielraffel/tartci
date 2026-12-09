@@ -58,6 +58,26 @@ def find_deprecated(text):
     return m.group(1) if m else None
 
 
+JOB_START_RE = re.compile(r"\bRunning job:")
+
+
+def find_deprecated_before_job(lines):
+    """The retired version a runner log's refusal names, trusting only the part
+    the listener wrote before it took a job; None otherwise.
+
+    A retired listener refuses at startup, so no job ever runs. Everything after
+    the first "Running job:" line can carry output an untrusted job controls,
+    and must never be mistaken for GitHub's refusal.
+    """
+    for line in lines:
+        if JOB_START_RE.search(line):
+            return None
+        version = find_deprecated(line)
+        if version:
+            return version
+    return None
+
+
 def _gh_latest(gh_cli):
     out = subprocess.run(
         [gh_cli, "api", "repos/actions/runner/releases/latest", "--jq", ".tag_name"],
