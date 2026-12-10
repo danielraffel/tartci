@@ -274,7 +274,9 @@ class TripTests(BreakerTestCase):
         for extra in ({"deprecated_blocks": {"other": "2.336.0"}}, {"deprecated_blocks": {"o": None}},
                       {"probe": {"lane": "a", "granted_at": "soon"}}, {"probe": {"granted_at": True}},
                       {"trips": 3}, {"trips": {}}, {"failed_probes": "2"}, {"failed_probes": []},
-                      {"failed_probes": True}):
+                      {"failed_probes": True},
+                      {"opened_at": "soon"}, {"opened_at": True}, {"next_probe_at": "soon"},
+                      {"next_probe_at": []}):
             raw = json.dumps({"state": "probing", "streak": [], **extra})
             with self.subTest(extra=extra):
                 path.write_text(raw)
@@ -283,6 +285,17 @@ class TripTests(BreakerTestCase):
                 with self.assertRaises(ValueError):
                     rb.check("a", golden="g")
                 self.assertEqual(path.read_text(), raw)
+
+    def test_open_state_with_a_nonnumeric_timestamp_refuses_keyed_admission(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        raw = json.dumps({"state": "open", "opened_at": "soon", "streak": []})
+        path.write_text(raw)
+        self.assertEqual(rb.validate(), 2)
+        self.assertEqual(rb.blocked("g"), 2)
+        with self.assertRaises(ValueError):
+            rb.check("a", golden="g")
+        self.assertEqual(path.read_text(), raw)
 
     def test_validate_and_blocked_reject_what_locked_admission_rejects(self) -> None:
         path = self.tmp / "b" / "breaker.json"

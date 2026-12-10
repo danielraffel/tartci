@@ -188,6 +188,10 @@ def state_problems(value: Any) -> List[str]:
     probes = value.get("failed_probes")
     if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int)):
         problems.append("failed_probes is not an integer")
+    for name in ("opened_at", "next_probe_at"):
+        stamp = value.get(name)
+        if stamp is not None and (isinstance(stamp, bool) or not isinstance(stamp, (int, float))):
+            problems.append(f"{name} is not a number")
     probe = value.get("probe")
     if probe is not None and not isinstance(probe, dict):
         problems.append("probe is not an object")
