@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec python3 -B scripts/prepush_hook.py "$@"

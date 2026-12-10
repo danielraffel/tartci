@@ -27,13 +27,13 @@ bad()  { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; fail=1; }
 
 # ── 1. Shell scripts ────────────────────────────────────────────────────────
 # Discover tracked *.sh plus extensionless tracked shell scripts under
-# scripts/ and providers/.
+# scripts/, providers/ and .githooks/.
 sh_files=()
 while IFS= read -r f; do sh_files+=("$f"); done < <(
   {
     git ls-files '*.sh'
-    git ls-files scripts providers | while IFS= read -r f; do
-      case "$f" in
+    git ls-files scripts providers .githooks | while IFS= read -r f; do
+      case "${f##*/}" in
         *.*) ;;
         *)
           first_line=$(sed -n '1p' "$f" 2>/dev/null || true)

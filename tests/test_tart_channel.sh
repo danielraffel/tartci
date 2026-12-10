@@ -5,7 +5,10 @@ repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-mkdir -p "$tmp/bin" "$tmp/home"
+checkout="$tmp/checkout"
+mkdir -p "$tmp/bin" "$tmp/home" "$checkout"
+cp -R "$repo_root"/{tartci,.githooks,scripts,providers,profiles,fleet,manifests,launchd} "$checkout/"
+git init -q "$checkout"
 # Every `tartci setup` below runs with a temp HOME and can reach the reclaim
 # installer. Route launchctl to a recording double that the installer's guard
 # judges as the real one: a correct guard refuses before calling it, and a
@@ -39,7 +42,7 @@ chmod +x "$tmp/bin/brew" "$tmp/bin/sw_vers"
 
 if HOME="$tmp/home" BREW_CALLS="$tmp/brew.calls" \
   TARTCI_SW_VERS_BIN="$tmp/bin/sw_vers" PATH="$tmp/bin:/usr/bin:/bin" \
-  "$repo_root/tartci" setup \
+  "$checkout/tartci" setup \
   >"$tmp/stdout" 2>"$tmp/stderr"; then
   echo "legacy Tart setup unexpectedly succeeded" >&2
   exit 1
@@ -55,7 +58,7 @@ fi
 if HOME="$tmp/home" BREW_CALLS="$tmp/brew.calls" \
   LEGACY_TART=0 LEGACY_SOFTNET=1 TARTCI_SW_VERS_BIN="$tmp/bin/sw_vers" \
   PATH="$tmp/bin:/usr/bin:/bin" \
-  "$repo_root/tartci" setup >"$tmp/stdout" 2>"$tmp/stderr"; then
+  "$checkout/tartci" setup >"$tmp/stdout" 2>"$tmp/stderr"; then
   echo "legacy Softnet-only setup unexpectedly succeeded" >&2
   exit 1
 fi
@@ -73,8 +76,9 @@ SH
 chmod +x "$tmp/bin/tart"
 HOME="$tmp/home" BREW_CALLS="$tmp/brew.calls" OS_MAJOR=14 \
   TARTCI_SW_VERS_BIN="$tmp/bin/sw_vers" PATH="$tmp/bin:/usr/bin:/bin" \
-  "$repo_root/tartci" setup >"$tmp/stdout" 2>"$tmp/stderr"
+  "$checkout/tartci" setup >"$tmp/stdout" 2>"$tmp/stderr"
 grep -q 'retaining existing Tart on macOS 14' "$tmp/stderr"
+test "$(git -C "$checkout" config --local --get core.hooksPath)" = .githooks
 # This setup succeeds, so it reaches the disk-reclaimer installer with a temp
 # HOME. That must be refused before launchctl is touched: it once bootstrapped
 # $tmp/home's plist into the real gui/<uid> domain, replacing the host's real
@@ -103,7 +107,7 @@ rm "$tmp/bin/tart"
 if HOME="$tmp/home" BREW_CALLS="$tmp/brew.calls" OS_MAJOR=14 \
   LEGACY_TART=0 LEGACY_SOFTNET=0 TARTCI_SW_VERS_BIN="$tmp/bin/sw_vers" \
   PATH="$tmp/bin:/usr/bin:/bin" \
-  "$repo_root/tartci" setup >"$tmp/stdout" 2>"$tmp/stderr"; then
+  "$checkout/tartci" setup >"$tmp/stdout" 2>"$tmp/stderr"; then
   echo "fresh macOS 14 setup unexpectedly attempted an unsupported channel" >&2
   exit 1
 fi

@@ -145,6 +145,9 @@ explains how the pieces fit, including GitHub-hosted runners as overflow.
 
 ## Contributing
 
+Run `./scripts/install-githooks.sh` in your checkout to enable the pre-push hook that `./tartci setup` installs.
+The hook runs lint (which requires ShellCheck) and the affected Python unit tests on pushed commits before Git sends them.
+
 Run the same checks CI runs before you push:
 
 ```bash
