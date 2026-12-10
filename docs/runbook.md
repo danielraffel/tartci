@@ -3953,7 +3953,7 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   the breaker directory. Wait for their cleanup. Keep admission closed through inventory
   and reset. Select the lane's Tart store for every raw Tart command in this
   cutover: export the `tart_home` the lane's profile sets (for the m5studio
-  macOS fleet, `/Volumes/Atelier/VMs`), because raw Tart otherwise defaults to
+  macOS fleet, the volume that holds its VMs), because raw Tart otherwise defaults to
   `~/.tart` and can miss the fleet golden or touch an unrelated image with the
   same name. Run `TART_HOME=<the lane's tart_home> tart list` and confirm the
   configured golden name is in that store before you rename anything. Use
