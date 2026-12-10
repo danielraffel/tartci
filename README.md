@@ -120,7 +120,8 @@ only organization owners create the organization webhook the pool listens on.
    # linux_vm_cores = 4                    # optional per-job VM ceilings
    # linux_vm_mem_mb = 10240
    # linux_vm_disk_growth_gb = 4           # GiB reserved per Linux VM (lane default 24): a
-   #                                       # reservation, not a cap; the 25 GiB floor absorbs overruns
+   #                                       # reservation, not a cap; the 25 GiB floor absorbs
+   #                                       # up to 25 GiB of combined overrun
    ```
 
    A personal account cannot go in `owners`: GitHub has no account-wide

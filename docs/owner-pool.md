@@ -306,7 +306,9 @@ The dispatcher adds an outer cap. It does not replace the inner one:
   GiB applies, so with 2 Linux VMs' worth of free disk the pool refuses a
   third (exit 75, `disk_capacity_exceeded`) and backs off. The value is a
   reservation, not a cap: the guest can write more, and the 25 GiB floor the
-  store keeps free absorbs an overrun. Set it near what a real job writes (a
+  store keeps free absorbs up to 25 GiB of combined overrun across every VM
+  admitted before they write (4 VMs each writing 11 GiB over a 4 GiB charge
+  would exhaust it). Set it near what a real job writes (a
   long Linux job writes about 4-5 GB, so `4` lets 4 Linux VMs run at once),
   and no lower than the typical job needs. `status` and `dry-run` print it
   as `disk_growth_gb`, or `lane default 24`.

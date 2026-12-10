@@ -631,6 +631,24 @@ PY
             ],
         )
 
+    def test_per_os_disk_growth_overrides_the_generic_default(self) -> None:
+        # The owners pool sets only the per-OS variable; the lease must read it over the
+        # generic 24 GiB default, or the pool silently drops back to 24 GiB per VM.
+        script = textwrap.dedent(
+            f"""
+            set -euo pipefail
+            source {HELPER}
+            export TARTCI_LINUX_VM_DISK_GROWTH_GB=4 TARTCI_MACOS_VM_DISK_GROWTH_GB=30
+            printf 'linux=%s\n' "$(tartci_vm_lease_disk_growth_gb tart-linux)"
+            printf 'macos=%s\n' "$(tartci_vm_lease_disk_growth_gb tart-macos)"
+            unset TARTCI_LINUX_VM_DISK_GROWTH_GB
+            printf 'linux_unset=%s\n' "$(tartci_vm_lease_disk_growth_gb tart-linux)"
+            """
+        )
+        proc = _run_bash(script)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip().splitlines(), ["linux=4", "macos=30", "linux_unset=24"])
+
     def test_disable_spellings_flow_through_vm_acquisition(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             script = textwrap.dedent(

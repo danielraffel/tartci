@@ -168,7 +168,8 @@ class ConfigTests(unittest.TestCase):
     def test_vm_sizes_are_optional_and_validated(self) -> None:
         cfg = od.parse_config({"owners": ["x"]})
         self.assertEqual(cfg.vm_size, {})
-        self.assertEqual(cfg.vm_size_view(), {"macos": {"cores": None, "mem_mb": None, "disk_growth_gb": None}, "linux": {"cores": None, "mem_mb": None, "disk_growth_gb": None}})
+        unset = {"cores": None, "mem_mb": None, "disk_growth_gb": None}
+        self.assertEqual(cfg.vm_size_view(), {"macos": unset, "linux": unset})
         cfg = od.parse_config({"owners": ["x"], "macos_vm_cores": 4, "macos_vm_mem_mb": 10240,
                                "linux_vm_mem_mb": 8192, "linux_vm_disk_growth_gb": 4})
         self.assertEqual(cfg.vm_size_view(),
@@ -940,6 +941,16 @@ class ChildEnvTests(SchedulerHarness):
         self.assertNotIn("TARTCI_LINUX_VM_DISK_GROWTH_GB", macos_env)
         self.assertNotIn("TARTCI_MACOS_VM_DISK_GROWTH_GB", linux_env)
 
+    def test_configured_macos_disk_growth_reaches_only_macos_children(self) -> None:
+        sched = self.sched(macos_vm_disk_growth_gb=30)
+        sched.start("o/r", "macos-a64")
+        sched.start("o/r", "linux-x64")
+        macos_env, linux_env = self.spawned[0][1], self.spawned[1][1]
+        self.assertEqual(macos_env["TARTCI_MACOS_VM_DISK_GROWTH_GB"], "30")
+        self.assertNotIn("TARTCI_LINUX_VM_DISK_GROWTH_GB", macos_env)
+        self.assertNotIn("TARTCI_MACOS_VM_DISK_GROWTH_GB", linux_env)
+        self.assertNotIn("TARTCI_LINUX_VM_DISK_GROWTH_GB", linux_env)
+
     def test_every_child_charges_its_lease_a_max_jobs_share(self) -> None:
         # The configured size is a ceiling: the lease charges 1/max_jobs of the host budget,
         # so max_jobs alone caps concurrency, sized or not, on either OS.
@@ -1491,7 +1502,8 @@ class DispatcherTests(SchedulerHarness):
 
     def test_snapshot_records_the_configured_vm_size(self) -> None:
         disp = self.dispatcher({})
-        self.assertEqual(disp.snapshot()["vm_size"], {"macos": {"cores": None, "mem_mb": None, "disk_growth_gb": None}, "linux": {"cores": None, "mem_mb": None, "disk_growth_gb": None}})
+        unset = {"cores": None, "mem_mb": None, "disk_growth_gb": None}
+        self.assertEqual(disp.snapshot()["vm_size"], {"macos": unset, "linux": unset})
 
     def test_repo_that_turns_public_is_dropped_and_not_served_again(self) -> None:
         routes = scan_routes("org1/a", [run_json(1, "org1/a")], {1: [job_json(10, ["linux-a64"])]},
