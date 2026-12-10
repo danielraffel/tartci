@@ -544,6 +544,10 @@ cmd_setup() {
   else
     echo "Homebrew not found — install it first: https://brew.sh"; return 1
   fi
+  if [ -e "$HERE/.git" ]; then
+    "$HERE/scripts/install-githooks.sh" ||
+      echo "tartci setup: pre-push hook was not installed (see installer error above)" >&2
+  fi
   mkdir -p "$TARTCI_GOLDENS" "$TARTCI_BENCH" "$TARTCI_WIN" "$TARTCI_HOME/iso"
   echo "stores ready under $TARTCI_HOME"
   # Onboarding: persist the derived role + prove the host is governed.
