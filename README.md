@@ -145,9 +145,9 @@ explains how the pieces fit, including GitHub-hosted runners as overflow.
 
 ## Contributing
 
-Run `./scripts/install-githooks.sh` in each checkout to enable its pre-push hook.
-`./tartci setup` also tries to install the hook and reports any refusal, including an existing custom hooks path.
-The hook runs lint (which requires ShellCheck) and the affected Python unit tests on pushed commits before Git sends them.
+Run `./scripts/install-githooks.sh` once per clone to install the shared pre-push hook.
+`./tartci setup` also runs the installer. If `core.hooksPath` is set or a foreign pre-push hook exists, the installer reports it and leaves it in place.
+The hook runs `scripts/prepush.sh` in the worktree you push from. Worktrees without that script, deletion-only pushes, and pushes with no ref updates pass without running checks.
 
 Run the same checks CI runs before you push:
 

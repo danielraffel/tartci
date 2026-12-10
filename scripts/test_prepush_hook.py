@@ -1,199 +1,136 @@
-"""Exercise the installed hook through local Git pushes."""
-from pathlib import Path
+"""Exercise the shared hook with temporary Git checkouts and a local remote."""
+
 import os
+from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
 
-ROOT = Path(__file__).resolve().parents[1]
+INSTALLER = Path(__file__).resolve().with_name("install-githooks.sh")
 
 
 class PrePushHookTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or None)
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.repo = self.root / "checkout"
         self.repo.mkdir()
         self.remote = self.root / "remote.git"
-        self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-                        GIT_CONFIG_COUNT="0", GIT_AUTHOR_NAME="TartCI Tests",
-                        GIT_COMMITTER_NAME="TartCI Tests",
+        self.older = self.root / "older checkout"
+        self.hook = self.repo / ".git/hooks/pre-push"
+        local_vars = subprocess.check_output(
+            ["git", "rev-parse", "--local-env-vars"], text=True
+        ).splitlines()
+        self.env = {key: value for key, value in os.environ.items() if key not in local_vars}
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                        GIT_AUTHOR_NAME="TartCI Tests", GIT_COMMITTER_NAME="TartCI Tests",
                         GIT_AUTHOR_EMAIL="tartci@example.com",
                         GIT_COMMITTER_EMAIL="tartci@example.com")
-        self.env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + self.env["PATH"]
-        self.git("init", "-q", "-b", "main")
-        self.git("init", "-q", "--bare", str(self.remote))
+        self.git("init", "-q", "--template=", "-b", "main")
+        self.git("init", "-q", "--template=", "--bare", str(self.remote))
         self.git("config", "maintenance.auto", "false")
+        self.git("config", "gc.auto", "0")
         self.git("remote", "add", "origin", str(self.remote))
-        self.git("commit", "-qm", "before the hook", "--allow-empty")
-        for rel in (
-            ".githooks/pre-push", "scripts/install-githooks.sh", "scripts/lint.sh",
-            "scripts/prepush_hook.py", "scripts/prepush_select.py", "scripts/prepush_unittest.py",
-            "scripts/public_path_lint.py", "scripts/shell_pipefail_lint.py",
-            "scripts/bash32_array_lint.py", "scripts/launchd_identity_lint.py",
-            "launchd/com.danielraffel.tartci.reap.plist.template",
-        ):
-            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / rel, self.repo / rel)
-        self.write("docs/runbook.md", "Use the configured home.\n")
-        self.write("manifests/example.toml", "active = true\n")
-        self.write("profiles/example.toml", "active = true\n")
-        self.commit("fixture")
-        self.git("push", "-q", "origin", "main")
+        self.git("commit", "-qm", "older commit", "--allow-empty")
+        self.git("worktree", "add", "-q", "--detach", str(self.older), "HEAD")
+        scripts = self.repo / "scripts"
+        scripts.mkdir()
+        shutil.copy2(INSTALLER, scripts / INSTALLER.name)
+        self.write_gate(0)
+        self.git("add", "scripts")
+        self.git("commit", "-qm", "add fast gate")
+        self.git("push", "-q", "origin", "main", "main:refs/heads/obsolete")
 
-    def command(self, *args, check=True):
-        return subprocess.run(args, cwd=self.repo, env=self.env, check=check,
+    def command(self, *args, cwd=None, check=True):
+        return subprocess.run(args, cwd=cwd or self.repo, env=self.env, check=check,
                               capture_output=True, text=True)
 
     def git(self, *args):
         return self.command("git", *args).stdout.strip()
 
-    def install(self, check=True):
-        return self.command("bash", "scripts/install-githooks.sh", check=check)
+    def install(self, cwd=None):
+        return self.command("bash", "scripts/install-githooks.sh", cwd=cwd).stdout
 
-    def write(self, rel, text):
-        path = self.repo / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+    def write_gate(self, status):
+        gate = self.repo / "scripts/prepush.sh"
+        gate.write_text(f'#!/bin/sh\n[ "$#" -eq 0 ] || exit 2\nprintf "fast gate in %s\\n" "$PWD"\nexit {status}\n')
+        gate.chmod(0o755)
 
-    def commit(self, message):
-        self.git("add", "-A")
-        self.git("commit", "-qm", message)
+    def push(self, refspec, cwd=None):
+        return self.command("git", "push", "origin", refspec, cwd=cwd, check=False)
 
-    def push(self, *refspecs):
-        return self.command("git", "push", "origin", *refspecs, check=False)
+    def test_shared_hook_runs_in_linked_worktree_with_gate(self):
+        linked = self.root / "linked checkout"
+        self.git("worktree", "add", "-q", "--detach", str(linked), "HEAD")
+        before = (self.repo / ".git/config").read_bytes()
+        self.install(linked)
+        self.assertEqual((self.repo / ".git/config").read_bytes(), before)
+        self.assertTrue(os.access(self.hook, os.X_OK))
+        self.assertEqual(self.command("git", "config", "--get", "core.hooksPath",
+                                      cwd=linked, check=False).returncode, 1)
 
-    def test_pushed_path_fails_with_a_clean_checkout(self):
-        self.install()
-        self.git("switch", "-qc", "bad")
-        # Give the fixture its own account name so it carries no host data.
-        path = "/Users/{account}/.config".format(account=self.root.name)
-        self.write("docs/runbook.md", f"Use {path}.\n")
-        self.commit("plant path")
-        self.git("switch", "-q", "main")
-
-        result = self.push("bad")
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("public-path: docs/runbook.md:1:", result.stderr)
-        self.assertIn("scripts/lint.sh failed", result.stderr)
-        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/bad"), "")
-
-    def test_clean_pushed_range_passes_despite_dirty_worktree(self):
-        self.install()
-        self.write("docs/runbook.md", "Use the configured account.\n")
-        self.commit("update runbook")
-        self.write("scripts/lint.sh", "exit 9\n")
-
-        result = self.push("main")
+        result = self.push("HEAD:refs/heads/linked", cwd=linked)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("lint: all checks passed", result.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "origin/main"))
+        self.assertIn(f"fast gate in {linked.resolve()}", result.stdout)
 
-    def test_deletion_passes_without_running_lint(self):
+    def test_shared_hook_passes_in_older_worktree_without_gate(self):
         self.install()
-        self.git("push", "-q", "origin", "main:refs/heads/obsolete")
-        self.write("scripts/lint.sh", "exit 9\n")
+        result = self.push("HEAD:refs/heads/older", cwd=self.older)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/older").split()[0],
+                         self.git("-C", str(self.older), "rev-parse", "HEAD"))
+
+    def test_existing_hooks_path_is_reported_without_changes(self):
+        for value in (".custom-hooks", ".githooks", ""):
+            with self.subTest(value=value):
+                self.git("config", "core.hooksPath", value)
+                before = (self.repo / ".git/config").read_bytes()
+                self.assertIn(f'pre-push hook is inactive because core.hooksPath is set to "{value}"',
+                              self.install())
+                self.assertEqual((self.repo / ".git/config").read_bytes(), before)
+                self.assertFalse(self.hook.parent.exists())
+
+    def test_foreign_hook_is_preserved(self):
+        self.hook.parent.mkdir()
+        foreign = "#!/bin/sh\nexit 37\n"
+        self.hook.write_text(foreign)
+        self.hook.chmod(0o700)
+        self.assertIn("keeping existing pre-push hook", self.install())
+        self.assertEqual(self.hook.read_text(), foreign)
+        self.assertEqual(self.hook.stat().st_mode & 0o777, 0o700)
+
+    def test_managed_hook_is_replaced_on_rerun(self):
+        self.install()
+        installed = self.hook.read_text()
+        self.hook.write_text(installed + "# obsolete\n")
+        self.install()
+        self.assertEqual(self.hook.read_text(), installed)
+
+    def test_gate_failure_blocks_push(self):
+        self.install()
+        self.write_gate(37)
+        result = self.push("HEAD:refs/heads/rejected")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"fast gate in {self.repo.resolve()}", result.stdout)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/rejected"), "")
+
+    def test_deletion_skips_gate(self):
+        self.install()
+        self.write_gate(37)
         result = self.push(":obsolete")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("[pre-push] no changed files", result.stdout)
+        self.assertNotIn("fast gate", result.stdout)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/obsolete"), "")
 
-    def test_empty_tree_diff_passes_without_running_lint(self):
+    def test_push_with_no_updates_skips_gate(self):
         self.install()
-        self.git("commit", "-qm", "empty commit", "--allow-empty")
-        self.write("scripts/lint.sh", "exit 9\n")
-
+        self.write_gate(37)
         result = self.push("main")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("[pre-push] no changed files", result.stdout)
-
-    def test_changed_module_runs_its_unchanged_test(self):
-        self.install()
-        interpreter = self.command(sys.executable, "scripts/prepush_unittest.py",
-                                   "pick-tomllib-python", check=False)
-        if interpreter.returncode:
-            self.skipTest("requires Python 3.11+ with tomllib")
-        self.write("scripts/widget.py", "VALUE = 1\n")
-        self.write("scripts/test_widget.py", "import unittest\nimport widget\n"
-                   "class TestWidget(unittest.TestCase):\n"
-                   "    def test_value(self):\n        self.assertEqual(widget.VALUE, 1)\n")
-        self.commit("add widget")
-        result = self.push("main")
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-        self.write("scripts/widget.py", "VALUE = 2\n")
-        self.commit("break widget")
-        result = self.push("main")
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("unit tests (test_widget) failed", result.stderr)
-        self.assertIn("AssertionError: 2 != 1", result.stderr)
-
-    def test_lint_checks_the_tracked_hook(self):
-        self.write(".githooks/pre-push", "#!/usr/bin/env bash\nif [\n")
-        result = self.command("bash", "scripts/lint.sh", check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("bash -n: .githooks/pre-push", result.stderr)
-
-    def test_installer_is_idempotent(self):
-        self.install()
-        self.install()
-        self.assertEqual(self.git("config", "--worktree", "--get-all", "core.hooksPath"), ".githooks")
-
-    def test_installer_preserves_another_hooks_path(self):
-        self.git("config", "--local", "core.hooksPath", ".other-hooks")
-        result = self.install(check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("core.hooksPath already points elsewhere", result.stderr)
-        self.assertEqual(self.git("config", "--get", "core.hooksPath"), ".other-hooks")
-
-    def assert_sibling_hook_preserved(self, installing, older):
-        self.assertFalse((older / ".githooks/pre-push").exists())
-        hook = self.repo / ".git/hooks/pre-push"
-        hook.parent.mkdir(exist_ok=True)
-        hook.write_text("#!/bin/sh\necho default-hook-ran\n")
-        hook.chmod(0o755)
-        before = self.git("-C", str(older), "push", "origin", "HEAD:refs/heads/before")
-        self.assertIn("default-hook-ran", before)
-
-        self.command("bash", str(installing / "scripts/install-githooks.sh"))
-
-        after = self.git("-C", str(older), "push", "origin", "HEAD:refs/heads/after")
-        self.assertIn("default-hook-ran", after)
-        installed = self.git("-C", str(installing), "push", "origin", "HEAD:refs/heads/main")
-        self.assertIn("[pre-push] no changed files", installed)
-
-    def test_installer_from_main_preserves_default_hook_in_older_linked_checkout(self):
-        older = self.root / "older"
-        self.git("worktree", "add", "-q", "--detach", str(older), "HEAD^")
-        self.assert_sibling_hook_preserved(self.repo, older)
-
-    def test_installer_from_linked_checkout_preserves_default_hook_in_older_main(self):
-        installing = self.root / "installing"
-        self.git("worktree", "add", "-q", "--detach", str(installing), "HEAD")
-        self.git("switch", "-q", "--detach", "HEAD^")
-        self.assert_sibling_hook_preserved(installing, self.repo)
-
-    def test_installer_refuses_to_share_main_worktree_settings(self):
-        for key, value in (("core.worktree", str(self.repo)), ("core.bare", "true")):
-            with self.subTest(key=key):
-                original = self.command("git", "config", "--local", "--get", key, check=False)
-                self.git("config", "--local", key, value)
-                try:
-                    result = self.install(check=False)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(f"move {key} to the main worktree config", result.stderr)
-                    extension = self.command("git", "config", "--local", "--get",
-                                             "extensions.worktreeConfig", check=False)
-                    self.assertEqual(extension.returncode, 1)
-                finally:
-                    if original.returncode == 0:
-                        self.git("config", "--local", key, original.stdout.strip())
-                    else:
-                        self.git("config", "--local", "--unset", key)
+        self.assertNotIn("fast gate", result.stdout)
 
 
 if __name__ == "__main__":
