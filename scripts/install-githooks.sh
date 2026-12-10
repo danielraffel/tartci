@@ -17,6 +17,38 @@ case "$status" in
     echo "install-githooks: core.hooksPath already points elsewhere" >&2
     exit 1
     ;;
-  1) git config --local core.hooksPath .githooks ;;
+  1) ;;
   *) exit "$status" ;;
 esac
+
+status=0
+worktree_config="$(git config --local --bool --get extensions.worktreeConfig)" || status=$?
+case "$status" in
+  0|1) ;;
+  *) exit "$status" ;;
+esac
+if [ "$worktree_config" != true ]; then
+  # Enabling worktreeConfig makes these main-worktree settings visible to siblings.
+  status=0
+  git config --local --includes --get core.worktree >/dev/null || status=$?
+  case "$status" in
+    0)
+      echo "install-githooks: move core.worktree to the main worktree config before enabling worktreeConfig" >&2
+      exit 1
+      ;;
+    1) ;;
+    *) exit "$status" ;;
+  esac
+  status=0
+  bare="$(git config --local --includes --bool --get core.bare)" || status=$?
+  case "$status" in
+    0|1) ;;
+    *) exit "$status" ;;
+  esac
+  if [ "$bare" = true ]; then
+    echo "install-githooks: move core.bare to the main worktree config before enabling worktreeConfig" >&2
+    exit 1
+  fi
+  git config --local extensions.worktreeConfig true
+fi
+git config --worktree core.hooksPath .githooks
