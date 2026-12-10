@@ -7,8 +7,8 @@
 # Softnet with Tart, so it is pinned too.
 
 [tart]
-version = "2.42.0"
-sha256 = "a95dda214b5f676298430d665a8174992e6b300dd20c653385b60481ae819ddf"
+version = "2.43.0"
+sha256 = "5816bc7d7c292bea1255a0f6a394d3765b07fe776ed899cf8e8de4459a2c1411"
 formula = "openai/tools/tart"
 
 [softnet]
