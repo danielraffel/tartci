@@ -288,6 +288,11 @@ class SupervisorHeartbeatTests(unittest.TestCase):
         for reason in ("pool_off", "scan_blind", "pre_launch", "host_saturated", "no_demand"):
             self.assertIn(f"linux_runner_breaker_cancel {reason}", loop)
         self.assertIn("LINUX_RUNNER_LAUNCHED=1", text)
+        # The one-shot entrypoint and every exit go through the cleanup trap.
+        discard = text[text.index("discard_current_linux_vm(){"):]
+        self.assertIn("linux_runner_breaker_cancel pre_launch",
+                      discard[:discard.index("tartci_pool_lock_release")])
+        self.assertIn("trap discard_current_linux_vm EXIT", text)
 
         import runner_breaker as rb
 

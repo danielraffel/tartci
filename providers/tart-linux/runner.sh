@@ -308,6 +308,9 @@ isolated_pin_guest_host_key(){
 SMOKE=0
 
 discard_current_linux_vm(){
+  # Every exit and every per-VM cleanup, including a one-shot run_one that
+  # returns before launching, hands back an unused probe turn.
+  linux_runner_breaker_cancel pre_launch
   tartci_pool_lock_release
   [ "$CURRENT_CLEANED_UP" = 0 ] || return 0
   CURRENT_CLEANED_UP=1
