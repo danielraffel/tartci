@@ -78,6 +78,26 @@ def find_deprecated_before_job(lines):
     return None
 
 
+# The listener writes its own status lines at the start of a line, optionally
+# behind a timestamp. The same words inside other output (a job echoing them, a
+# step log, an error quoting them) are not the listener speaking.
+LISTENER_ACTIVITY_RE = re.compile(
+    r"^(?:\d{4}-\d\d-\d\d[T ]?(?:\d\d:\d\d:\d\d\S*)?:?\s+)?"
+    r"(?:Listening for Jobs|Running job:)")
+
+
+def listener_was_active(lines):
+    """True when the log holds a line the listener itself wrote to say it is
+    listening or has taken a job. Only line-anchored markers count, and the
+    first one decides: nothing after it is consulted, so later job output
+    cannot add evidence.
+    """
+    for line in lines:
+        if LISTENER_ACTIVITY_RE.match(line.lstrip()):
+            return True
+    return False
+
+
 def _gh_latest(gh_cli):
     out = subprocess.run(
         [gh_cli, "api", "repos/actions/runner/releases/latest", "--jq", ".tag_name"],

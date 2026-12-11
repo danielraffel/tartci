@@ -174,12 +174,22 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
         print(version)
 PYTHON
 }
+linux_runner_listener_was_active(){ # $1=runner log: succeeds only on a line the listener itself wrote
+  [ -f "$1" ] || return 1
+  PYTHONPATH="$TARTCI_ROOT/scripts" python3 - "$1" <<'PYTHON' 2>/dev/null
+import sys
+from runner_version import listener_was_active
+
+with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
+    sys.exit(0 if listener_was_active(log) else 1)
+PYTHON
+}
 linux_runner_breaker_record_completion(){
   # The runner wrapper can exit 0 after printing the refusal. Only the part of
   # the log before the listener took a job is trusted: job output follows it.
   local version
   version="$(linux_runner_retired_version "$2")"
-  if [ -z "$version" ] && ! grep -Eq 'Listening for Jobs|Running job:' "$2" 2>/dev/null; then
+  if [ -z "$version" ] && ! linux_runner_listener_was_active "$2"; then
     return 0
   fi
   linux_runner_breaker_record_outcome "$1" "$version" "$GOLDEN"

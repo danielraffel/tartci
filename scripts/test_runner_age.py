@@ -875,6 +875,16 @@ TART_HOME=x LOGROOT=x
         self.assertIn("stale-test-golden", state["deprecated_blocks"])
         self.assertEqual(len(incidents), 1)
 
+    def test_marker_text_inside_job_output_does_not_clear_the_streak(self):
+        # A job can print the listener's words; only the listener's own lines count.
+        for forged in ("step output: Listening for Jobs\n",
+                       "  echo 'Running job: x' printed by a step\n",
+                       "build log says Running job: build\n"):
+            with self.subTest(forged=forged):
+                state, incidents = self.complete_fake_vms([REFUSAL, REFUSAL, forged, REFUSAL])
+                self.assertIn("stale-test-golden", state["deprecated_blocks"])
+                self.assertEqual(len(incidents), 1)
+
     def test_retired_runner_is_a_failed_receipt_and_smoke_never_touches_the_breaker(self):
         text = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
         receipt = text[text.index("retired_version=\"$(linux_runner_retired_version"):]
