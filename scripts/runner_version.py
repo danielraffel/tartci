@@ -90,7 +90,10 @@ def listener_was_active(lines):
     """True when the log holds a line the listener itself wrote to say it is
     listening or has taken a job. Only line-anchored markers count, and the
     first one decides: nothing after it is consulted, so later job output
-    cannot add evidence.
+    cannot add evidence. A job's code only runs after the listener has itself
+    written "Running job:", so a marker a job forges always follows a genuine
+    one; a retired listener refuses before either line, so forged text cannot
+    appear in a log that holds a refusal and no job.
     """
     for line in lines:
         if LISTENER_ACTIVITY_RE.match(line.lstrip()):
