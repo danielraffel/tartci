@@ -545,6 +545,11 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
 
 def cancel(lane: str, reason: str) -> Dict[str, Any]:
     events: List[Event] = []
+    # Every Linux exit calls this, so a lane that holds no probe must not touch
+    # the state file (or create it): look first, lock only to release a turn.
+    held = read_state().get("probe")
+    if not (isinstance(held, dict) and held.get("lane") == lane):
+        return {"events": events}
     with locked() as state:
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
         if probe and probe.get("lane") == lane:
