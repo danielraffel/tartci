@@ -91,15 +91,19 @@ die(){ printf '\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 now_epoch(){ date +%s; }
 elapsed(){ awk -v start="$1" -v end="$2" 'BEGIN { printf "%.1f", end - start }'; }
 prefix_guest_log(){ [ -f "$1" ] && LC_ALL=C sed 's/^/[guest] /' "$1" >&2 || true; }
+# Every value is made JSON-string-safe: quotes and backslashes become ', and
+# control characters (a newline would split the JSONL record) become spaces.
+tartci_incident_field(){ printf '%s' "$1" | LC_ALL=C tr '"\\\000-\037\177' "''                                  "; }
 tartci_record_incident(){
-  local kind="$1" detail="$2" file
-  detail="$(printf '%s' "$detail" | tr '"\\' "''")"
+  local kind detail file host runner
+  kind="$(tartci_incident_field "$1")"
+  detail="$(tartci_incident_field "$2")"
+  host="$(tartci_incident_field "$(hostname -s 2>/dev/null || echo unknown)")"
+  runner="$(tartci_incident_field "${TARTCI_QUEUE_LANE_ID:-tart-linux}")"
   file="${TARTCI_INCIDENTS_FILE:-$HOME/.tartci/state/incidents.jsonl}"
   mkdir -p "$(dirname "$file")" 2>/dev/null || true
   printf '{"ts":"%s","incident":"%s","host":"%s","runner":"%s","detail":"%s"}\n' \
-    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$kind" \
-    "$(hostname -s 2>/dev/null || echo unknown)" \
-    "${TARTCI_QUEUE_LANE_ID:-tart-linux}" "$detail" >>"$file" 2>/dev/null || true
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$kind" "$host" "$runner" "$detail" >>"$file" 2>/dev/null || true
 }
 linux_runner_breaker_call(){
   TARTCI_RUNNER_BREAKER_DIR="$LINUX_RUNNER_BREAKER_DIR" \

@@ -602,6 +602,30 @@ done
             incidents = scratch / "incidents.jsonl"
             return state, [json.loads(line) for line in incidents.read_text().splitlines()] if incidents.exists() else []
 
+    def test_incident_record_stays_one_valid_json_line_for_hostile_values(self):
+        # Every interpolated field (kind, detail, lane id) is sanitised, so a
+        # quote, backslash, newline or other control byte cannot split or break
+        # the JSONL record.
+        source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
+        helpers = source[source.index("note(){"):source.index("linux_runner_breaker_call(){")]
+        with tempfile.TemporaryDirectory() as tmp:
+            incidents = Path(tmp) / "incidents.jsonl"
+            done = subprocess.run(
+                ["bash", "-euc", helpers + 'tartci_record_incident "$KIND" "$DETAIL"'],
+                env={**os.environ, "TARTCI_INCIDENTS_FILE": str(incidents),
+                     "KIND": 'k"\\\n', "DETAIL": 'golden="g"\\x\nversion=1\t2\r\x1b[0m\x7f',
+                     "TARTCI_QUEUE_LANE_ID": 'lane\n"x"'},
+                text=True, capture_output=True, timeout=15)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            lines = incidents.read_text().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            record = json.loads(lines[0])
+            self.assertEqual(record["incident"], "k'' ")
+            self.assertEqual(record["detail"], "golden='g''x version=1 2  [0m ")
+            self.assertEqual(record["runner"], "lane 'x'")
+            for value in record.values():
+                self.assertFalse(any(ord(c) < 32 or ord(c) == 127 for c in value), value)
+
     def test_a_refusal_is_recorded_once_across_repeated_cleanup(self):
         # The harness runs discard_current_linux_vm twice per VM, as the EXIT
         # trap does after the normal path: two refusals stay two observations.
