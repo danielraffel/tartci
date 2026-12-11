@@ -279,6 +279,45 @@ class SupervisorHeartbeatTests(unittest.TestCase):
         oneshot = text[else_at:]
         self.assertNotIn("linux_heartbeat", oneshot)
 
+    def test_a_probe_turn_is_handed_back_when_no_runner_launches(self) -> None:
+        # r19-f1: the loop is granted a breaker probe before it looks at demand.
+        # Every branch that launches nothing must cancel it, or the lane
+        # refreshes the grant forever while the other lanes back off.
+        text = RUNNER.read_text()
+        loop = text[text.index("while true; do", text.index('if [ "$LOOP" = 1 ]')):]
+        for reason in ("pool_off", "scan_blind", "pre_launch", "host_saturated", "no_demand"):
+            self.assertIn(f"linux_runner_breaker_cancel {reason}", loop)
+        self.assertIn("LINUX_RUNNER_LAUNCHED=1", text)
+
+        import runner_breaker as rb
+
+        def probe_holder(launched: str) -> object:
+            with tempfile.TemporaryDirectory() as raw:
+                tmp = Path(raw)
+                old = os.environ.get("TARTCI_RUNNER_BREAKER_DIR")
+                os.environ["TARTCI_RUNNER_BREAKER_DIR"] = str(tmp / "b")
+                self.addCleanup(lambda: os.environ.pop("TARTCI_RUNNER_BREAKER_DIR", None)
+                                if old is None else os.environ.__setitem__(
+                                    "TARTCI_RUNNER_BREAKER_DIR", old))
+                base = time.time() - 100000
+                for at in (0, 400, 800):
+                    rb.record("never_connected", "lane-a", "vm", None, now=base + at)
+                self.assertEqual(rb.check("tart-linux-1")["action"], "probe")
+                start = text.index("linux_runner_breaker_call(){")
+                cstart = text.index("linux_runner_breaker_cancel(){")
+                script = (
+                    f"LINUX_RUNNER_BREAKER_DIR={tmp / 'b'}\n"
+                    f"LINUX_RUNNER_BREAKER_SCRIPT={ROOT / 'scripts/runner_breaker.py'}\n"
+                    f"{text[start:text.index(chr(10) + '}' + chr(10), start) + 3]}\n"
+                    f"{text[cstart:text.index(chr(10) + '}' + chr(10), cstart) + 3]}\n"
+                    f"LINUX_RUNNER_LAUNCHED={launched}\nTARTCI_QUEUE_LANE_ID=tart-linux-1\n"
+                    "linux_runner_breaker_cancel no_demand\n")
+                subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True)
+                return rb.read_state().get("probe")
+
+        self.assertIsNone(probe_holder("0"), "no runner launched: the probe turn is released")
+        self.assertIsNotNone(probe_holder("1"), "a launched runner keeps its probe until it reports")
+
     def test_linux_lane_state_uses_the_configured_lane_directory(self) -> None:
         state = ROOT / "providers/common/vm-state.lib.sh"
         self.assertIn(

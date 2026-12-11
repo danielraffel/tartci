@@ -149,6 +149,19 @@ linux_runner_breaker_check(){
   note "ERROR runner breaker did not return a usable decision ($LINUX_RUNNER_BREAKER_DIR); holding the Linux lane"
   return 75
 }
+# The breaker grants one lane a probe turn and holds every other lane back until
+# that lane reports a result. A lane that is granted the turn but then launches
+# no runner (no queued work, pool off, a failed pre-launch step) must hand it
+# back, or it refreshes the grant forever while the others back off.
+LINUX_RUNNER_LAUNCHED=0
+linux_runner_breaker_cancel(){ # $1=reason
+  [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
+  [ "${SMOKE:-0}" = 1 ] && return 0
+  [ "$LINUX_RUNNER_LAUNCHED" = 1 ] && return 0
+  linux_runner_breaker_call cancel \
+    --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" \
+    --reason "$1" >/dev/null 2>&1 || true
+}
 linux_runner_retired_version(){ # $1=runner log: the version a trusted refusal names, or nothing
   [ -f "$1" ] || return 0
   PYTHONPATH="$TARTCI_ROOT/scripts" python3 - "$1" <<'PYTHON' 2>/dev/null || true
@@ -466,6 +479,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   local t_start t_booted t_runner_done t_done logdir run_status=0
   local state_dir rpid="" ip="" below_floor="" retired_version=""
   CURRENT_GUEST_AUTHENTICATED=0
+  LINUX_RUNNER_LAUNCHED=0
   t_start="$(now_epoch)"
   linux_runner_breaker_check || return 75
   if ! tartci_pool_lock_absent; then
@@ -757,6 +771,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
      [ \"\$runner_umask\" = 0022 ] && ./run.sh --jitconfig \"\$(cat ~/jit.cfg)\"" \
     >&8 2>&1 8>&- &
   CURRENT_RUNNER_PID=$!
+  LINUX_RUNNER_LAUNCHED=1
   exec 8>&-
   if ! tartci_pool_lock_handoff_to_listener "$CURRENT_RUNNER_PID"; then
     note "[$i] listener exited before pool transition handoff"
@@ -864,6 +879,7 @@ if [ "$LOOP" = 1 ]; then
     fi
     if ! tartci_pool_admission_open; then
       note "pool $(tartci_pool_read_state) — no new Linux admission; waiting ${POLL}s"
+      linux_runner_breaker_cancel pool_off
       linux_heartbeat pool-off || true
       sleep "$POLL"
       continue
@@ -876,6 +892,7 @@ if [ "$LOOP" = 1 ]; then
         note "SCAN BLIND ~$((blind * POLL))s — self-restarting for fresh gh auth (launchd KeepAlive respawns)"
         exit 75
       fi
+      linux_runner_breaker_cancel scan_blind
       linux_heartbeat scan-blind || true
       sleep "$POLL"; continue
     fi
@@ -885,11 +902,11 @@ if [ "$LOOP" = 1 ]; then
     hh=0
     [ "${q:-0}" -gt 0 ] && hh="$(tartci_host_health_yield)"
     if [ "${q:-0}" -gt 0 ] && [ "${hh:-0}" -eq 0 ]; then
-      i=$((i+1)); note "[$i] queued=$q host_health_yield=$hh → booting ephemeral Linux VM"; run_one "$i" || { linux_heartbeat waiting-lease || true; sleep "$POLL"; }
+      i=$((i+1)); note "[$i] queued=$q host_health_yield=$hh → booting ephemeral Linux VM"; run_one "$i" || { linux_runner_breaker_cancel pre_launch; linux_heartbeat waiting-lease || true; sleep "$POLL"; }
     elif [ "${q:-0}" -gt 0 ]; then
-      note "host saturated (host_health_yield=1) — deferring boot ${POLL}s (queued=$q)"; linux_heartbeat waiting-lease || true; sleep "$POLL"
+      note "host saturated (host_health_yield=1) — deferring boot ${POLL}s (queued=$q)"; linux_runner_breaker_cancel host_saturated; linux_heartbeat waiting-lease || true; sleep "$POLL"
     else
-      note "waiting ${POLL}s (queued=$q — no '$WORKFLOW_NAME' work)"; linux_heartbeat waiting || true; sleep "$POLL"
+      note "waiting ${POLL}s (queued=$q — no '$WORKFLOW_NAME' work)"; linux_runner_breaker_cancel no_demand; linux_heartbeat waiting || true; sleep "$POLL"
     fi
   done
 else
