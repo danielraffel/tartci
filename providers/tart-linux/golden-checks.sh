@@ -83,6 +83,8 @@ case "$runner_version" in
       ok "actions runner $runner_version (minimum $min_runner)"
     else
       bad "actions runner $runner_version is older than $min_runner"
+      # Structured, for the supervisor's runner breaker: the version the golden carries.
+      echo "TARTCI_GOLDEN_CHECK RUNNER_BELOW_FLOOR version=$runner_version"
     fi
     ;;
   *) bad "actions runner version unreadable at $listener" ;;

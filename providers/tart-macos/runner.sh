@@ -107,6 +107,8 @@
 set -euo pipefail
 
 TARTCI_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=providers/common/actions-runner-pin.lib.sh
+source "$TARTCI_ROOT/providers/common/actions-runner-pin.lib.sh"
 # shellcheck source=providers/common/pool.lib.sh
 source "$TARTCI_ROOT/providers/common/pool.lib.sh"
 # shellcheck source=providers/tart-macos/lifecycle.lib.sh
@@ -175,8 +177,8 @@ LABELS="${TARTCI_RUNNER_LABELS:-${PULP_RUNNER_LABELS:-self-hosted,macOS,ARM64,pu
 RUNNER_GROUP_ID="${TARTCI_RUNNER_GROUP_ID:-${PULP_RUNNER_GROUP_ID:-1}}"
 # GitHub retires old Actions Runner releases; a retired listener exits with
 # "Runner version ... is deprecated and cannot receive messages".
-DEFAULT_RUNNER_VERSION=2.338.2
-DEFAULT_RUNNER_SHA256=25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388
+DEFAULT_RUNNER_VERSION="$TARTCI_ACTIONS_RUNNER_VERSION"
+DEFAULT_RUNNER_SHA256="$TARTCI_ACTIONS_RUNNER_MACOS_SHA256"
 RUNNER_VERSION="${TARTCI_RUNNER_VERSION:-${PULP_RUNNER_VERSION:-$DEFAULT_RUNNER_VERSION}}"
 RUNNER_SHA256="${TARTCI_RUNNER_SHA256:-${PULP_RUNNER_SHA256:-}}"
 # shellcheck source=providers/tart-macos/guest-proxy.lib.sh
@@ -3309,7 +3311,7 @@ run_one(){
     return 75
   fi
   if runner_version_backoff_active; then
-    note "[$i] pinned Actions Runner v$RUNNER_VERSION is deprecated — no VM will boot for another ${RUNNER_VERSION_BACKOFF_REMAINING}s; bump DEFAULT_RUNNER_VERSION or set TARTCI_RUNNER_VERSION"
+    note "[$i] pinned Actions Runner v$RUNNER_VERSION is deprecated. Boots resume in ${RUNNER_VERSION_BACKOFF_REMAINING}s. Update providers/common/actions-runner-pin.lib.sh or set TARTCI_RUNNER_VERSION"
     heartbeat runner-version-deprecated
     return 75
   fi

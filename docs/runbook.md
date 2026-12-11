@@ -3865,8 +3865,8 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   lane installs that pin into every VM and the golden's own copy never runs.
   For a Linux golden it is a record in
   `~/.tartci/state/golden-runner/<golden>.json`. `providers/tart-linux/provision.sh`
-  writes one when the golden it provisions already carries a runner; it does
-  not install or update the runner.
+  installs the shared pinned release, verifies the Linux archive checksum, and
+  attempts to record the version reported by the installed listener.
 - **Where it shows.** `tartci doctor runner-age [--json]` (exit 1 on `fail`), a
   section in bare `tartci doctor`, and the tool-freshness refresh the launchd
   watchdog runs.
@@ -3884,14 +3884,88 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
 - **Runtime symptom.** The macOS supervisor backs off and records
   `runner_version_deprecated` when a listener says it is retired. The Linux
   supervisor also logs a named `runner_version_deprecated:` line for the same
-  output, whatever the runner's exit status.
-- **Remedy, macOS.** Bump `DEFAULT_RUNNER_VERSION` and its checksum in
-  `providers/tart-macos/runner.sh`.
-- **Remedy, Linux.** Boot the golden, replace `~/actions-runner` with the
-  current `actions-runner-linux-arm64` release (keep `.env` and `.path`), shut
-  it down, then record what it now carries:
+  output, whatever the runner's exit status. A listener refusal counts before
+  the listener takes a job. The golden checks can also report a runner below
+  the lane's version floor before registration.
+  `TARTCI_RUNNER_BREAKER_K` defaults to three consecutive observations for the
+  same golden or golden-and-floor pair. At that threshold, the breaker records
+  a `runner_version_deprecated` incident with the golden and observed version.
+  It stops the affected boots until an operator resets it. Persistent
+  writes require successful SSH verification against this boot's virtio host-key
+  pin. Unauthenticated observations fail the attempt and log an incident without
+  changing breaker state. Only isolated lanes can create a block because they
+  pin the guest host key. A retirement block covers every lane using that
+  golden. A floor block covers lanes with golden checks enabled for the same
+  golden and minimum version.
+  On a non-isolated lane without a matching block, a refusal fails the current
+  attempt and the next poll may boot the same golden again. For an
+  authenticated boot without a refusal, a log line with
+  `Listening for Jobs` or `Running job:` clears that golden's streak.
+  A missing or unreadable log leaves the streak unchanged.
+  Linux keeps this breaker in `~/.tartci/state/linux-runner-breaker/breaker.json`,
+  separate from the host-wide runner-connectivity breaker.
+  The read-only lookup and the locked Linux admission check use the same
+  strict decoder. A missing state file starts closed. An unreadable or
+  malformed file holds the lane, as does a failed write during admission.
+  `status` can read malformed state as closed with no blocks. An unkeyed
+  update such as `undrain` can then overwrite that state. Before taking
+  inventory or resetting, run `runner_breaker.py validate`. It exits 0
+  for missing or valid state and 2 if the file fails to read, decode, or
+  render. On exit 2, copy `breaker.json` aside, repair it, and rerun
+  `validate` before using `status` or resetting.
+- **Remedy, macOS.** Update the shared version and the platform archive
+  checksums in `providers/common/actions-runner-pin.lib.sh`.
+- **Remedy, Linux.** If the version in the shared pin itself is the retired one,
+  first advance `TARTCI_ACTIONS_RUNNER_VERSION` and the archive checksums in
+  `providers/common/actions-runner-pin.lib.sh`: rebuilding from the same pin
+  reinstalls the retired runner, and `--smoke` cannot tell, because it never
+  registers with GitHub. Refresh the golden named by `golden` in the lane's
+  `[[linux_lane]]` profile. The fleet-handbook lane uses
+  `fleet-handbook-linux-build`, a derivative of `pulp-linux-build:latest`
+  with its own supervisor-only `authorized_keys` and SSH host keys.
+  Choose an unused staging name and bake the base with
+  `tartci prepare linux --name pulp-linux-build-staged`. The recipe verifies
+  the pinned `actions-runner-linux-arm64` archive before installing it.
+  Follow the [derivative rebuild steps](https://github.com/danielraffel/tartci/pull/1530)
+  using that staged base and an unused derivative name. The `fleet-ci` checks
+  require the supervisor's key only and the configured minimum runner version.
+  Verify each replacement under its unused staging name while pool admission
+  is open. Normal supervisors still use their configured names. For an
+  isolated lane, keep the lane's isolation and minimum version settings:
 
-      python3 scripts/runner_age.py record --golden pulp-linux-build --version <version> --source operator
+      TARTCI_LINUX_GOLDEN="<the staged golden>" providers/tart-linux/runner.sh --smoke
+
+  In the smoke output, find `TARTCI_GOLDEN_CHECK ok actions runner`.
+  Compare the reported version with the refreshed pin. Proceed only when
+  they match. The lane's minimum can still allow the retired version.
+
+  For a non-isolated lane, including the default Linux lane, boot a disposable
+  clone of the staged golden. Run `~/actions-runner/bin/Runner.Listener --version`
+  inside the clone and compare the result with the refreshed pin. Stop the
+  clone before cutover.
+
+  Close host admission with `tartci pool drain`. Wait for every Linux lane
+  that shares the breaker directory to finish cleanup, including lanes that
+  use other images. A finishing attempt can still write a block. Run
+  `tartci pool off` without force and wait for it to succeed. It waits for
+  the managed supervisors to unload. Record and stop Linux LaunchAgents
+  outside the pool's ownership and manually started supervisors that share
+  the breaker directory. Wait for their cleanup. Keep admission closed through inventory
+  and reset. Select the lane's Tart store for every raw Tart command in this
+  cutover: export the `tart_home` the lane's profile sets (for the m5studio
+  macOS fleet, the volume that holds its VMs), because raw Tart otherwise defaults to
+  `~/.tart` and can miss the fleet golden or touch an unrelated image with the
+  same name. Run `TART_HOME=<the lane's tart_home> tart list` and confirm the
+  configured golden name is in that store before you rename anything. Use
+  `tart rename` with that same `TART_HOME` exported to move
+  the old images to unused backup names and give the staged images their
+  configured names. Keep the backups through the cutover. Verify the
+  replacement derivative is installed under the configured name before the
+  raised `min_runner_version` reaches the lane (profile install or
+  activation); the floor blocks the lane until then. Name the lane's
+  configured golden in the record:
+
+      python3 scripts/runner_age.py record --golden <the lane's golden> --version <version> --source operator
       tartci fleet-macos tool-freshness --refresh
 
   `~/actions-runner/bin/Runner.Listener --version` inside the golden prints the
@@ -3899,7 +3973,30 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   golden, including after a golden sync. Recording a version other than the
   refused one clears the `fail`, unless a log written after the record still
   shows a refusal; the refresh makes the watchdog's stored result catch up at
-  once.
+  once. Only after the refreshed golden is recorded, reset the Linux breaker from
+  the TartCI checkout on each affected host. The breaker blocks per golden, so
+  the reset releases every blocked golden on the host; check that each one was
+  refreshed and verified first. Confirm the state file is valid, then list the
+  blocked Linux goldens, both using the same state directory as the reset. Do
+  not use `status` as the inventory unless `validate` exits 0. Each command sets
+  `TARTCI_RUNNER_BREAKER=1`: with the breaker switched off (the supported
+  `TARTCI_RUNNER_BREAKER=0`, or a profile's `runner_breaker = false`), `status`
+  reports it disabled with no blocks and `undrain` clears nothing, though the
+  recorded blocks stay in the file and hold the lane once it is switched on:
+
+      TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py validate
+      TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py status --json
+
+  For each listed golden, including each version-floor entry, confirm that
+  the staged replacement passed the verification above and is now installed
+  under the configured name. Verify every listed golden passes before the host-wide reset.
+  If any golden remains unverified, do not reset:
+
+      TARTCI_RUNNER_BREAKER=1 TARTCI_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}" python3 scripts/runner_breaker.py operator --action undrain
+
+  Reopen pool admission with `tartci pool on` after the reset. Restore the
+  independent lanes that were running before the drain through their own
+  service manager or launcher.
 
 ### Keep agents off raw `launchctl` (`tartci launchd guard`)
 

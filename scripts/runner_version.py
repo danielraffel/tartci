@@ -58,6 +58,49 @@ def find_deprecated(text):
     return m.group(1) if m else None
 
 
+JOB_START_RE = re.compile(r"\bRunning job:")
+
+
+def find_deprecated_before_job(lines):
+    """The retired version a runner log's refusal names, trusting only the part
+    the listener wrote before it took a job; None otherwise.
+
+    A retired listener refuses at startup, so no job ever runs. Everything after
+    the first "Running job:" line can carry output an untrusted job controls,
+    and must never be mistaken for GitHub's refusal.
+    """
+    for line in lines:
+        if JOB_START_RE.search(line):
+            return None
+        version = find_deprecated(line)
+        if version:
+            return version
+    return None
+
+
+# The listener writes its own status lines at the start of a line, optionally
+# behind a timestamp. The same words inside other output (a job echoing them, a
+# step log, an error quoting them) are not the listener speaking.
+LISTENER_ACTIVITY_RE = re.compile(
+    r"^(?:\d{4}-\d\d-\d\d[T ]?(?:\d\d:\d\d:\d\d\S*)?:?\s+)?"
+    r"(?:Listening for Jobs|Running job:)")
+
+
+def listener_was_active(lines):
+    """True when the log holds a line the listener itself wrote to say it is
+    listening or has taken a job. Only line-anchored markers count, and the
+    first one decides: nothing after it is consulted, so later job output
+    cannot add evidence. A job's code only runs after the listener has itself
+    written "Running job:", so a marker a job forges always follows a genuine
+    one; a retired listener refuses before either line, so forged text cannot
+    appear in a log that holds a refusal and no job.
+    """
+    for line in lines:
+        if LISTENER_ACTIVITY_RE.match(line.lstrip()):
+            return True
+    return False
+
+
 def _gh_latest(gh_cli):
     out = subprocess.run(
         [gh_cli, "api", "repos/actions/runner/releases/latest", "--jq", ".tag_name"],
@@ -117,7 +160,7 @@ def scan_logs(state_dir, pinned):
 def evaluate(pinned, latest, deprecated_hits):
     if deprecated_hits:
         return "problem", ("runner v%s is deprecated and cannot receive messages "
-                           "(seen in %s); bump the pin in providers/tart-macos/runner.sh"
+                           "(seen in %s); bump the version and digests in providers/common/actions-runner-pin.lib.sh"
                            % (deprecated_hits[0]["version"], deprecated_hits[0]["log"]))
     lag = minor_lag(pinned, latest)
     if lag is None:

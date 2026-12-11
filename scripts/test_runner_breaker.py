@@ -11,6 +11,8 @@ cover the breaker (scripts/runner_breaker.py), its shell side
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -28,6 +30,7 @@ from test_guest_heartbeat import Listener  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "providers" / "tart-macos" / "runner-breaker.lib.sh"
 RUNNER = ROOT / "providers" / "tart-macos" / "runner.sh"
+LINUX_RUNNER = ROOT / "providers" / "tart-linux" / "runner.sh"
 
 
 class BreakerTestCase(unittest.TestCase):
@@ -51,6 +54,73 @@ class BreakerTestCase(unittest.TestCase):
 
 
 class TripTests(BreakerTestCase):
+    def test_three_deprecated_linux_runner_outcomes_trip_and_report_incident(self) -> None:
+        outcomes = [
+            rb.record("runner_version_deprecated", "linux", f"vm{i}", None,
+                      now=i, golden="fleet-handbook-linux-build", version="2.338.2")
+            for i in range(3)
+        ]
+        self.assertEqual([result["tripped"] for result in outcomes], [False, False, True])
+        self.assertEqual(self.state()["state"], "closed")
+        name, detail = outcomes[-1]["events"][0]
+        self.assertEqual(name, "runner_version_deprecated")
+        self.assertIn("golden=fleet-handbook-linux-build", detail)
+        self.assertIn("version=2.338.2", detail)
+        self.assertEqual(rb.check("linux", now=4, golden="fleet-handbook-linux-build")["action"], "backoff")
+
+    def test_deprecated_trip_stays_blocked_after_cooldown(self) -> None:
+        for at in range(3):
+            rb.record("runner_version_deprecated", "linux", f"vm{at}", None, now=at, golden="g")
+        later = 3 + rb.cooldown_secs()
+        self.assertEqual(rb.check("linux", now=later, golden="g")["action"], "backoff")
+        rb.record("runner_version_deprecated", "linux", "in-flight", None, now=later + 1, golden="g")
+        self.assertEqual(rb.check("linux", now=later + 2, golden="g")["action"], "backoff")
+        self.assertIsNone(self.state().get("probe"))
+        rb.record("connected", "sibling", "in-flight-healthy", None, now=later + 3)
+        rb.operator("on", self_call=False)
+        self.assertEqual(rb.check("linux", now=later + 4, golden="g")["action"], "backoff")
+        rb.operator("undrain", self_call=False)
+        self.assertEqual(rb.check("linux", now=later + 5, golden="g")["action"], "boot")
+
+    def test_a_trip_blocks_only_its_own_golden(self) -> None:
+        for at in range(3):
+            rb.record("runner_version_deprecated", "lane-a", f"vm{at}", None, now=at,
+                      golden="stale", version="2.336.0")
+        self.assertEqual(rb.check("lane-a", now=9, golden="stale")["action"], "backoff")
+        self.assertEqual(rb.check("lane-b", now=9, golden="healthy")["action"], "boot")
+        self.assertEqual(self.state()["state"], "closed")
+
+    def test_interleaved_completions_from_two_goldens_keep_separate_streaks(self) -> None:
+        for at in range(3):
+            rb.record("runner_version_deprecated", "a", f"s{at}", None, now=at * 3, golden="stale")
+            rb.record("runner_not_deprecated", "b", f"h{at}", None, now=at * 3 + 1, golden="healthy")
+        self.assertEqual(rb.check("a", now=20, golden="stale")["action"], "backoff")
+        self.assertEqual(rb.check("b", now=20, golden="healthy")["action"], "boot")
+        # and a healthy completion does not clear the stale golden's streak
+        rb.operator("undrain", self_call=False)
+        rb.record("runner_version_deprecated", "a", "s9", None, now=30, golden="stale")
+        rb.record("runner_not_deprecated", "b", "h9", None, now=31, golden="healthy")
+        rb.record("runner_not_deprecated", "a", "ok", None, now=32, golden="stale")
+        self.assertEqual(self.state()["deprecated_streak"], [])
+
+    def test_human_status_names_the_deprecated_version(self) -> None:
+        for at in range(3):
+            rb.record("runner_version_deprecated", "linux", f"vm{at}", None, now=at,
+                      golden="old-golden", version="2.336.0")
+        status = rb.human(rb.status())
+        self.assertIn("runner_version_deprecated", status)
+        self.assertIn("golden=old-golden version=2.336.0", status)
+
+    def test_mixed_linux_runner_outcomes_clear_the_deprecated_streak(self) -> None:
+        g = dict(golden="fleet-handbook-linux-build", version="2.338.2")
+        rb.record("runner_version_deprecated", "linux", "vm1", None, now=0, **g)
+        rb.record("runner_not_deprecated", "linux", "vm2", None, now=1, golden=g["golden"])
+        rb.record("runner_version_deprecated", "linux", "vm3", None, now=2, **g)
+        rb.record("runner_version_deprecated", "linux", "vm4", None, now=3, **g)
+        self.assertEqual(self.state()["state"], "closed")
+        self.assertEqual(len(self.state()["deprecated_streak"]), 2)
+        self.assertEqual(rb.check("linux", now=4, golden=g["golden"])["action"], "boot")
+
     def test_three_never_connected_vms_spanning_ten_minutes_trip_it(self) -> None:
         self.assertFalse(self.fail_vm(0, vm="v1")["tripped"])
         self.assertFalse(self.fail_vm(360, lane="lane-b", vm="v2")["tripped"])
@@ -129,6 +199,229 @@ class TripTests(BreakerTestCase):
         (self.tmp / "b").mkdir()
         (self.tmp / "b" / "breaker.json").write_text("{nope")
         self.assertEqual(rb.check("a", now=0)["action"], "boot")
+
+    def test_keyed_check_propagates_a_locked_read_error(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        before = '{"state":"closed","streak":[],"deprecated_blocks":{"g":{}}}'
+        path.write_text(before)
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("fixture unreadable")):
+            with self.assertRaises(PermissionError):
+                rb.check("a", golden="g")
+        self.assertEqual(path.read_text(), before)
+
+    def test_validate_is_strict_where_status_is_lenient(self) -> None:
+        directory = self.tmp / "b"
+        directory.mkdir()
+        path = directory / "breaker.json"
+        self.assertEqual(rb.validate(), 0)  # missing reads as closed
+        path.write_text(json.dumps({"state": "closed", "deprecated_blocks": {"g": {"version": "2.336.0"}}}))
+        self.assertEqual(rb.validate(), 0)
+        for raw in ("{nope",
+                    json.dumps({"state": "closed", "deprecated_blocks": []}),
+                    json.dumps({"state": "bogus"}),
+                    json.dumps({"state": "closed", "streak": {}}),
+                    json.dumps([])):
+            with self.subTest(raw=raw):
+                path.write_text(raw)
+                self.assertEqual(rb.validate(), 2)
+                self.assertEqual(path.read_text(), raw)  # read-only
+        # The case the runbook warns about: the boot lookup holds while status shows no blocks.
+        path.write_text(json.dumps({"state": "closed", "deprecated_blocks": []}))
+        self.assertEqual(rb.blocked("g"), 2)
+        self.assertEqual(rb.validate(), 2)
+        self.assertEqual(rb.main(["validate"]), 2)
+
+    def test_a_non_object_probe_holds_every_reader_and_keyed_check(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for probe in ([], [1], "x", 3, True):
+            raw = json.dumps({"state": "probing", "probe": probe, "streak": []})
+            with self.subTest(probe=probe):
+                path.write_text(raw)
+                self.assertEqual(rb.validate(), 2)
+                self.assertEqual(rb.blocked("g"), 2)
+                with self.assertRaises(ValueError):
+                    rb.check("a", golden="g")
+                self.assertEqual(path.read_text(), raw)
+        path.write_text(json.dumps({"state": "probing", "probe": None, "streak": []}))
+        self.assertEqual(rb.validate(), 0)
+
+    def test_a_disabled_breaker_reports_blocked_lookup_as_allowed(self) -> None:
+        with mock.patch.dict(os.environ, {"TARTCI_RUNNER_BREAKER": "0"}):
+            self.assertEqual(rb.main(["blocked", "--golden", "g"]), 3)
+
+    def test_malformed_evidence_and_duplicate_members_hold_admission(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        blocks = '{"g": {"version": "2.336.0", "at": "2026-12-09T00:00:00Z"}}'
+        raws = [json.dumps({"state": "closed", "evidence": evidence})
+                for evidence in (7, "x", {}, [1], ["g"], [None])]
+        raws.append('{"state": "closed", "deprecated_blocks": %s, "deprecated_blocks": {}}' % blocks)
+        raws.append('{"state": "closed", "state": "open", "streak": []}')
+        for raw in raws:
+            with self.subTest(raw=raw):
+                path.write_text(raw)
+                self.assertEqual(rb.validate(), 2)
+                self.assertEqual(rb.blocked("g"), 2)
+                with self.assertRaises(ValueError):
+                    rb.check("a", golden="g")
+                self.assertEqual(path.read_text(), raw)
+        path.write_text(json.dumps({"state": "closed", "evidence": [{"vm": "a"}]}))
+        self.assertEqual(rb.validate(), 0)
+
+    def test_malformed_trips_and_failed_probes_hold_admission(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for extra in ({"deprecated_blocks": {"other": "2.336.0"}}, {"deprecated_blocks": {"o": None}},
+                      {"probe": {"lane": "a", "granted_at": "soon"}}, {"probe": {"granted_at": True}},
+                      {"trips": 3}, {"trips": {}}, {"failed_probes": "2"}, {"failed_probes": []},
+                      {"failed_probes": True},
+                      {"opened_at": "soon"}, {"opened_at": True}, {"next_probe_at": "soon"},
+                      {"next_probe_at": []}):
+            raw = json.dumps({"state": "probing", "streak": [], **extra})
+            with self.subTest(extra=extra):
+                path.write_text(raw)
+                self.assertEqual(rb.validate(), 2)
+                self.assertEqual(rb.blocked("g"), 2)
+                with self.assertRaises(ValueError):
+                    rb.check("a", golden="g")
+                self.assertEqual(path.read_text(), raw)
+
+    def test_status_reads_malformed_nested_state_as_closed_with_no_blocks(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for extra in ({"deprecated_blocks": {"other": "2.336.0"}}, {"deprecated_blocks": {"o": None}},
+                      {"deprecated_blocks": []}, {"evidence": ["vm-a"]}, {"evidence": 3},
+                      {"deprecated_streak": ["x"]}, {"trips": 3},
+                      {"state": "open", "opened_at": "soon"},
+                      {"state": "open", "next_probe_at": []},
+                      {"state": "probing", "probe": ["lane"]},
+                      {"state": "probing", "failed_probes": "2"}):
+            raw = json.dumps({"state": "closed", "streak": [], **extra})
+            with self.subTest(extra=extra):
+                path.write_text(raw)
+                for argv in (["status"], ["status", "--json"]):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(rb.main(argv), 0)
+                    self.assertIn("closed", out.getvalue())
+                value = rb.status()
+                self.assertEqual(value["state"], "closed")
+                self.assertEqual(value["deprecated_blocks"], {})
+                self.assertEqual(rb.human(value), "runner breaker: closed")
+                self.assertEqual(path.read_text(), raw)
+
+    def test_status_reads_nonfinite_timestamps_as_closed_and_leaves_the_file(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for raw in ('{"state":"open","streak":[],"opened_at":NaN}',
+                    '{"state":"open","streak":[],"next_probe_at":Infinity}',
+                    '{"state":"open","streak":[],"opened_at":-Infinity}',
+                    '{"state":"open","streak":[],"next_probe_at":1e999}',
+                    '{"state":"probing","streak":[],"probe":{"granted_at":NaN}}',
+                    '{"state":"open","streak":[],"opened_at":1' + "0" * 400 + '}',
+                    '{"state":"open","streak":[],"opened_at":1e20}',
+                    '{"state":"open","streak":[],"next_probe_at":-1e20}',
+                    '{"state":"probing","streak":[],"probe":{"granted_at":1e20}}'):
+            with self.subTest(raw=raw):
+                path.write_text(raw)
+                for argv in (["status"], ["status", "--json"]):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(rb.main(argv), 0)
+                    self.assertIn("closed", out.getvalue())
+                self.assertEqual(rb.status()["state"], "closed")
+                self.assertEqual(rb.validate(), 2)
+                self.assertEqual(path.read_text(), raw)
+
+    def test_open_state_with_a_nonnumeric_timestamp_refuses_keyed_admission(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        raw = json.dumps({"state": "open", "opened_at": "soon", "streak": []})
+        path.write_text(raw)
+        self.assertEqual(rb.validate(), 2)
+        self.assertEqual(rb.blocked("g"), 2)
+        with self.assertRaises(ValueError):
+            rb.check("a", golden="g")
+        self.assertEqual(path.read_text(), raw)
+
+    def test_validate_and_blocked_reject_what_locked_admission_rejects(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for raw in ('{"state":"closed","deprecated_blocks":{"g":{}},"extra":NaN}',
+                    '{"state":"closed","deprecated_blocks":{"g":{}},"extra":Infinity}',
+                    '{"state":"closed","deprecated_blocks":{"g":{}},"extra":1e309}'):
+            with self.subTest(raw=raw):
+                path.write_text(raw)
+                with mock.patch("sys.stdout"):
+                    self.assertEqual(rb.main(["validate"]), 2)
+                self.assertEqual(rb.blocked("g"), 2)
+                with self.assertRaises(ValueError):
+                    rb.check("a", golden="g")
+                self.assertEqual(path.read_text(), raw)
+
+    def test_golden_outcome_recording_preserves_state_it_cannot_read(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for raw in ('{"state":"closed","deprecated_blocks":{"other":{}},"x":NaN}',
+                    '{"state":"closed","deprecated_blocks":[]}', "{nope"):
+            for outcome in ("runner_not_deprecated", "runner_version_deprecated"):
+                with self.subTest(raw=raw, outcome=outcome):
+                    path.write_text(raw)
+                    with self.assertRaises(ValueError):
+                        rb.record(outcome, "a", "vm1", None, golden="g", version="2.1.0")
+                    self.assertEqual(path.read_text(), raw)
+
+    def test_deeply_nested_json_is_unreadable_to_both_breaker_commands(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        depth = sys.getrecursionlimit() + 100
+        raw = "[" * depth + "0" + "]" * depth
+        path.write_text(raw)
+        for command in (("blocked", "--golden", "g"), ("validate",)):
+            with self.subTest(command=command):
+                result = subprocess.run([sys.executable, str(ROOT / "scripts/runner_breaker.py"),
+                                         *command], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(path.read_text(), raw)
+
+    def test_validate_zero_means_the_documented_status_inventory_reads(self) -> None:
+        directory = self.tmp / "b"
+        directory.mkdir()
+        path = directory / "breaker.json"
+        blocks = {"g": {"version": "2.336.0", "at": "2026-12-09T00:00:00Z"}}
+        cases = [
+            {"state": "closed", "deprecated_blocks": blocks, "evidence": 7},
+            {"state": "closed", "deprecated_blocks": {"g": "2.336.0"}},
+            {"state": "closed", "deprecated_blocks": blocks, "trips": 3},
+            {"state": "open", "deprecated_blocks": blocks, "opened_at": "soon"},
+            {"state": "closed", "deprecated_streak": ["g"]},
+            {"state": "closed", "deprecated_blocks": blocks},
+        ]
+        for value in cases:
+            with self.subTest(value=value):
+                path.write_text(json.dumps(value))
+                with mock.patch("sys.stdout"):
+                    code = rb.main(["validate"])
+                if code == 0:
+                    # The runbook's next step: it must list the blocks.
+                    with mock.patch("sys.stdout") as out:
+                        self.assertEqual(rb.main(["status", "--json"]), 0)
+                    printed = "".join(c.args[0] for c in out.write.call_args_list)
+                    self.assertEqual(json.loads(printed)["deprecated_blocks"], blocks)
+                else:
+                    self.assertEqual(code, 2)
+        path.write_text(json.dumps(cases[0]))
+        with mock.patch("sys.stdout"):
+            self.assertEqual(rb.main(["validate"]), 2)  # the reviewer's case
+        # A row the outcome writers would call .get() on must fail validation.
+        path.write_text(json.dumps({"state": "closed", "deprecated_streak": ["g"]}))
+        with mock.patch("sys.stdout"):
+            self.assertEqual(rb.main(["validate"]), 2)
+        path.write_text(json.dumps(cases[-1]))
+        with mock.patch("sys.stdout"):
+            self.assertEqual(rb.main(["validate"]), 0)
 
 
 class RecoveryTests(BreakerTestCase):
@@ -462,6 +755,12 @@ class RunnerWiringTests(unittest.TestCase):
         source = RUNNER.read_text()
         gate = source.index('note "pool $(tartci_pool_read_state) — no new macOS admission; waiting ${POLL}s"')
         self.assertIn("tartci_runner_breaker_tick", source[gate:gate + 400])
+
+    def test_linux_runner_checks_breaker_before_boot(self) -> None:
+        source = LINUX_RUNNER.read_text()
+        self.assertIn("runner_version_deprecated", source)
+        self.assertLess(source.index("linux_runner_breaker_check || return 75"),
+                        source.index('tart clone "$GOLDEN" "$vm"'))
 
 
 if __name__ == "__main__":

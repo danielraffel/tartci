@@ -32,6 +32,7 @@ One breaker per host, in BREAKER_DIR/breaker.json, shared by every lane:
   most one cooldown after it ends), a lane waiting at the drained admission gate
   undrains the pool (only a drain the breaker made itself, and only while
   the pool is still draining) and the breaker goes to probing.
+  A retired runner version keeps the Linux breaker open until explicit reset.
 * probing: exactly one lane is answered `probe` and boots one VM; the rest
   back off. Its connect closes the breaker (`runner_reachable`); its
   never_connected opens it again with a doubled cooldown. A probe that
@@ -52,8 +53,9 @@ probing, so a travelling host turned back on at home proves one VM and then
 serves. `tartci pool drain` / `off` take the pool out of the breaker's hands:
 it never undrains a drain it did not make.
 
-Fail open: an unreadable or corrupt breaker reads as closed. Writes are
-atomic (tmp + rename) under an exclusive lock.
+The connectivity breaker reads unreadable or corrupt state as closed.
+Keyed Linux admission requires readable, parseable state when a file exists.
+Writes are atomic (tmp + rename) under an exclusive lock.
 
 Python 3.9-safe: lanes call it with a bare `python3`.
 
@@ -62,10 +64,10 @@ no reads, no writes, no events. TARTCI_RUNNER_BREAKER_K,
 TARTCI_RUNNER_BREAKER_SPAN_SECS and TARTCI_RUNNER_BREAKER_COOLDOWN_SECS
 override the defaults.
 
-Usage: runner_breaker.py check --lane L | record --outcome connected|never_connected
+Usage: runner_breaker.py check --lane L | record --outcome connected|never_connected|runner_version_deprecated|runner_not_deprecated
 --lane L [--vm V] [--elapsed S] | cancel --lane L [--reason R] | tick [--pool-state S]
 | drained --rc N [--output TEXT] | operator --action on|off|drain|undrain [--self]
-| status [--json]. Every command but status prints {"action"?, "events": [...]};
+| status [--json] | validate. Every command but status and validate prints {"action"?, "events": [...]};
 the caller emits the events.
 """
 from __future__ import annotations
@@ -73,6 +75,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import pathlib
 import sys
@@ -145,14 +148,118 @@ def iso(ts: float) -> str:
 
 
 def closed_state() -> Dict[str, Any]:
-    return {"state": "closed", "streak": [], "failed_probes": 0}
+    return {"state": "closed", "streak": [], "deprecated_streak": [], "deprecated_blocks": {},
+            "failed_probes": 0}
 
 
-def read_state(path: Optional[pathlib.Path] = None) -> Dict[str, Any]:
-    """The breaker, or closed when it is missing, unreadable or malformed."""
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise ValueError(f"non-finite JSON number: {text}")
+    return value
+
+
+def _no_duplicate_members(pairs: List[Any]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, member in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object member: {key!r}")
+        result[key] = member
+    return result
+
+
+def _finite_number(value: Any) -> bool:
+    """A real, finite JSON number: not a bool, NaN, an infinity or an int too big for a float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
     try:
-        value = json.loads((path or breaker_path()).read_text(encoding="utf-8"))
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _timestamp(value: Any) -> bool:
+    """A finite number that iso() can render (time.gmtime rejects e.g. 1e20)."""
+    if not _finite_number(value):
+        return False
+    try:
+        time.gmtime(float(value))
+    except (OverflowError, OSError, ValueError):
+        return False
+    return True
+
+
+def state_problems(value: Any) -> List[str]:
+    """Why a decoded state file is not a shape every reader and writer accepts."""
+    if not isinstance(value, dict):
+        return ["top level is not an object"]
+    problems = []
+    if value.get("state") not in ("closed", "open", "probing"):
+        problems.append(f"state is {value.get('state')!r}")
+    for name, kind in (("streak", list), ("deprecated_streak", list), ("trips", list),
+                       ("deprecated_blocks", dict)):
+        if name in value and not isinstance(value[name], kind):
+            problems.append(f"{name} is not a {kind.__name__}")
+    blocks = value.get("deprecated_blocks")
+    if isinstance(blocks, dict) and any(not isinstance(row, dict) for row in blocks.values()):
+        problems.append("deprecated_blocks has an entry that is not an object")
+    probes = value.get("failed_probes")
+    if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int)):
+        problems.append("failed_probes is not an integer")
+    for name in ("opened_at", "next_probe_at"):
+        stamp = value.get(name)
+        if stamp is not None and not _timestamp(stamp):
+            problems.append(f"{name} is not a finite, representable timestamp")
+    probe = value.get("probe")
+    if probe is not None and not isinstance(probe, dict):
+        problems.append("probe is not an object")
+    elif isinstance(probe, dict) and "granted_at" in probe:
+        granted = probe["granted_at"]
+        if not _timestamp(granted):
+            problems.append("probe.granted_at is not a finite, representable timestamp")
+    rows = value.get("deprecated_streak")
+    if isinstance(rows, list) and any(not isinstance(row, dict) for row in rows):
+        problems.append("deprecated_streak has a row that is not an object")
+    evidence = value.get("evidence")
+    if evidence is not None:
+        if not isinstance(evidence, list):
+            problems.append("evidence is not a list")
+        elif any(not isinstance(row, dict) for row in evidence):
+            problems.append("evidence has a row that is not an object")
+    return problems
+
+
+def decode_strict(raw: str) -> Dict[str, Any]:
+    """The keyed admission decoder: raises ValueError for anything but a
+    well-formed state (non-finite constants, parser depth, wrong shapes), so
+    admission, `blocked` and `validate` accept exactly the same files."""
+    try:
+        value = json.loads(raw, parse_constant=_reject_json_constant, parse_float=_finite_float,
+                           object_pairs_hook=_no_duplicate_members)
+    except RecursionError as exc:
+        raise ValueError("JSON nested beyond the parser's depth limit") from exc
+    problems = state_problems(value)
+    if problems:
+        raise ValueError("; ".join(problems))
+    return value
+
+
+def read_state(path: Optional[pathlib.Path] = None, *, strict: bool = False) -> Dict[str, Any]:
+    """Read state. Keyed admission propagates I/O and JSON parsing errors."""
+    try:
+        raw = (path or breaker_path()).read_text(encoding="utf-8")
+        if strict:
+            return decode_strict(raw)
+        value = json.loads(raw)
+    except FileNotFoundError:
+        return closed_state()
     except (OSError, ValueError):
+        if strict:
+            raise
         return closed_state()
     if not isinstance(value, dict) or value.get("state") not in ("closed", "open", "probing"):
         return closed_state()
@@ -162,7 +269,7 @@ def read_state(path: Optional[pathlib.Path] = None) -> Dict[str, Any]:
 
 
 @contextlib.contextmanager
-def locked() -> Iterator[Dict[str, Any]]:
+def locked(*, strict: bool = False) -> Iterator[Dict[str, Any]]:
     """Read-modify-write the breaker under an exclusive lock."""
     if fcntl is None:
         raise OSError("runner breaker requires fcntl")
@@ -171,10 +278,11 @@ def locked() -> Iterator[Dict[str, Any]]:
     with (directory / "breaker.lock").open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
-            state = read_state()
+            state = read_state(strict=strict)
             yield state
             tmp = directory / f"breaker.json.{os.getpid()}.tmp"
-            tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            tmp.write_text(json.dumps(state, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                           encoding="utf-8")
             os.replace(tmp, directory / "breaker.json")
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -248,11 +356,76 @@ def _open(state: Dict[str, Any], now: float, cause: str) -> List[Event]:
     return [("runner_unreachable", detail)]
 
 
-def check(lane: str, now: Optional[float] = None) -> Dict[str, Any]:
+def deprecated_blocks(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Goldens whose retired runner version keeps them from booting, by golden.
+
+    Kept apart from the host-wide connectivity state: a retired runner is a fact
+    about one golden, so it must neither be reset by another golden's healthy
+    VMs nor stop them.
+    """
+    blocks = state.get("deprecated_blocks")
+    return blocks if isinstance(blocks, dict) else {}
+
+
+def validate() -> int:
+    """Return 0 for missing state or state that passes the strict decoder and
+    renders in both status formats. Return 2 on read, decode, or render errors.
+
+    Recovery checks this before taking inventory because status can read
+    malformed state as closed. Keyed admission uses the same strict decoder.
+    """
+    path = breaker_path()
+    try:
+        decode_strict(path.read_text(encoding="utf-8"))
+        problems: List[str] = []
+    except FileNotFoundError:
+        print("missing: reads as closed")
+        return 0
+    except OSError as exc:
+        print(f"invalid: {path} cannot be read or parsed ({exc.__class__.__name__})")
+        return 2
+    except ValueError as exc:  # includes UnicodeDecodeError and every shape problem
+        problems = [str(exc)]
+    if not problems:
+        # The recovery inventory is status's own output, so validation passes only
+        # when status renders this file in both forms; no second schema can drift.
+        try:
+            rendered = status()
+            json.dumps(rendered, sort_keys=True)
+            human(rendered)
+        except Exception as exc:  # noqa: BLE001 - any failure means no usable inventory
+            problems.append(f"status cannot read it ({exc.__class__.__name__}: {exc})")
+    if problems:
+        print(f"invalid: {path}: " + "; ".join(problems))
+        return 2
+    print(f"valid: {path}")
+    return 0
+
+
+def blocked(golden: str) -> int:
+    """Read-only: 0 when the golden is blocked, 2 when the state is unreadable,
+    and 3 when the golden may boot.
+
+    Takes no lock and writes nothing, so a full disk or an unwritable state
+    directory cannot turn a recorded block into a boot.
+    """
+    try:
+        value = decode_strict(breaker_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 3
+    except (OSError, ValueError):  # includes UnicodeDecodeError
+        return 2
+    return 0 if golden and golden in deprecated_blocks(value) else 3
+
+
+def check(lane: str, now: Optional[float] = None, golden: str = "", floor_key: str = "") -> Dict[str, Any]:
     now = time.time() if now is None else now
     events: List[Event] = []
-    with locked() as state:
+    with locked(strict=bool(golden or floor_key)) as state:
         current = state.get("state")
+        blocks = deprecated_blocks(state)
+        if any(key and key in blocks for key in (golden, floor_key)):
+            return {"action": "backoff", "state": "deprecated", "events": events}
         if current == "closed":
             return {"action": "boot", "state": "closed", "events": events}
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
@@ -277,15 +450,49 @@ def check(lane: str, now: Optional[float] = None) -> Dict[str, Any]:
                 "events": events}
 
 
+def _record_deprecated(state: Dict[str, Any], lane: str, vm: str, golden: str,
+                       version: str, now: float, current: Any) -> Dict[str, Any]:
+    events: List[Event] = []
+    if golden in deprecated_blocks(state):
+        return {"tripped": False, "state": current, "events": events}
+    rows = [row for row in state.get("deprecated_streak") or [] if row.get("golden") == golden]
+    others = [row for row in state.get("deprecated_streak") or [] if row.get("golden") != golden]
+    rows.append({"vm": vm, "lane": lane, "golden": golden, "version": version, "at": now})
+    rows = rows[-STREAK_KEEP:]
+    if len(rows) < k_value():
+        state["deprecated_streak"] = others + rows
+        return {"tripped": False, "state": current, "events": events}
+    vms = ",".join(str(row.get("vm") or "") for row in rows[-k_value():])
+    state["deprecated_streak"] = others
+    blocks = dict(deprecated_blocks(state))
+    blocks[golden] = {"at": iso(now), "version": version, "streak": len(rows), "vms": vms, "lane": lane}
+    state["deprecated_blocks"] = blocks
+    trips = list(state.get("trips") or [])
+    trips.append({"at": iso(now), "cause": "runner_version_deprecated", "golden": golden,
+                  "version": version, "streak": len(rows), "vms": vms})
+    state["trips"] = trips[-TRIPS_KEEP:]
+    events.append(("runner_version_deprecated",
+                   f"golden={golden} version={version} streak={len(rows)} vms={vms}"))
+    return {"tripped": True, "state": "deprecated", "events": events}
+
+
 def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
-           now: Optional[float] = None) -> Dict[str, Any]:
+           now: Optional[float] = None, golden: str = "", version: str = "") -> Dict[str, Any]:
     now = time.time() if now is None else now
     events: List[Event] = []
     tripped = False
-    with locked() as state:
+    with locked(strict=bool(golden)) as state:
         current = state.get("state")
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
         is_probe = bool(probe and probe.get("lane") == lane)
+        if outcome == "runner_not_deprecated":
+            # Only this golden's streak: a healthy golden says nothing about a stale one.
+            state["deprecated_streak"] = [
+                row for row in state.get("deprecated_streak") or []
+                if row.get("golden") != golden]
+            return {"tripped": False, "state": current, "events": events}
+        if outcome == "runner_version_deprecated":
+            return _record_deprecated(state, lane, vm, golden, version, now, current)
         if outcome == "connected":
             state["last_connected_at"] = iso(now)
             if current != "closed":
@@ -293,9 +500,13 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
                 events.append(("runner_reachable",
                                f"open_s={int(now - opened)} lane={lane} vm={vm} probe={1 if is_probe else 0}"))
                 kept = {key: state[key] for key in ("trips", "last_connected_at") if key in state}
+                blocks = deprecated_blocks(state)
+                streak_keep = list(state.get("deprecated_streak") or [])
                 state.clear()
                 state.update(closed_state())
                 state.update(kept)
+                state["deprecated_blocks"] = blocks
+                state["deprecated_streak"] = streak_keep
             else:
                 state["streak"] = []
                 state["failed_probes"] = 0
@@ -334,6 +545,11 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
 
 def cancel(lane: str, reason: str) -> Dict[str, Any]:
     events: List[Event] = []
+    # Every Linux exit calls this, so a lane that holds no probe must not touch
+    # the state file (or create it): look first, lock only to release a turn.
+    held = read_state().get("probe")
+    if not (isinstance(held, dict) and held.get("lane") == lane):
+        return {"events": events}
     with locked() as state:
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
         if probe and probe.get("lane") == lane:
@@ -391,6 +607,9 @@ def operator(action: str, self_call: bool) -> Dict[str, Any]:
             if before != "closed" or state.get("streak"):
                 events.append(("runner_breaker_reset", f"by=pool_undrain was={before}"))
             kept = {key: state[key] for key in ("trips", "last_connected_at") if key in state}
+            if deprecated_blocks(state):
+                events.append(("runner_breaker_reset",
+                               "by=pool_undrain golden_blocks=" + ",".join(sorted(deprecated_blocks(state)))))
             state.clear()
             state.update(closed_state())
             state.update(kept)
@@ -411,11 +630,18 @@ def status() -> Dict[str, Any]:
     if not enabled():
         return {"enabled": False, "state": "closed"}
     state = read_state()
+    if state_problems(state):
+        # The documented lenient view: state the strict decoder rejects reads as
+        # closed with no blocks, never as a crash on a malformed nested member.
+        # `validate` and keyed admission still refuse the file.
+        state = closed_state()
     now = time.time()
     out: Dict[str, Any] = {
         "enabled": True,
         "state": state.get("state"),
         "streak": len(live_streak(state, now)),
+        "deprecated_streak": len(state.get("deprecated_streak") or []),
+        "deprecated_blocks": deprecated_blocks(state),
         "k": k_value(),
         "span_s": span_secs(),
         "claims_withheld": claims_withheld(state),
@@ -438,18 +664,27 @@ def status() -> Dict[str, Any]:
     return out
 
 
+def _blocks_text(value: Dict[str, Any]) -> str:
+    return "; ".join(
+        f"golden={golden} version={info.get('version')} since {info.get('at')}"
+        for golden, info in sorted((value.get("deprecated_blocks") or {}).items()))
+
+
 def human(value: Dict[str, Any]) -> str:
     if not value.get("enabled"):
         return "runner breaker: off"
+    blocks = _blocks_text(value)
+    suffix = (f"; runner_version_deprecated, no VM boots for: {blocks}. Explicit reset required"
+              if blocks else "")
     if value.get("state") == "closed":
         tail = f" (unconnected streak {value['streak']}/{value['k']}; claims withheld)" \
             if value.get("streak") else ""
-        return f"runner breaker: closed{tail}"
+        return f"runner breaker: closed{tail}{suffix}"
     vms = ", ".join(str(row.get("vm")) for row in value.get("evidence") or [])
-    return (f"runner breaker: {value['state'].upper()} (runner_unreachable since "
+    return (f"runner breaker: {value['state'].upper()} ({value['reason']} since "
             f"{value.get('opened_at')}; next probe in {value.get('next_probe_in_s')}s; "
             f"failed probes {value.get('failed_probes')}; drain rc={value.get('drain', {}).get('rc')}; "
-            f"never connected: {vms}). Reset: tartci pool undrain")
+            f"never connected: {vms}). Reset: tartci pool undrain{suffix}")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -457,11 +692,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("check")
     p.add_argument("--lane", required=True)
+    p.add_argument("--golden", default="")
+    p.add_argument("--floor-key", default="")
+    p = sub.add_parser("blocked")
+    p.add_argument("--golden", required=True)
     p = sub.add_parser("record")
-    p.add_argument("--outcome", required=True, choices=("connected", "never_connected"))
+    p.add_argument("--outcome", required=True,
+                   choices=("connected", "never_connected", "runner_version_deprecated",
+                            "runner_not_deprecated"))
     p.add_argument("--lane", required=True)
     p.add_argument("--vm", default="")
     p.add_argument("--elapsed", type=int, default=None)
+    p.add_argument("--golden", default="")
+    p.add_argument("--version", default="")
     p = sub.add_parser("cancel")
     p.add_argument("--lane", required=True)
     p.add_argument("--reason", default="pre_launch")
@@ -475,18 +718,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--self", dest="self_call", action="store_true")
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
+    sub.add_parser("validate")
     args = parser.parse_args(argv)
+    if args.command == "validate":
+        return validate()
     if args.command == "status":
         value = status()
         print(json.dumps(value, sort_keys=True) if args.json else human(value))
         return 0
     if not enabled():
+        if args.command == "blocked":
+            return 3  # a disabled breaker never holds a golden
         print(json.dumps({"action": "boot", "events": []}))
         return 0
+    if args.command == "blocked":
+        return blocked(args.golden)
     if args.command == "check":
-        result = check(args.lane)
+        result = check(args.lane, golden=args.golden, floor_key=args.floor_key)
     elif args.command == "record":
-        result = record(args.outcome, args.lane, args.vm, args.elapsed)
+        result = record(args.outcome, args.lane, args.vm, args.elapsed,
+                        golden=args.golden, version=args.version)
     elif args.command == "cancel":
         result = cancel(args.lane, args.reason)
     elif args.command == "tick":

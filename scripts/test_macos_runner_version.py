@@ -27,14 +27,10 @@ class MacosRunnerVersionTest(unittest.TestCase):
     def test_current_default_is_reported(self) -> None:
         self.assertEqual(self.run_print(), "2.338.2")
 
-    def test_default_version_has_its_pinned_checksum(self) -> None:
+    def test_default_version_and_checksum_use_the_shared_pin(self) -> None:
         source = RUNNER.read_text()
-        self.assertIn("DEFAULT_RUNNER_VERSION=2.338.2\n", source)
-        self.assertIn(
-            "DEFAULT_RUNNER_SHA256="
-            "25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388\n",
-            source,
-        )
+        self.assertIn('DEFAULT_RUNNER_VERSION="$TARTCI_ACTIONS_RUNNER_VERSION"', source)
+        self.assertIn('DEFAULT_RUNNER_SHA256="$TARTCI_ACTIONS_RUNNER_MACOS_SHA256"', source)
         self.assertIn(
             '[ "$RUNNER_VERSION" != "$DEFAULT_RUNNER_VERSION" ] || \\\n'
             '  RUNNER_SHA256="$DEFAULT_RUNNER_SHA256"',

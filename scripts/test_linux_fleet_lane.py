@@ -38,7 +38,7 @@ STRICT_ENV = {
     "TARTCI_LINUX_GUEST_NET": "softnet",
     "TARTCI_LINUX_GUEST_HARDEN": "1",
     "TARTCI_LINUX_GOLDEN_CHECKS": "fleet-ci",
-    "TARTCI_LINUX_MIN_RUNNER_VERSION": "2.333.0",
+    "TARTCI_LINUX_MIN_RUNNER_VERSION": "2.338.2",
     "TARTCI_LINUX_MAX_JOB_SECS": "3600",
     "TARTCI_LINUX_MAX_LOG_MB": "16",
     "TARTCI_LINUX_HOST_KEY_SOURCE": "virtio",
@@ -278,6 +278,50 @@ class SupervisorHeartbeatTests(unittest.TestCase):
         # The one-shot/smoke branch never writes one.
         oneshot = text[else_at:]
         self.assertNotIn("linux_heartbeat", oneshot)
+
+    def test_a_probe_turn_is_handed_back_when_no_runner_launches(self) -> None:
+        # r19-f1: the loop is granted a breaker probe before it looks at demand.
+        # Every branch that launches nothing must cancel it, or the lane
+        # refreshes the grant forever while the other lanes back off.
+        text = RUNNER.read_text()
+        loop = text[text.index("while true; do", text.index('if [ "$LOOP" = 1 ]')):]
+        for reason in ("pool_off", "scan_blind", "pre_launch", "host_saturated", "no_demand"):
+            self.assertIn(f"linux_runner_breaker_cancel {reason}", loop)
+        self.assertIn("LINUX_RUNNER_LAUNCHED=1", text)
+        # The one-shot entrypoint and every exit go through the cleanup trap.
+        discard = text[text.index("discard_current_linux_vm(){"):]
+        self.assertIn("linux_runner_breaker_cancel pre_launch",
+                      discard[:discard.index("tartci_pool_lock_release")])
+        self.assertIn("trap discard_current_linux_vm EXIT", text)
+
+        import runner_breaker as rb
+
+        def probe_holder(launched: str) -> object:
+            with tempfile.TemporaryDirectory() as raw:
+                tmp = Path(raw)
+                old = os.environ.get("TARTCI_RUNNER_BREAKER_DIR")
+                os.environ["TARTCI_RUNNER_BREAKER_DIR"] = str(tmp / "b")
+                self.addCleanup(lambda: os.environ.pop("TARTCI_RUNNER_BREAKER_DIR", None)
+                                if old is None else os.environ.__setitem__(
+                                    "TARTCI_RUNNER_BREAKER_DIR", old))
+                base = time.time() - 100000
+                for at in (0, 400, 800):
+                    rb.record("never_connected", "lane-a", "vm", None, now=base + at)
+                self.assertEqual(rb.check("tart-linux-1")["action"], "probe")
+                start = text.index("linux_runner_breaker_call(){")
+                cstart = text.index("linux_runner_breaker_cancel(){")
+                script = (
+                    f"LINUX_RUNNER_BREAKER_DIR={tmp / 'b'}\n"
+                    f"LINUX_RUNNER_BREAKER_SCRIPT={ROOT / 'scripts/runner_breaker.py'}\n"
+                    f"{text[start:text.index(chr(10) + '}' + chr(10), start) + 3]}\n"
+                    f"{text[cstart:text.index(chr(10) + '}' + chr(10), cstart) + 3]}\n"
+                    f"LINUX_RUNNER_LAUNCHED={launched}\nTARTCI_QUEUE_LANE_ID=tart-linux-1\n"
+                    "linux_runner_breaker_cancel no_demand\n")
+                subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True)
+                return rb.read_state().get("probe")
+
+        self.assertIsNone(probe_holder("0"), "no runner launched: the probe turn is released")
+        self.assertIsNotNone(probe_holder("1"), "a launched runner keeps its probe until it reports")
 
     def test_linux_lane_state_uses_the_configured_lane_directory(self) -> None:
         state = ROOT / "providers/common/vm-state.lib.sh"
@@ -645,6 +689,18 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(env["TARTCI_RUNNER_REPO"], "danielraffel/fleet-handbook")
             self.assertNotIn("TARTCI_CI_CACHE", env)
             self.assertTrue(value["ProgramArguments"][0].endswith("tartci-launcher"))
+
+    def test_the_profile_breaker_switch_reaches_the_linux_lane(self) -> None:
+        for setting, expected in ((False, "0"), (None, None)):
+            data = copy.deepcopy(self.data())
+            data["linux_lane"][0]["enabled"] = True
+            data["host"].pop("runner_breaker", None)
+            if setting is not None:
+                data["host"]["runner_breaker"] = setting
+            envs = [plistlib.loads(v)["EnvironmentVariables"]
+                    for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
+            self.assertEqual(len(envs), 1)
+            self.assertEqual(envs[0].get("TARTCI_RUNNER_BREAKER"), expected)
 
     def test_schema_refuses_anything_wider(self) -> None:
         def mutated(**changes):

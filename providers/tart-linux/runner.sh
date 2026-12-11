@@ -46,6 +46,8 @@ VM_USER="${TARTCI_VM_USER:-${PULP_VM_USER:-admin}}"
 CACHE_ROOT="${TARTCI_CI_CACHE:-${PULP_CI_CACHE:-$HOME/.cache/tartci}}"
 LOGROOT="${TARTCI_LINUX_LOGS:-${PULP_LINUX_LOGS:-$HOME/VMs/logs/tartci-linux}}"
 GOLDEN="${TARTCI_LINUX_GOLDEN:-${PULP_LINUX_GOLDEN:-pulp-linux-build:latest}}"
+LINUX_RUNNER_BREAKER_DIR="${TARTCI_LINUX_RUNNER_BREAKER_DIR:-$HOME/.tartci/state/linux-runner-breaker}"
+LINUX_RUNNER_BREAKER_SCRIPT="$TARTCI_ROOT/scripts/runner_breaker.py"
 REPO="${TARTCI_RUNNER_REPO:-${PULP_RUNNER_REPO:-Generous-Corp/pulp}}"
 LABELS="${TARTCI_RUNNER_LABELS:-${PULP_RUNNER_LABELS:-self-hosted,Linux,ARM64,pulp-build-linux}}"
 RUNNER_GROUP_ID="${TARTCI_RUNNER_GROUP_ID:-${PULP_RUNNER_GROUP_ID:-1}}"
@@ -74,6 +76,11 @@ CURRENT_VM=""
 CURRENT_VM_OWNED=0
 CURRENT_RPID=""
 CURRENT_RUNNER_PID=""
+CURRENT_VM_LOGDIR=""
+CURRENT_LOG_WRITER_PID=""
+CURRENT_LOG_WRITER_CONNECTED=0
+CURRENT_GUEST_AUTHENTICATED=0
+CURRENT_BREAKER_RECORDED=0
 CURRENT_STATE_DIR=""
 CURRENT_LEASE_ACTIVE=0
 CURRENT_JIT_REGISTERED=0
@@ -84,6 +91,157 @@ die(){ printf '\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 now_epoch(){ date +%s; }
 elapsed(){ awk -v start="$1" -v end="$2" 'BEGIN { printf "%.1f", end - start }'; }
 prefix_guest_log(){ [ -f "$1" ] && LC_ALL=C sed 's/^/[guest] /' "$1" >&2 || true; }
+# Every value is made JSON-string-safe: quotes and backslashes become ', and
+# control characters (a newline would split the JSONL record) become spaces.
+tartci_incident_field(){ printf '%s' "$1" | LC_ALL=C tr '"\\\000-\037\177' "''                                  "; }
+tartci_record_incident(){
+  local kind detail file host runner
+  kind="$(tartci_incident_field "$1")"
+  detail="$(tartci_incident_field "$2")"
+  host="$(tartci_incident_field "$(hostname -s 2>/dev/null || echo unknown)")"
+  runner="$(tartci_incident_field "${TARTCI_QUEUE_LANE_ID:-tart-linux}")"
+  file="${TARTCI_INCIDENTS_FILE:-$HOME/.tartci/state/incidents.jsonl}"
+  mkdir -p "$(dirname "$file")" 2>/dev/null || true
+  printf '{"ts":"%s","incident":"%s","host":"%s","runner":"%s","detail":"%s"}\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$kind" "$host" "$runner" "$detail" >>"$file" 2>/dev/null || true
+}
+linux_runner_breaker_call(){
+  TARTCI_RUNNER_BREAKER_DIR="$LINUX_RUNNER_BREAKER_DIR" \
+    python3 "$LINUX_RUNNER_BREAKER_SCRIPT" "$@"
+}
+# A refusal by GitHub is a fact about the golden. A below-floor result is only a
+# fact about a lane's own minimum, so it is keyed apart and cannot stop a lane
+# sharing the golden with a lower floor.
+linux_runner_floor_key(){ printf '%s#floor-%s' "$GOLDEN" "${TARTCI_LINUX_MIN_RUNNER_VERSION:-none}"; }
+linux_runner_breaker_check(){
+  local action out rc key floor_key=""
+  [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
+  # A smoke run only boots and checks, never registers: it is how a repaired
+  # golden is verified before the reset, and it never changes breaker state.
+  [ "${SMOKE:-0}" = 1 ] && return 0
+  # Read-only lookup of this golden's recorded block: it cannot be lost to a
+  # failed state write. A state file that exists but cannot be read holds the boot.
+  if [ -n "${TARTCI_LINUX_GOLDEN_CHECKS:-}" ]; then
+    floor_key="$(linux_runner_floor_key)"
+  fi
+  for key in "$GOLDEN" ${floor_key:+"$floor_key"}; do
+    rc=0
+    linux_runner_breaker_call blocked --golden "$key" 2>/dev/null || rc=$?
+    case "$rc" in
+      0) note "runner_version_deprecated breaker is holding $key; no VM will boot (follow the Linux golden recovery procedure before resetting)"
+         return 75;;
+      2) note "ERROR runner breaker state unreadable ($LINUX_RUNNER_BREAKER_DIR); holding the Linux lane until it is repaired or reset"
+         return 75;;
+      3) ;;
+      *) note "ERROR runner breaker lookup failed unexpectedly (rc=$rc); holding the Linux lane"
+         return 75;;
+    esac
+  done
+  if out="$(linux_runner_breaker_call check --golden "$GOLDEN" --floor-key "$floor_key" \
+    --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" 2>/dev/null)" &&
+    action="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["action"])' 2>/dev/null <<<"$out")"; then
+    case "$action" in
+      boot|probe) return 0;;
+      backoff) note "runner breaker is holding the Linux lane; no VM will boot"
+               return 75;;
+    esac
+  fi
+  note "ERROR runner breaker did not return a usable decision ($LINUX_RUNNER_BREAKER_DIR); holding the Linux lane"
+  return 75
+}
+# The breaker grants one lane a probe turn and holds every other lane back until
+# that lane reports a result. A lane that is granted the turn but then launches
+# no runner (no queued work, pool off, a failed pre-launch step) must hand it
+# back, or it refreshes the grant forever while the others back off.
+LINUX_RUNNER_LAUNCHED=0
+linux_runner_breaker_cancel(){ # $1=reason
+  [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
+  [ "${SMOKE:-0}" = 1 ] && return 0
+  [ "$LINUX_RUNNER_LAUNCHED" = 1 ] && return 0
+  linux_runner_breaker_call cancel \
+    --lane "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" \
+    --reason "$1" >/dev/null 2>&1 || true
+}
+linux_runner_retired_version(){ # $1=runner log: the version a trusted refusal names, or nothing
+  [ -f "$1" ] || return 0
+  PYTHONPATH="$TARTCI_ROOT/scripts" python3 - "$1" <<'PYTHON' 2>/dev/null || true
+import sys
+from runner_version import find_deprecated_before_job
+
+with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
+    version = find_deprecated_before_job(log)
+    if version:
+        print(version)
+PYTHON
+}
+linux_runner_listener_was_active(){ # $1=runner log: succeeds only on a line the listener itself wrote
+  [ -f "$1" ] || return 1
+  PYTHONPATH="$TARTCI_ROOT/scripts" python3 - "$1" <<'PYTHON' 2>/dev/null
+import sys
+from runner_version import listener_was_active
+
+with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
+    sys.exit(0 if listener_was_active(log) else 1)
+PYTHON
+}
+linux_runner_breaker_record_completion(){
+  # The runner wrapper can exit 0 after printing the refusal. Only the part of
+  # the log before the listener took a job is trusted: job output follows it.
+  local version
+  version="$(linux_runner_retired_version "$2")"
+  if [ -z "$version" ] && ! linux_runner_listener_was_active "$2"; then
+    return 0
+  fi
+  linux_runner_breaker_record_outcome "$1" "$version" "$GOLDEN"
+}
+linux_runner_breaker_record_outcome(){
+  local vm="$1" version="${2:-}" key="${3:-$GOLDEN}" outcome=runner_not_deprecated out tripped name detail
+  local lane="${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}"
+  if [ -n "$version" ]; then
+    outcome=runner_version_deprecated
+    if [ "$key" = "$GOLDEN" ]; then
+      note "[$vm] runner_version_deprecated: GitHub retired v$version in $GOLDEN; update it (tartci doctor runner-age)"
+    else
+      note "[$vm] runner_below_floor: $GOLDEN carries v$version, below ${TARTCI_LINUX_MIN_RUNNER_VERSION:-the lane floor}. See golden-checks.log and the Linux breaker inventory in docs/runbook.md"
+    fi
+  fi
+  [ "${TARTCI_RUNNER_BREAKER:-1}" = 1 ] || return 0
+  [ "${SMOKE:-0}" = 1 ] && return 0
+  # Neither retirement evidence nor streak resets may come from an unverified peer.
+  if [ "${CURRENT_GUEST_AUTHENTICATED:-0}" != 1 ]; then
+    if [ -n "$version" ]; then
+      note "INCIDENT runner_retirement_unauthenticated golden=$key version=$version; current attempt fails, persistent breaker unchanged"
+      tartci_record_incident runner_retirement_unauthenticated "golden=$key version=$version"
+    fi
+    return 0
+  fi
+  out="$(linux_runner_breaker_call record --outcome "$outcome" --lane "$lane" \
+    --vm "$vm" --golden "$key" --version "$version" 2>/dev/null)" || {
+    note "ERROR [$vm] runner breaker could not record $outcome ($LINUX_RUNNER_BREAKER_DIR); it cannot accumulate retirements until it is writable"
+    tartci_record_incident runner_breaker_unwritable "golden=$key outcome=$outcome"
+    return 0
+  }
+  [ "$outcome" = runner_version_deprecated ] || return 0
+  while IFS=$'\t' read -r name detail; do
+    [ -n "$name" ] && note "event=$name $detail"
+  done < <(printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    for name, detail in json.load(sys.stdin).get("events") or []:
+        print("%s\t%s" % (name, detail))
+except (TypeError, ValueError):
+    pass
+' 2>/dev/null)
+  tripped="$(printf '%s' "$out" | python3 -c \
+    'import json,sys; print(json.load(sys.stdin).get("tripped",False))' 2>/dev/null || printf false)"
+  if [ "$tripped" = True ]; then
+    detail="golden=$key version=$version"
+    note "INCIDENT runner_version_deprecated $detail. Matching Linux boots are blocked."
+    tartci_record_incident runner_version_deprecated "$detail"
+    return 75
+  fi
+  return 0
+}
 
 # shellcheck source=providers/common/vm-lease.lib.sh
 source "$TARTCI_ROOT/providers/common/vm-lease.lib.sh"
@@ -160,12 +318,26 @@ isolated_pin_guest_host_key(){
 SMOKE=0
 
 discard_current_linux_vm(){
+  # Every exit and every per-VM cleanup, including a one-shot run_one that
+  # returns before launching, hands back an unused probe turn.
+  linux_runner_breaker_cancel pre_launch
   tartci_pool_lock_release
   [ "$CURRENT_CLEANED_UP" = 0 ] || return 0
   CURRENT_CLEANED_UP=1
   if [ -n "$CURRENT_RUNNER_PID" ]; then
     kill -9 "$CURRENT_RUNNER_PID" 2>/dev/null || true
     wait "$CURRENT_RUNNER_PID" 2>/dev/null || true
+  fi
+  if [ -n "$CURRENT_LOG_WRITER_PID" ]; then
+    exec 8>&-
+    if [ "$CURRENT_LOG_WRITER_CONNECTED" = 0 ]; then
+      kill "$CURRENT_LOG_WRITER_PID" 2>/dev/null || true
+    fi
+    wait "$CURRENT_LOG_WRITER_PID" 2>/dev/null || true
+    rm -f "$CURRENT_VM_LOGDIR/runner-output.pipe"
+  fi
+  if [ -n "$CURRENT_VM_LOGDIR" ] && [ "$CURRENT_BREAKER_RECORDED" = 0 ]; then
+    linux_runner_breaker_record_completion "$CURRENT_VM" "$CURRENT_VM_LOGDIR/runner-output.log" || true
   fi
   if [ -n "$CURRENT_RPID" ]; then
     kill -9 "$CURRENT_RPID" 2>/dev/null || true
@@ -188,6 +360,11 @@ discard_current_linux_vm(){
   CURRENT_VM_OWNED=0
   CURRENT_RPID=""
   CURRENT_RUNNER_PID=""
+  CURRENT_VM_LOGDIR=""
+  CURRENT_LOG_WRITER_PID=""
+  CURRENT_LOG_WRITER_CONNECTED=0
+  CURRENT_BREAKER_RECORDED=0
+  CURRENT_GUEST_AUTHENTICATED=0
   CURRENT_STATE_DIR=""
   CURRENT_LEASE_ACTIVE=0
   CURRENT_JIT_REGISTERED=0
@@ -313,8 +490,11 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   local i="$1" vm="linux-ephr-$$-$1" jit="" lease_cores lease_mem lease_priority
   local build_parallel_effective
   local t_start t_booted t_runner_done t_done logdir run_status=0
-  local state_dir rpid="" ip=""
+  local state_dir rpid="" ip="" below_floor="" retired_version=""
+  CURRENT_GUEST_AUTHENTICATED=0
+  LINUX_RUNNER_LAUNCHED=0
   t_start="$(now_epoch)"
+  linux_runner_breaker_check || return 75
   if ! tartci_pool_lock_absent; then
     note "[$i] pool transition lock exists before VM allocation — deferring without boot"
     return 75
@@ -326,6 +506,11 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   logdir="$LOGROOT/$vm"
   tartci_prepare_and_check_disk_root_observed "$logdir" "" "" tart-linux \
     "${TARTCI_QUEUE_LANE_ID:-tart-linux}" "${TARTCI_RUNNER_NAME:-$vm}" || return $?
+  # A reused log directory must not carry a previous VM's refusal into this one.
+  if ! rm -f "$logdir/runner-output.log" "$logdir/runner-output.pipe"; then
+    note "ERROR [$i] stale listener log could not be cleared; refusing this attempt"
+    return 1
+  fi
   state_dir="$(tartci_provider_state_dir tart-linux)"
   write_state(){
     TARTCI_STATE_LABELS="$LABELS" \
@@ -369,6 +554,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     runtime_emit_complete fail boot_failed 1 "$vm" "$vm" "" "$logdir"
     return 1
   fi
+  CURRENT_VM_LOGDIR="$logdir"
   if ! tartci_set_tart_vm_size "$vm" "$lease_cores" "$lease_mem"; then
     note "[$i] failed to size $vm to lease cores=$lease_cores mem_mb=${lease_mem:-golden}"
     discard_current_linux_vm
@@ -417,9 +603,17 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   for _ in $(seq 1 90); do ssh -n ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" true 2>/dev/null && { sshok=1; break; }; sleep 2; done
   if [ "$sshok" != 1 ]; then
     note "[$i] no SSH on $vm after 180s — discarding (won't run a job on an unreachable VM)"
+    if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then
+      tartci_record_incident guest_identity_unverified "vm=$vm pinned SSH verification failed; no persistent retirement record"
+    fi
     discard_current_linux_vm
     runtime_emit_complete fail ssh_failed 1 "$vm" "$vm" "" "$logdir"
     return 1
+  fi
+  # Successful SSH with this boot's virtio pin proves identity. Non-isolated
+  # lanes retain their transport but cannot write persistent retirement state.
+  if [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" = 1 ]; then
+    CURRENT_GUEST_AUTHENTICATED=1
   fi
   t_booted="$(now_epoch)"
   if tartci_linux_guest_harden_enabled; then
@@ -458,11 +652,20 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
       >"$logdir/golden-checks.log" 2>&1; then
       note "[$i] golden checks failed — discarding VM before any runner is registered"
       prefix_guest_log "$logdir/golden-checks.log"
+      # A golden below the version floor is a retired runner too: no listener runs,
+      # so the breaker is fed from the structured check line, not a runner log.
+      below_floor="$(sed -n 's/^TARTCI_GOLDEN_CHECK RUNNER_BELOW_FLOOR version=\([0-9][0-9.]*\)$/\1/p' \
+        "$logdir/golden-checks.log" 2>/dev/null | head -n 1)"
+      if [ -n "$below_floor" ]; then
+        CURRENT_BREAKER_RECORDED=1
+        linux_runner_breaker_record_outcome "$vm" "$below_floor" "$(linux_runner_floor_key)" || true
+      fi
       discard_current_linux_vm
       runtime_emit_complete fail golden_check_failed 1 "$vm" "$vm" "" "$logdir"
       return 1
     fi
     prefix_guest_log "$logdir/golden-checks.log"
+    linux_runner_breaker_record_outcome "$vm" "" "$(linux_runner_floor_key)"
   fi
   if [ "$SMOKE" = 1 ]; then
     note "[$i] smoke: boot, hardening and golden checks passed; discarding VM without registering a runner"
@@ -542,6 +745,23 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   note "[$i] vm $vm up at $ip — launching JIT runner (assignment_timeout=${IDLE_TIMEOUT}s, build_parallel=${build_parallel_effective}, one job)"
   write_state idle-wait
 
+  local runner_log_target="$logdir/runner-output.log"
+  if [ -n "$MAX_LOG_BYTES" ]; then
+    runner_log_target="$logdir/runner-output.pipe"
+    if ! mkfifo "$runner_log_target"; then
+      discard_current_linux_vm
+      return 1
+    fi
+    tartci_linux_capped_writer "$logdir/runner-output.log" "$MAX_LOG_BYTES" <"$runner_log_target" &
+    CURRENT_LOG_WRITER_PID=$!
+  fi
+  # Keep the capped writer waitable so teardown can classify the complete log.
+  if ! exec 8>"$runner_log_target"; then
+    discard_current_linux_vm
+    return 1
+  fi
+  CURRENT_LOG_WRITER_CONNECTED=1
+
   # Write the JIT config and run the agent once. A JIT runner processes exactly
   # one job and deregisters. The host cache binding above is mandatory so a
   # mount regression cannot silently turn every ephemeral job cold.
@@ -562,12 +782,10 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
      printf 'TARTCI_DIAG cmake_build_parallel_level=%s\n' \"\$CMAKE_BUILD_PARALLEL_LEVEL\" && \
      umask 0022 && runner_umask=\"\$(umask)\" && printf 'TARTCI_DIAG runner_umask=%s\n' \"\$runner_umask\" && \
      [ \"\$runner_umask\" = 0022 ] && ./run.sh --jitconfig \"\$(cat ~/jit.cfg)\"" \
-    > >(if [ -n "$MAX_LOG_BYTES" ]; then
-          tartci_linux_capped_writer "$logdir/runner-output.log" "$MAX_LOG_BYTES"
-        else
-          cat >"$logdir/runner-output.log"
-        fi) 2>&1 &
+    >&8 2>&1 8>&- &
   CURRENT_RUNNER_PID=$!
+  LINUX_RUNNER_LAUNCHED=1
+  exec 8>&-
   if ! tartci_pool_lock_handoff_to_listener "$CURRENT_RUNNER_PID"; then
     note "[$i] listener exited before pool transition handoff"
     discard_current_linux_vm
@@ -597,11 +815,6 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   elif [ "$run_status" -ne 0 ]; then
     note "[$i] runner exited non-zero (job failure or no job) — VM discarded"
   fi
-  # Checked whatever the exit status: the runner's own wrapper can exit 0 after
-  # the listener reports that GitHub retired it.
-  if grep -q 'is deprecated and cannot receive messages' "$logdir/runner-output.log" 2>/dev/null; then
-    note "[$i] runner_version_deprecated: the golden's Actions runner agent is retired by GitHub; update it (tartci doctor runner-age)"
-  fi
   t_done="$(now_epoch)"
   {
     printf 'phase\tseconds\n'
@@ -611,7 +824,12 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     printf 'total\t%s\n' "$(elapsed "$t_start" "$t_done")"
   } >"$logdir/timing.tsv"
   note "[$i] timing: boot=$(elapsed "$t_start" "$t_booted")s runner=$(elapsed "$t_booted" "$t_runner_done")s total=$(elapsed "$t_start" "$t_done")s diagnostics=$logdir"
-  if [ "$run_status" -eq 124 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 0 ]; then
+  retired_version="$(linux_runner_retired_version "$logdir/runner-output.log")"
+  if [ -n "$retired_version" ]; then
+    # The wrapper can exit 0 after the refusal, but no job ran: report the failure.
+    runtime_emit_complete fail runner_nonzero 1 "$vm" "$vm" "$logdir/timing.tsv" "$logdir"
+    return 1
+  elif [ "$run_status" -eq 124 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 0 ]; then
     runtime_emit_complete fail idle_timeout "$run_status" "$vm" "$vm" "$logdir/timing.tsv" "$logdir"
   elif [ "$run_status" -eq 125 ] && [ "$TARTCI_RUNNER_WAS_ASSIGNED" = 1 ]; then
     runtime_emit_complete fail max_job_time "$run_status" "$vm" "$vm" "$logdir/timing.tsv" "$logdir"
@@ -667,8 +885,14 @@ if [ "$LOOP" = 1 ]; then
   blind=0
   BLIND_MAX="${TARTCI_SCAN_BLIND_MAX:-$(( (180 + POLL - 1) / POLL ))}"
   while true; do
+    if ! linux_runner_breaker_check; then
+      linux_heartbeat runner-version-deprecated || true
+      sleep "$POLL"
+      continue
+    fi
     if ! tartci_pool_admission_open; then
       note "pool $(tartci_pool_read_state) — no new Linux admission; waiting ${POLL}s"
+      linux_runner_breaker_cancel pool_off
       linux_heartbeat pool-off || true
       sleep "$POLL"
       continue
@@ -681,6 +905,7 @@ if [ "$LOOP" = 1 ]; then
         note "SCAN BLIND ~$((blind * POLL))s — self-restarting for fresh gh auth (launchd KeepAlive respawns)"
         exit 75
       fi
+      linux_runner_breaker_cancel scan_blind
       linux_heartbeat scan-blind || true
       sleep "$POLL"; continue
     fi
@@ -690,11 +915,11 @@ if [ "$LOOP" = 1 ]; then
     hh=0
     [ "${q:-0}" -gt 0 ] && hh="$(tartci_host_health_yield)"
     if [ "${q:-0}" -gt 0 ] && [ "${hh:-0}" -eq 0 ]; then
-      i=$((i+1)); note "[$i] queued=$q host_health_yield=$hh → booting ephemeral Linux VM"; run_one "$i" || { linux_heartbeat waiting-lease || true; sleep "$POLL"; }
+      i=$((i+1)); note "[$i] queued=$q host_health_yield=$hh → booting ephemeral Linux VM"; run_one "$i" || { linux_runner_breaker_cancel pre_launch; linux_heartbeat waiting-lease || true; sleep "$POLL"; }
     elif [ "${q:-0}" -gt 0 ]; then
-      note "host saturated (host_health_yield=1) — deferring boot ${POLL}s (queued=$q)"; linux_heartbeat waiting-lease || true; sleep "$POLL"
+      note "host saturated (host_health_yield=1) — deferring boot ${POLL}s (queued=$q)"; linux_runner_breaker_cancel host_saturated; linux_heartbeat waiting-lease || true; sleep "$POLL"
     else
-      note "waiting ${POLL}s (queued=$q — no '$WORKFLOW_NAME' work)"; linux_heartbeat waiting || true; sleep "$POLL"
+      note "waiting ${POLL}s (queued=$q — no '$WORKFLOW_NAME' work)"; linux_runner_breaker_cancel no_demand; linux_heartbeat waiting || true; sleep "$POLL"
     fi
   done
 else

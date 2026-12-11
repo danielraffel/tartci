@@ -445,7 +445,7 @@ host_non_gate_cores = 6
 # Above ci.yml's longest timeout-minutes (tests: 45), so GitHub's own timeout
 # fires first; this catches a PR that raised its own limit.
 max_job_seconds = 3600
-min_runner_version = "2.333.0"
+min_runner_version = "2.338.2"
 golden_checks = "fleet-ci"
 # A fleet-handbook `ci` job queued this long with nothing serving it alarms
 # (launchd watchdog, scripts/linux_lane_queue_alarm.py); behind running jobs,

@@ -33,9 +33,22 @@ class LagTests(unittest.TestCase):
 
 
 class LogTests(unittest.TestCase):
+    def test_retirement_points_at_the_shared_pin(self):
+        verdict, text = rv.evaluate("2.336.0", "2.338.2", [{"version": "2.336.0", "log": "x.log"}])
+        self.assertEqual(verdict, "problem")
+        self.assertIn("providers/common/actions-runner-pin.lib.sh", text)
+        self.assertNotIn("providers/tart-macos/runner.sh", text)
+
     def test_find_deprecated(self):
         self.assertEqual(rv.find_deprecated("x\n" + MSG + "\n"), "2.336.0")
         self.assertIsNone(rv.find_deprecated("Listening for Jobs"))
+
+    def test_listener_was_active_needs_the_listeners_own_line(self):
+        for ok in ("Listening for Jobs\n", "2026-12-08 12:00:00Z: Listening for Jobs\n",
+                   "x\n2026-12-08 Running job: build\n"):
+            self.assertTrue(rv.listener_was_active(ok.splitlines()), ok)
+        for bad in ("echo Listening for Jobs\n", "log: Running job: x\n", "", "ordinary failure\n"):
+            self.assertFalse(rv.listener_was_active(bad.splitlines()), bad)
 
     def test_scan_only_matches_pinned(self):
         with tempfile.TemporaryDirectory() as d:
