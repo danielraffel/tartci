@@ -312,6 +312,26 @@ class TripTests(BreakerTestCase):
                 self.assertEqual(rb.human(value), "runner breaker: closed")
                 self.assertEqual(path.read_text(), raw)
 
+    def test_status_reads_nonfinite_timestamps_as_closed_and_leaves_the_file(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for raw in ('{"state":"open","streak":[],"opened_at":NaN}',
+                    '{"state":"open","streak":[],"next_probe_at":Infinity}',
+                    '{"state":"open","streak":[],"opened_at":-Infinity}',
+                    '{"state":"open","streak":[],"next_probe_at":1e999}',
+                    '{"state":"probing","streak":[],"probe":{"granted_at":NaN}}',
+                    '{"state":"open","streak":[],"opened_at":1' + "0" * 400 + '}'):
+            with self.subTest(raw=raw):
+                path.write_text(raw)
+                for argv in (["status"], ["status", "--json"]):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(rb.main(argv), 0)
+                    self.assertIn("closed", out.getvalue())
+                self.assertEqual(rb.status()["state"], "closed")
+                self.assertEqual(rb.validate(), 2)
+                self.assertEqual(path.read_text(), raw)
+
     def test_open_state_with_a_nonnumeric_timestamp_refuses_keyed_admission(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()

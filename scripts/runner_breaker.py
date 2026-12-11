@@ -75,6 +75,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import pathlib
 import sys
@@ -171,6 +172,16 @@ def _no_duplicate_members(pairs: List[Any]) -> Dict[str, Any]:
     return result
 
 
+def _finite_number(value: Any) -> bool:
+    """A real, finite JSON number: not a bool, NaN, an infinity or an int too big for a float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def state_problems(value: Any) -> List[str]:
     """Why a decoded state file is not a shape every reader and writer accepts."""
     if not isinstance(value, dict):
@@ -190,15 +201,15 @@ def state_problems(value: Any) -> List[str]:
         problems.append("failed_probes is not an integer")
     for name in ("opened_at", "next_probe_at"):
         stamp = value.get(name)
-        if stamp is not None and (isinstance(stamp, bool) or not isinstance(stamp, (int, float))):
-            problems.append(f"{name} is not a number")
+        if stamp is not None and not _finite_number(stamp):
+            problems.append(f"{name} is not a finite number")
     probe = value.get("probe")
     if probe is not None and not isinstance(probe, dict):
         problems.append("probe is not an object")
     elif isinstance(probe, dict) and "granted_at" in probe:
         granted = probe["granted_at"]
-        if isinstance(granted, bool) or not isinstance(granted, (int, float)):
-            problems.append("probe.granted_at is not a number")
+        if not _finite_number(granted):
+            problems.append("probe.granted_at is not a finite number")
     rows = value.get("deprecated_streak")
     if isinstance(rows, list) and any(not isinstance(row, dict) for row in rows):
         problems.append("deprecated_streak has a row that is not an object")
