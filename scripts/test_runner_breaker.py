@@ -11,6 +11,8 @@ cover the breaker (scripts/runner_breaker.py), its shell side
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -284,6 +286,30 @@ class TripTests(BreakerTestCase):
                 self.assertEqual(rb.blocked("g"), 2)
                 with self.assertRaises(ValueError):
                     rb.check("a", golden="g")
+                self.assertEqual(path.read_text(), raw)
+
+    def test_status_reads_malformed_nested_state_as_closed_with_no_blocks(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        for extra in ({"deprecated_blocks": {"other": "2.336.0"}}, {"deprecated_blocks": {"o": None}},
+                      {"deprecated_blocks": []}, {"evidence": ["vm-a"]}, {"evidence": 3},
+                      {"deprecated_streak": ["x"]}, {"trips": 3},
+                      {"state": "open", "opened_at": "soon"},
+                      {"state": "open", "next_probe_at": []},
+                      {"state": "probing", "probe": ["lane"]},
+                      {"state": "probing", "failed_probes": "2"}):
+            raw = json.dumps({"state": "closed", "streak": [], **extra})
+            with self.subTest(extra=extra):
+                path.write_text(raw)
+                for argv in (["status"], ["status", "--json"]):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(rb.main(argv), 0)
+                    self.assertIn("closed", out.getvalue())
+                value = rb.status()
+                self.assertEqual(value["state"], "closed")
+                self.assertEqual(value["deprecated_blocks"], {})
+                self.assertEqual(rb.human(value), "runner breaker: closed")
                 self.assertEqual(path.read_text(), raw)
 
     def test_open_state_with_a_nonnumeric_timestamp_refuses_keyed_admission(self) -> None:

@@ -603,6 +603,11 @@ def status() -> Dict[str, Any]:
     if not enabled():
         return {"enabled": False, "state": "closed"}
     state = read_state()
+    if state_problems(state):
+        # The documented lenient view: state the strict decoder rejects reads as
+        # closed with no blocks, never as a crash on a malformed nested member.
+        # `validate` and keyed admission still refuse the file.
+        state = closed_state()
     now = time.time()
     out: Dict[str, Any] = {
         "enabled": True,
