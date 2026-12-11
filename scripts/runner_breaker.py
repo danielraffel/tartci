@@ -182,6 +182,17 @@ def _finite_number(value: Any) -> bool:
         return False
 
 
+def _timestamp(value: Any) -> bool:
+    """A finite number that iso() can render (time.gmtime rejects e.g. 1e20)."""
+    if not _finite_number(value):
+        return False
+    try:
+        time.gmtime(float(value))
+    except (OverflowError, OSError, ValueError):
+        return False
+    return True
+
+
 def state_problems(value: Any) -> List[str]:
     """Why a decoded state file is not a shape every reader and writer accepts."""
     if not isinstance(value, dict):
@@ -201,15 +212,15 @@ def state_problems(value: Any) -> List[str]:
         problems.append("failed_probes is not an integer")
     for name in ("opened_at", "next_probe_at"):
         stamp = value.get(name)
-        if stamp is not None and not _finite_number(stamp):
-            problems.append(f"{name} is not a finite number")
+        if stamp is not None and not _timestamp(stamp):
+            problems.append(f"{name} is not a finite, representable timestamp")
     probe = value.get("probe")
     if probe is not None and not isinstance(probe, dict):
         problems.append("probe is not an object")
     elif isinstance(probe, dict) and "granted_at" in probe:
         granted = probe["granted_at"]
-        if not _finite_number(granted):
-            problems.append("probe.granted_at is not a finite number")
+        if not _timestamp(granted):
+            problems.append("probe.granted_at is not a finite, representable timestamp")
     rows = value.get("deprecated_streak")
     if isinstance(rows, list) and any(not isinstance(row, dict) for row in rows):
         problems.append("deprecated_streak has a row that is not an object")

@@ -320,7 +320,10 @@ class TripTests(BreakerTestCase):
                     '{"state":"open","streak":[],"opened_at":-Infinity}',
                     '{"state":"open","streak":[],"next_probe_at":1e999}',
                     '{"state":"probing","streak":[],"probe":{"granted_at":NaN}}',
-                    '{"state":"open","streak":[],"opened_at":1' + "0" * 400 + '}'):
+                    '{"state":"open","streak":[],"opened_at":1' + "0" * 400 + '}',
+                    '{"state":"open","streak":[],"opened_at":1e20}',
+                    '{"state":"open","streak":[],"next_probe_at":-1e20}',
+                    '{"state":"probing","streak":[],"probe":{"granted_at":1e20}}'):
             with self.subTest(raw=raw):
                 path.write_text(raw)
                 for argv in (["status"], ["status", "--json"]):
