@@ -169,12 +169,15 @@ class ProfileTests(unittest.TestCase):
         data = self.m.load(PROFILE)
         envs = [plistlib.loads(v)["EnvironmentVariables"]
                 for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
-        self.assertEqual([e.get("TARTCI_JIT_ATTEST_KEY") for e in envs],
-                         ["/Users/danielraffel/.config/tartci/jit-attest/fleet-handbook-ci"])
+        want = [l["jit_attest_key"] for l in data["linux_lane"]
+                if "jit_attest_key" in l]
+        self.assertEqual(len(want), 1)
+        self.assertTrue(want[0].endswith("/.config/tartci/jit-attest/fleet-handbook-ci"))
+        self.assertEqual([e.get("TARTCI_JIT_ATTEST_KEY") for e in envs], want)
 
     def test_a_key_outside_a_config_directory_is_refused(self) -> None:
-        for bad in ("/tmp/key", "/Users/danielraffel/.config/../key", 5,
-                    "/Users/danielraffel/.config/", "relative/.config/key"):
+        for bad in ("/tmp/key", "/Users/example/.config/../key", 5,
+                    "/Users/example/.config/", "relative/.config/key"):
             with self.subTest(key=bad):
                 data = copy.deepcopy(self.m.load(PROFILE))
                 data["linux_lane"][0]["jit_attest_key"] = bad
