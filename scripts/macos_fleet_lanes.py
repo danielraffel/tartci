@@ -1739,13 +1739,14 @@ def validate_linux_lanes(data: dict) -> None:
                 lane["runner_idle_timeout_seconds"], 60, 900):
             fail(f"linux_lane {lane_id}: runner_idle_timeout_seconds must be from 60 through 900")
         # The key that signs each minted runner's id (jit-attest.lib.sh). It
-        # lives under the host's ~/.config; the supervisor checks its mode.
+        # lives in a ~/.config directory; the supervisor checks its owner and mode.
         if "jit_attest_key" in lane:
             key = lane["jit_attest_key"]
-            prefix = f"{data['host']['home']}/.config/"
-            if (not isinstance(key, str) or not key.startswith(prefix)
-                    or ".." in key.split("/") or len(key) <= len(prefix)):
-                fail(f"linux_lane {lane_id}: jit_attest_key must be a path under {prefix}")
+            parts = key.split("/") if isinstance(key, str) else []
+            if (not isinstance(key, str) or not key.startswith("/") or "/.config/" not in key
+                    or ".." in parts or not parts[-1]):
+                fail(f"linux_lane {lane_id}: jit_attest_key must be an absolute path "
+                     "to a file in a ~/.config directory")
 
 
 def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,

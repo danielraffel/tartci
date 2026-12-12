@@ -22,6 +22,7 @@
 # Guest files: /etc/tartci/jit-attestation and /etc/tartci/jit-attestation.sig.
 
 TARTCI_JIT_ATTEST_NAMESPACE="tartci-jit-attest-v1"
+# shellcheck disable=SC2034 # read by runner.sh
 TARTCI_JIT_ATTEST_GUEST_DIR="/etc/tartci"
 
 tartci_jit_attest_enabled(){ [ -n "${TARTCI_JIT_ATTEST_KEY:-}" ]; }

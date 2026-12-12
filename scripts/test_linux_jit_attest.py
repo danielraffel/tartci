@@ -172,9 +172,9 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual([e.get("TARTCI_JIT_ATTEST_KEY") for e in envs],
                          ["/Users/danielraffel/.config/tartci/jit-attest/fleet-handbook-ci"])
 
-    def test_a_key_outside_the_hosts_config_is_refused(self) -> None:
+    def test_a_key_outside_a_config_directory_is_refused(self) -> None:
         for bad in ("/tmp/key", "/Users/danielraffel/.config/../key", 5,
-                    "/Users/danielraffel/.config/"):
+                    "/Users/danielraffel/.config/", "relative/.config/key"):
             with self.subTest(key=bad):
                 data = copy.deepcopy(self.m.load(PROFILE))
                 data["linux_lane"][0]["jit_attest_key"] = bad

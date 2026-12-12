@@ -9,6 +9,7 @@
 # refused before a job lands on it instead of failing the job:
 #
 #   * jq, gh, git, bash, sudo without a password, and usermod;
+#   * curl and ssh-keygen, which a job's JIT attestation preflight runs;
 #   * a python3 of 3.11 or newer (tomllib), for jobs that run the image's own
 #     interpreter;
 #   * Ubuntu 24.04 on aarch64. Python 3.9 and 3.11 come from setup-python at
@@ -57,7 +58,7 @@ version_at_least() {
   }'
 }
 
-for tool in jq gh git bash usermod; do
+for tool in jq gh git bash usermod curl ssh-keygen; do
   if command -v "$tool" >/dev/null 2>&1; then ok "$tool $(command -v "$tool")"; else bad "$tool not installed"; fi
 done
 if sudo -n true 2>/dev/null; then ok "passwordless sudo"; else bad "sudo needs a password"; fi
