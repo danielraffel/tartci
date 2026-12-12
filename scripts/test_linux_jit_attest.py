@@ -113,6 +113,27 @@ class KeyCheckTests(unittest.TestCase):
         self.key.chmod(0o600)
         self.assertEqual(self.problem(str(self.key)).returncode, 0)
 
+    def gnu_stat_path(self) -> str:
+        # GNU stat: `-f` is filesystem status (exits 0, prints unrelated text), `-c` is the format flag.
+        shim = self.tmp / "bin"
+        shim.mkdir()
+        real = shutil.which("stat")
+        (shim / "stat").write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "-f" ]; then echo "  File: \\"$3\\"  ID: 0 Namelen: 255"; exit 0; fi\n'
+            'if [ "$1" = "-c" ]; then\n'
+            f'  case "$2" in %a) exec {real} -f %Lp "$3";; %u) exec {real} -f %u "$3";; esac\n'
+            'fi\nexit 1\n')
+        (shim / "stat").chmod(0o755)
+        return f"{shim}:{os.environ['PATH']}"
+
+    def test_gnu_stat_semantics_are_handled(self) -> None:
+        env = {"TARTCI_JIT_ATTEST_KEY": str(self.key), "PATH": self.gnu_stat_path()}
+        self.key.chmod(0o600)
+        self.assertEqual(lib("tartci_jit_attest_key_problem", env).returncode, 0)
+        self.key.chmod(0o644)
+        self.assertNotEqual(lib("tartci_jit_attest_key_problem", env).returncode, 0)
+
     def test_each_weak_key_is_refused(self) -> None:
         self.key.chmod(0o644)
         self.assertNotEqual(self.problem(str(self.key)).returncode, 0)

@@ -35,9 +35,10 @@ tartci_jit_attest_key_problem(){
   if [ -L "$key" ] || [ ! -f "$key" ]; then
     echo "TARTCI_JIT_ATTEST_KEY is not a regular file: $key"; return 1
   fi
-  mode="$(stat -f '%Lp' "$key" 2>/dev/null || stat -c '%a' "$key" 2>/dev/null || true)"
+  # GNU stat first: on Linux `stat -f` is filesystem status and exits 0 with unrelated text; BSD stat rejects -c.
+  mode="$(stat -c '%a' "$key" 2>/dev/null || stat -f '%Lp' "$key" 2>/dev/null || true)"
   case "$mode" in 600|400) ;; *) echo "TARTCI_JIT_ATTEST_KEY must be mode 0600 or 0400 (is ${mode:-unknown})"; return 1;; esac
-  owner="$(stat -f '%u' "$key" 2>/dev/null || stat -c '%u' "$key" 2>/dev/null || true)"
+  owner="$(stat -c '%u' "$key" 2>/dev/null || stat -f '%u' "$key" 2>/dev/null || true)"
   [ "$owner" = "$(id -u)" ] || { echo "TARTCI_JIT_ATTEST_KEY is not owned by this user"; return 1; }
   case "${TARTCI_JIT_ATTEST_GRACE_SECS:-900}" in
     ''|*[!0-9]*) echo "TARTCI_JIT_ATTEST_GRACE_SECS must be a whole number of seconds"; return 1;;
