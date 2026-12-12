@@ -122,7 +122,8 @@ class KeyCheckTests(unittest.TestCase):
             '#!/bin/sh\n'
             'if [ "$1" = "-f" ]; then echo "  File: \\"$3\\"  ID: 0 Namelen: 255"; exit 0; fi\n'
             'if [ "$1" = "-c" ]; then\n'
-            f'  case "$2" in %a) exec {real} -f %Lp "$3";; %u) exec {real} -f %u "$3";; esac\n'
+            f'  {real} -c "$2" "$3" 2>/dev/null && exit 0\n'  # the real stat is GNU on Linux hosts
+            f'  case "$2" in %a) exec {real} -f %Lp "$3";; %u) exec {real} -f %u "$3";; esac\n'  # BSD on macOS
             'fi\nexit 1\n')
         (shim / "stat").chmod(0o755)
         return f"{shim}:{os.environ['PATH']}"
