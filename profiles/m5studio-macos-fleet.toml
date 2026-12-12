@@ -418,7 +418,7 @@ runner_group_id = 8
 # checks, a capped job log, a maximum job time, a non-gate lease. Never a macOS
 # slot and never gate cores.
 # Only `ci` lands here: the exact label below is requested by fleet-handbook's
-# ci.yml and by nothing else. review-verdict stays GitHub-hosted.
+# ci.yml and by nothing else. Review verdict has its own lane below.
 # One supervisor for the first week (agent builds share this host's 6 non-gate
 # cores from 2026-12-01); a second slot only after the stop rule holds.
 # Enabled after the tartci#1438 owner steps for the root-owned setuid Softnet
@@ -455,6 +455,35 @@ runner_idle_timeout_seconds = 300
 # Signs each minted runner's GitHub id into the guest; fleet-handbook's ci.yml
 # refuses to check out on a runner without a valid statement (jit-attest.lib.sh).
 # 0600 ssh ed25519 key, never committed; its public half is in ci.yml.
+jit_attest_key = "/Users/danielraffel/.config/tartci/jit-attest/fleet-handbook-ci"
+
+# fleet-handbook `Review verdict` (review-verdict.yml), which posts the required
+# `review-verdict` status with a write token. It runs from the base branch on
+# pull_request_target, issue_comment and workflow_run, so it never shares the
+# ci lane, whose jobs run pull request code. Same isolation and golden as the
+# ci lane; one 1-core VM per job; jobs take about a minute (the workflow's
+# timeout is 5 min, so the 600 s floor here is the backstop). It signs with
+# the ci lane's key: the statement names this lane's labels, and the workflow
+# requires them, so a ci VM's statement does not pass here. Review verdict
+# trigger takes no runner (its job is skipped).
+# Rollback: revert fleet-handbook's review-verdict.yml change FIRST, then
+# enabled = false.
+[[linux_lane]]
+id = "fleet-handbook-verdict"
+enabled = true
+repo = "danielraffel/fleet-handbook"
+workflow = "Review verdict"
+labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-verdict"]
+golden = "fleet-handbook-linux-build"
+runner_group_id = 1
+vm_cores = 1
+supervisors = 1
+host_non_gate_cores = 6
+max_job_seconds = 600
+min_runner_version = "2.339.0"
+golden_checks = "fleet-ci"
+queued_alarm_seconds = 900
+runner_idle_timeout_seconds = 300
 jit_attest_key = "/Users/danielraffel/.config/tartci/jit-attest/fleet-handbook-ci"
 
 # The support LaunchAgents this host carries (scripts/support_agents.py).

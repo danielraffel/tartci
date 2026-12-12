@@ -1312,7 +1312,9 @@ class MacosFleetLaneTests(unittest.TestCase):
                     self.assertEqual(
                         sorted(path.name for path in Path(td).glob("*.tart-runner-linux-fleet.*.plist")),
                         (["com.danielraffel.tartci.tart-runner-linux-fleet."
-                          "m5studio.fleet-handbook-ci.plist"]
+                          "m5studio.fleet-handbook-ci.plist",
+                          "com.danielraffel.tartci.tart-runner-linux-fleet."
+                          "m5studio.fleet-handbook-verdict.plist"]
                          if host_id == "m5studio" else []),
                     )
                     receipt_dirs = {

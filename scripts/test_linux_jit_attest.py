@@ -169,8 +169,10 @@ class ProfileTests(unittest.TestCase):
         data = self.m.load(PROFILE)
         envs = [plistlib.loads(v)["EnvironmentVariables"]
                 for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
+        # Both fleet-handbook lanes sign with one key; each statement names its
+        # own lane's labels, which the workflows require.
         self.assertEqual([e.get("TARTCI_JIT_ATTEST_KEY") for e in envs],
-                         ["/Users/danielraffel/.config/tartci/jit-attest/fleet-handbook-ci"])
+                         ["/Users/danielraffel/.config/tartci/jit-attest/fleet-handbook-ci"] * 2)
 
     def test_a_key_outside_a_config_directory_is_refused(self) -> None:
         for bad in ("/tmp/key", "/Users/danielraffel/.config/../key", 5,
@@ -183,7 +185,8 @@ class ProfileTests(unittest.TestCase):
 
     def test_the_key_is_optional(self) -> None:
         data = copy.deepcopy(self.m.load(PROFILE))
-        data["linux_lane"][0].pop("jit_attest_key")
+        for lane in data["linux_lane"]:
+            lane.pop("jit_attest_key")
         self.m.validate_linux_lanes(data)
         envs = [plistlib.loads(v)["EnvironmentVariables"]
                 for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]

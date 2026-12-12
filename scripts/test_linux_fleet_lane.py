@@ -32,6 +32,7 @@ HARDEN = ROOT / "providers/tart-linux/guest-harden.sh"
 CHECKS = ROOT / "providers/tart-linux/golden-checks.sh"
 PROFILE = ROOT / "profiles/m5studio-macos-fleet.toml"
 LANE_LABELS = "self-hosted,Linux,ARM64,fleet-handbook-ci"
+VERDICT_LABELS = "self-hosted,Linux,ARM64,fleet-handbook-verdict"
 STRICT_ENV = {
     "TARTCI_LINUX_ISOLATED_LANE": "1",
     "TARTCI_LINUX_HOST_CACHE": "0",
@@ -668,14 +669,41 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(lane["labels"], LANE_LABELS.split(","))
         self.assertTrue(lane["enabled"])
         self.assertEqual(
-            [name for name in self.m.rendered_plists(data) if "linux-fleet" in name],
-            ["com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.plist"])
+            sorted(name for name in self.m.rendered_plists(data) if "linux-fleet" in name),
+            ["com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.plist",
+             "com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-verdict.plist"])
+
+    def test_m5studio_verdict_lane_serves_only_review_verdict(self) -> None:
+        data = self.data()
+        lane = data["linux_lane"][1]
+        self.assertEqual(lane["id"], "fleet-handbook-verdict")
+        self.assertEqual(lane["workflow"], "Review verdict")
+        self.assertEqual(lane["labels"], VERDICT_LABELS.split(","))
+        self.assertEqual((lane["vm_cores"], lane["supervisors"]), (1, 1))
+        self.assertLessEqual(lane["max_job_seconds"], 600)
+        env = plistlib.loads(self.m.rendered_plists(data)[
+            "com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-verdict.plist"
+        ])["EnvironmentVariables"]
+        for key, expected in STRICT_ENV.items():
+            if key not in ("TARTCI_LINUX_MIN_RUNNER_VERSION", "TARTCI_LINUX_MAX_JOB_SECS"):
+                self.assertEqual(env[key], expected, key)
+        self.assertEqual(env["TARTCI_LINUX_MIN_RUNNER_VERSION"], "2.339.0")
+        self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_NAME"], "Review verdict")
+        self.assertEqual(env["TARTCI_RUNNER_LABELS"], VERDICT_LABELS)
+        self.assertEqual(env["TARTCI_LINUX_VM_CORES"], "1")
+        self.assertEqual(env["TARTCI_LINUX_MAX_JOB_SECS"], "600")
+        self.assertTrue(env["TARTCI_JIT_ATTEST_KEY"].startswith("/Users/danielraffel/.config/"))
+        # The ci lane runs pull request code; the verdict lane must not share its label.
+        data = copy.deepcopy(data)
+        data["linux_lane"][1]["labels"] = LANE_LABELS.split(",")
+        with self.assertRaises(ValueError):
+            self.check(data)
 
     def test_enabled_lane_renders_the_isolation_contract(self) -> None:
         data = self.data()
         data["linux_lane"][0]["enabled"] = True
         plists = {k: plistlib.loads(v) for k, v in self.m.rendered_plists(data).items()
-                  if "linux-fleet" in k}
+                  if "linux-fleet" in k and "fleet-handbook-ci" in k}
         self.assertEqual(len(plists), 1)
         for value in plists.values():
             env = value["EnvironmentVariables"]
@@ -700,7 +728,8 @@ class ProfileTests(unittest.TestCase):
             if setting is not None:
                 data["host"]["runner_breaker"] = setting
             envs = [plistlib.loads(v)["EnvironmentVariables"]
-                    for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
+                    for k, v in self.m.rendered_plists(data).items()
+                    if "linux-fleet" in k and "fleet-handbook-ci" in k]
             self.assertEqual(len(envs), 1)
             self.assertEqual(envs[0].get("TARTCI_RUNNER_BREAKER"), expected)
 
@@ -842,7 +871,8 @@ class QueueAlarmTests(unittest.TestCase):
             self.skipTest("3.11-only: the alarm reads profiles with tomllib")
         lanes = self.alarm_mod.declared_lanes([PROFILE])
         self.assertEqual([(lane["host"], lane["id"], lane["enabled"]) for lane in lanes],
-                         [("m5studio", "fleet-handbook-ci", True)])
+                         [("m5studio", "fleet-handbook-ci", True),
+                          ("m5studio", "fleet-handbook-verdict", True)])
 
 
 if __name__ == "__main__":
