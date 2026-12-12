@@ -255,6 +255,8 @@ source "$TARTCI_ROOT/providers/common/admission-clean.lib.sh"
 source "$TARTCI_ROOT/providers/common/runner-assignment.lib.sh"
 # shellcheck source=providers/tart-linux/lane-isolation.lib.sh
 source "$TARTCI_ROOT/providers/tart-linux/lane-isolation.lib.sh"
+# shellcheck source=providers/tart-linux/jit-attest.lib.sh
+source "$TARTCI_ROOT/providers/tart-linux/jit-attest.lib.sh"
 
 # Keep the supervisor's lane heartbeat separate from per-VM state. A Linux
 # lane can spend its entire wait loop before a VM exists, so readiness needs a
@@ -487,7 +489,7 @@ queued_work(){
 }
 
 run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
-  local i="$1" vm="linux-ephr-$$-$1" jit="" lease_cores lease_mem lease_priority
+  local i="$1" vm="linux-ephr-$$-$1" jit="" jit_runner_id="" lease_cores lease_mem lease_priority
   local build_parallel_effective
   local t_start t_booted t_runner_done t_done logdir run_status=0
   local state_dir rpid="" ip="" below_floor="" retired_version=""
@@ -728,19 +730,42 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   # creates the registration but the response is lost, teardown still queries
   # and removes this exact non-busy name.
   CURRENT_JIT_REGISTERED=1
+  # One line: the GitHub runner id, a space, the JIT config (never logged).
   jit="$("$GH_CLI" api -X POST "repos/$REPO/actions/runners/generate-jitconfig" \
         -f "name=$vm" -F "runner_group_id=$RUNNER_GROUP_ID" ${label_args[@]+"${label_args[@]}"} \
-        --jq '.encoded_jit_config')" || {
+        --jq '"\(.runner.id) \(.encoded_jit_config)"')" || {
     tartci_pool_lock_release
     note "[$i] JIT config mint failed — discarding VM"
     discard_current_linux_vm
     return 1
   }
-  if [ -z "$jit" ]; then
+  jit_runner_id="${jit%% *}"
+  jit="${jit#* }"
+  if [ -z "$jit" ] || [ "$jit" = null ]; then
     tartci_pool_lock_release
     note "[$i] empty JIT config — discarding VM"
     discard_current_linux_vm
     return 1
+  fi
+  if tartci_jit_attest_enabled; then
+    # Sign this runner's GitHub id for the job's preflight (jit-attest.lib.sh),
+    # only now that the guest passed its isolation checks. Fail closed: a lane
+    # that attests never launches a runner without one.
+    if ! tartci_jit_attest_sign "$logdir" "$REPO" "${TARTCI_QUEUE_LANE_ID:-tart-linux}" \
+        "$jit_runner_id" "$vm" "$LABELS" "$GOLDEN" "$IDLE_TIMEOUT" \
+      || ! ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
+        "sudo -n install -d -m 0755 -o root -g root $TARTCI_JIT_ATTEST_GUEST_DIR && cat > /tmp/tartci-attest.\$\$ && sudo -n install -m 0644 -o root -g root /tmp/tartci-attest.\$\$ $TARTCI_JIT_ATTEST_GUEST_DIR/jit-attestation && rm -f /tmp/tartci-attest.\$\$" \
+        <"$logdir/jit-attestation" >>"$logdir/jit-attest.log" 2>&1 \
+      || ! ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
+        "cat > /tmp/tartci-attest.\$\$ && sudo -n install -m 0644 -o root -g root /tmp/tartci-attest.\$\$ $TARTCI_JIT_ATTEST_GUEST_DIR/jit-attestation.sig && rm -f /tmp/tartci-attest.\$\$" \
+        <"$logdir/jit-attestation.sig" >>"$logdir/jit-attest.log" 2>&1; then
+      tartci_pool_lock_release
+      note "[$i] JIT attestation not signed or not delivered — discarding VM before the runner starts"
+      prefix_guest_log "$logdir/jit-attest.log"
+      discard_current_linux_vm
+      return 1
+    fi
+    note "[$i] JIT attestation signed for runner id $jit_runner_id ($vm)"
   fi
   note "[$i] vm $vm up at $ip — launching JIT runner (assignment_timeout=${IDLE_TIMEOUT}s, build_parallel=${build_parallel_effective}, one job)"
   write_state idle-wait
@@ -859,6 +884,10 @@ if ! lane_problems="$(tartci_linux_lane_config_problems "$LABELS" \
 fi
 if [ "$SMOKE" = 1 ] && [ "${TARTCI_LINUX_ISOLATED_LANE:-0}" != 1 ]; then
   die "--smoke proves an isolated lane's checks; it needs the lane's environment (TARTCI_LINUX_ISOLATED_LANE=1)"
+fi
+if tartci_jit_attest_enabled; then
+  attest_problem="$(tartci_jit_attest_key_problem)" \
+    || die "invalid JIT attestation configuration: $attest_problem"
 fi
 if tartci_linux_guest_softnet; then
   softnet_problem="$(tartci_linux_softnet_preflight)" \

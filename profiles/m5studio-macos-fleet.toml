@@ -452,6 +452,10 @@ golden_checks = "fleet-ci"
 # three times this.
 queued_alarm_seconds = 1800
 runner_idle_timeout_seconds = 300
+# Signs each minted runner's GitHub id into the guest; fleet-handbook's ci.yml
+# refuses to check out on a runner without a valid statement (jit-attest.lib.sh).
+# 0600 ssh ed25519 key, never committed; its public half is in ci.yml.
+jit_attest_key = "/Users/danielraffel/.config/tartci/jit-attest/fleet-handbook-ci"
 
 # The support LaunchAgents this host carries (scripts/support_agents.py).
 # Self-update renders and compares them after every update; with bootstrap =
