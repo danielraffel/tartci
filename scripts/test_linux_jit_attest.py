@@ -165,15 +165,16 @@ class ProfileTests(unittest.TestCase):
         import macos_fleet_lanes
         cls.m = macos_fleet_lanes
 
-    def test_fleet_handbook_lane_renders_its_attestation_key(self) -> None:
-        data = self.m.load(PROFILE)
+    def test_a_lane_renders_its_attestation_key(self) -> None:
+        # The profile does not enable the gate yet (rule first, data later), so
+        # the key is injected here rather than read from the profile.
+        key = "/Users/example/.config/tartci/jit-attest/fleet-handbook-ci"
+        data = copy.deepcopy(self.m.load(PROFILE))
+        data["linux_lane"][0]["jit_attest_key"] = key
+        self.m.validate_linux_lanes(data)
         envs = [plistlib.loads(v)["EnvironmentVariables"]
                 for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
-        want = [l["jit_attest_key"] for l in data["linux_lane"]
-                if "jit_attest_key" in l]
-        self.assertEqual(len(want), 1)
-        self.assertTrue(want[0].endswith("/.config/tartci/jit-attest/fleet-handbook-ci"))
-        self.assertEqual([e.get("TARTCI_JIT_ATTEST_KEY") for e in envs], want)
+        self.assertEqual([e.get("TARTCI_JIT_ATTEST_KEY") for e in envs], [key])
 
     def test_a_key_outside_a_config_directory_is_refused(self) -> None:
         for bad in ("/tmp/key", "/Users/example/.config/../key", 5,
@@ -186,7 +187,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_the_key_is_optional(self) -> None:
         data = copy.deepcopy(self.m.load(PROFILE))
-        data["linux_lane"][0].pop("jit_attest_key")
+        data["linux_lane"][0].pop("jit_attest_key", None)
         self.m.validate_linux_lanes(data)
         envs = [plistlib.loads(v)["EnvironmentVariables"]
                 for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
