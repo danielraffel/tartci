@@ -67,6 +67,12 @@ def _read_script(root: Path, ref: str) -> str:
     return path.read_text(errors="replace") if path.is_file() else ""
 
 
+def _forwarded(text: str) -> str:
+    """Shell segments that pass the caller's arguments on (`"$@"`)."""
+    segments = re.split(r"[;&|\n]+", text)
+    return "\n".join(seg for seg in segments if re.search(r"\$\{?[@*]|\[@\]", seg))
+
+
 def _argparse_subcommands(script: str) -> set[str]:
     """Subcommands an owned Python script registers with argparse."""
     values = set(re.findall(r"add_parser\(\s*[\"']([a-z][a-z0-9-]*)[\"']", script))
@@ -92,11 +98,11 @@ def _command_specs(root: Path, source: str) -> dict[str, tuple[set[str], set[str
         pending = [arm]
         own_function = f"cmd_{name.replace('-', '_')}"
         subcommands: set[str] = set()
-        queue = [own_function] + re.findall(r"\b(cmd_[a-z0-9_]+)\b", arm)
+        queue = [own_function] + re.findall(r"\b(cmd_[a-z0-9_]+)\b", _forwarded(arm))
         while queue or pending:
             if pending:
                 text = pending.pop()
-                for ref in re.findall(_SCRIPT_REF, text):
+                for ref in re.findall(_SCRIPT_REF, _forwarded(text)):
                     if ref not in seen_scripts:
                         seen_scripts.add(ref)
                         body = _read_script(root, ref)
@@ -110,7 +116,7 @@ def _command_specs(root: Path, source: str) -> dict[str, tuple[set[str], set[str
             body = functions[fn]
             texts.append(body)
             pending.append(body)
-            queue.extend(re.findall(r"\b([a-z_][a-z0-9_]*)\b", body))
+            queue.extend(re.findall(r"\b([a-z_][a-z0-9_]*)\b", _forwarded(body)))
             if fn == own_function:
                 for case in re.finditer(r"^\s*([^\n]+)\)\s", body, re.M):
                     for value in case.group(1).split("|"):

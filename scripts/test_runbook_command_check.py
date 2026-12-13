@@ -15,9 +15,13 @@ cmd_doctor() {
   case \"$1\" in
     fleet) : ;;
   esac
+  [ \"$2\" = --doc-only ]
 }
 cmd_one() { [ \"$1\" = --one-only ]; }
 echo --leaky-top-level
+cmd_setup() {
+  cmd_doctor
+}
 cmd_up() {
   case \"$1\" in
     warm) : ;;
@@ -27,6 +31,7 @@ cmd_up() {
 case \"${1:-help}\" in
   doctor) shift; cmd_doctor \"$@\" ;;
   one) shift; cmd_one \"$@\" ;;
+  setup) cmd_setup ;;
   up) shift; cmd_up \"$@\" ;;
   *) exit 2 ;;
 esac
@@ -73,17 +78,19 @@ tartci doctor --only-up
 tartci doctor warm
 tartci one --one-only
 tartci one --only-up
+tartci setup --doc-only
 tartci one --leaky-top-level
 tartci one warm
 ```
 """
         )
         messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(4, len(messages), messages)
+        self.assertEqual(5, len(messages), messages)
         self.assertIn("unknown tartci flag '--only-up' for 'doctor'", messages[0])
         self.assertIn("unknown tartci subcommand 'warm' for 'doctor'", messages[1])
         self.assertIn("unknown tartci flag '--only-up' for 'one'", messages[2])
-        self.assertIn("unknown tartci flag '--leaky-top-level' for 'one'", messages[3])
+        self.assertIn("unknown tartci flag '--doc-only' for 'setup'", messages[3])
+        self.assertIn("unknown tartci flag '--leaky-top-level' for 'one'", messages[4])
 
 
 if __name__ == "__main__":
