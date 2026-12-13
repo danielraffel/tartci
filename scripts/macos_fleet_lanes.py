@@ -130,6 +130,7 @@ LANE_KEYS = {
     "runner_group_id", "registration_scope", "min_queued_age_seconds", "replaces_launchd_labels",
     "jit_github_cli", "chrome_app_dir",
     "chrome_for_testing_dir", "chrome_for_testing_version", "chrome_for_testing_sha256", "assignment_mode", "cache_root",
+    "disk_probe_allow_volumes",
     "ccache_write_isolation",
     "runtime_measure", "runtime_gh_enrich", "runtime_tags",
     "assignment_omit_labels", "supervisors", "process_type",
@@ -690,6 +691,47 @@ def validate_lane_cache_roots(host: dict, lanes: list) -> None:
         owners[root.as_posix()] = owner
 
 
+def _declared_volume(path: str) -> str:
+    """Return a stable volume hint for profile paths, including absent paths."""
+    value = PurePosixPath(path)
+    if len(value.parts) >= 3 and value.parts[1] == "Volumes":
+        return "/" + "/".join(value.parts[1:3])
+    return "/"
+
+
+def _same_volume(left: str, right: str) -> bool:
+    """Compare real devices when paths exist, with a profile-safe fallback."""
+    try:
+        return os.stat(left).st_dev == os.stat(right).st_dev
+    except OSError:
+        return _declared_volume(left) == _declared_volume(right)
+
+
+def validate_disk_probe_volumes(host: dict, lanes: list) -> None:
+    """Require each lane's writable cache and VM store to share a volume."""
+    tart_home = host["tart_home"]
+    for lane in lanes:
+        if not isinstance(lane, dict):
+            continue
+        lane_id = lane.get("id", "")
+        cache = lane.get("cache_root", host["cache_root"])
+        allowed = lane.get("disk_probe_allow_volumes", [])
+        if not isinstance(allowed, list) or not all(
+            isinstance(item, str) and item == _declared_volume(item) for item in allowed
+        ):
+            fail(f"lane {lane_id}: disk_probe_allow_volumes must contain volume mount paths")
+        if _same_volume(cache, tart_home):
+            continue
+        cache_volume = _declared_volume(cache)
+        if cache_volume in allowed:
+            continue
+        fail(
+            f"lane {lane_id}: disk probe paths must share a volume with host.tart_home "
+            f"({tart_home}); cache_root {cache} is on {cache_volume}. "
+            "Add that volume to disk_probe_allow_volumes only when the lane is reviewed."
+        )
+
+
 def load(path: Path) -> dict:
     with path.open("rb") as handle:
         data = tomllib.load(handle)
@@ -1077,6 +1119,7 @@ def load(path: Path) -> dict:
                 f"{'' if slot == 1 else f'.slot{slot}'}"
             )
     validate_lane_cache_roots(host, lanes)
+    validate_disk_probe_volumes(host, lanes)
     validate_pr_head_yield(data, lanes)
     seen: set[str] = set()
     replaced: set[str] = set()
@@ -2923,6 +2966,28 @@ def disk_denial_during_streak(receipt_dir: str, runner: str,
     return str(receipt.get("reason") or "disk_denied")
 
 
+def disk_denial_details(receipt_dir: str, runner: str,
+                        blocked_at: dt.datetime) -> dict[str, str]:
+    """Return the latest denied probe identity for pool status attribution."""
+    if not receipt_dir or not runner:
+        return {}
+    try:
+        receipt = json.loads((Path(receipt_dir) / f"{runner}.disk-admission.json").read_text())
+        if not isinstance(receipt, dict):
+            return {}
+        observed = dt.datetime.fromisoformat(
+            str(receipt.get("observed_at", "")).replace("Z", "+00:00"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if (receipt.get("status") != "denied"
+            or observed.tzinfo is None or observed < blocked_at):
+        return {}
+    return {
+        key: str(receipt[key]) for key in ("probe_path", "volume_path", "volume_name")
+        if receipt.get(key)
+    }
+
+
 def host_off_problem(pool_state: str) -> dict | None:
     """`host_off_unexpected` when a failed self-update left this host OFF."""
     try:
@@ -3421,6 +3486,12 @@ def fleet_readiness(
                         str(matching_state.get("runner", "") or ""),
                         blocked_at,
                     )
+                    disk_details = disk_denial_details(
+                        (plist.get("EnvironmentVariables") or {}).get(
+                            "TARTCI_DISK_DENIAL_RECEIPT_DIR", ""),
+                        str(matching_state.get("runner", "") or ""),
+                        blocked_at,
+                    )
                     # A lane the DHCP breaker holds back while the host's VM
                     # admission refuses its verification probe for disk has
                     # no lease attempt of its own to read: the supervisor
@@ -3437,6 +3508,7 @@ def fleet_readiness(
                             ),
                             "cause": "disk",
                             "reason": disk_reason,
+                            **disk_details,
                         })
                         verified_running += 1
                         continue

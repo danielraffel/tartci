@@ -80,6 +80,8 @@ def _receipt(attempt: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
         "runner": args.runner,
         "lease_reason": reason,
         "probe_path": disk.get("reservation_path") or disk.get("probe_path") or attempt.get("disk_path"),
+        "volume_path": disk.get("volume_path"),
+        "volume_name": disk.get("volume_name"),
         "device_id": disk.get("device_id"),
         "free_bytes": disk.get("free_bytes"),
         "reserved_bytes": disk.get("reserved_bytes"),

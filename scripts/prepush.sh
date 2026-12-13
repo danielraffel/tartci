@@ -16,7 +16,7 @@
 #   python-39-tests under that 3.9, with it first on PATH as CI does: the 3.9
 #                   skip-allowlist test (test_system_python_tests_run, which
 #                   which pins which tests may skip without tomllib), the leak-needles
-#                   test, the public-path lint test, and only the unit-test
+#                   test, the public-path lint test, the CI parity test, and only the unit-test
 #                   modules that changed against origin/main plus those that
 #                   import a changed module (scripts/prepush_select.py)
 #   lint            those changed modules again under a Python 3.11+ found by
@@ -27,9 +27,8 @@
 # If the default python3 IS the 3.9, that "lint" run repeats the 3.9 run and a
 # warning says so.
 #
-# scripts/test_prepush_matches_ci.py fails when a command in the lint or
-# python-39-tests job is missing from the full run, or when the fast mode stops
-# covering a class of failure it exists to catch. Bash 3.2 safe.
+# scripts/test_prepush_matches_ci.py checks CI parity in full mode,
+# and the failure classes covered in fast mode. Bash 3.2 safe.
 set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -48,6 +47,15 @@ case "${1:-}" in
   *) echo "usage: scripts/prepush.sh [--full]" >&2; exit 2 ;;
 esac
 
+fail_stage() {
+  local job="$1" desc="$2" rerun="./scripts/prepush.sh"
+  if [ "$FULL" = 1 ]; then rerun="$rerun --full"; fi
+  printf '\033[31m✗ FAILED: CI job "%s" would be red (%s)\033[0m\n' "$job" "$desc" >&2
+  printf 'next_action: fix [%s] %s and rerun %s\n' \
+    "$job" "$desc" "$rerun" >&2
+  exit 1
+}
+
 stage() { # stage <ci-job> <description> <command...>
   local job="$1" desc="$2"; shift 2
   local start=$SECONDS
@@ -55,8 +63,7 @@ stage() { # stage <ci-job> <description> <command...>
   if "$@"; then
     printf '\033[32m✓ [%s] %s (%ss)\033[0m\n' "$job" "$desc" $((SECONDS - start))
   else
-    printf '\033[31m✗ FAILED: CI job "%s" would be red (%s)\033[0m\n' "$job" "$desc" >&2
-    exit 1
+    fail_stage "$job" "$desc"
   fi
 }
 
@@ -139,7 +146,8 @@ fast_unit_tests() {
     return 1
   }
   local mods=() chosen=()
-  mods+=(test_system_python_tests_run test_leak_needles test_public_path_lint)
+  mods+=(test_system_python_tests_run test_leak_needles test_public_path_lint
+         test_prepush_matches_ci)
   while IFS= read -r m; do
     [ -n "$m" ] && chosen+=("$m")
   done <<SELECTED_END
@@ -147,7 +155,7 @@ $selected
 SELECTED_END
   # De-duplicate, keeping order (bash 3.2: no associative arrays).
   local uniq=() seen=" "
-  for m in "${mods[@]}" ${chosen[@]+"${chosen[@]}"}; do  # bash32-lint: nonempty seeded with three fixed modules
+  for m in "${mods[@]}" ${chosen[@]+"${chosen[@]}"}; do  # bash32-lint: nonempty seeded with fixed modules
     case "$seen" in *" $m "*) continue ;; esac
     seen="$seen$m "; uniq+=("$m")
   done
@@ -247,8 +255,7 @@ while [ "$remaining" -gt 0 ]; do
       else
         grep -E '^(FAIL|ERROR):' "$logdir/$((i + 1)).log" >&2 || true
         tail -40 "$logdir/$((i + 1)).log" >&2
-        printf '\033[31m✗ FAILED: CI job "%s" would be red (%s)\033[0m\n' "${jobs_ci[$i]}" "${names[$i]}" >&2
-        exit 1
+        fail_stage "${jobs_ci[$i]}" "${names[$i]}"
       fi
     fi
   done
