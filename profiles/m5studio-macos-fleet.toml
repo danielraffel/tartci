@@ -142,6 +142,10 @@ gate_ccache_max_age_days = 3
 # re-render, restart the lanes at an idle boundary.
 # See docs/assignment-v2-rollout.md, "Slot priority".
 [leases]
+# A waiting VM runner ranks ahead of a new agent build when both need the
+# non-gate budget. This keeps required Linux fleet checks from losing the
+# admission race without changing the gate reserve or preempting a build.
+rank_vm_waiters = true
 slot_priority = "on"
 # Fair share between repositories (scripts/fair_share.py), extended from the m5
 # canary (#815). A VM lane with work it could not place for 30 min is admitted

@@ -322,6 +322,17 @@ class StatusOutputTests(unittest.TestCase):
         self.assertEqual(data["disk"]["roots"],
                          [str(pathlib.Path(tmp).resolve())])
 
+    def test_long_ci_runner_wait_prints_its_message(self):
+        message = "fleet-handbook-ci: waiting 45m, non_gate cap held by builds"
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"TARTCI_RECLAIM_ROOTS": tmp}), \
+                    mock.patch.object(status, "janitor_agent",
+                                      return_value={"installed": False,
+                                                    "loaded": None}):
+                _, text = self._quiet_main(
+                    [], {"ci_runner_waits": [{"message": message}]})
+        self.assertIn(message, text)
+
     def test_unknown_free_prints_unknown_never_ok(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"TARTCI_RECLAIM_ROOTS": tmp}), \

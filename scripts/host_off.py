@@ -234,7 +234,29 @@ def recover(sdir: Path, pool_file: Path, pool_on: Callable[[], tuple[int, str]],
     return {"attempted": True, "ok": ok, "reason": text[:200], "attempts": attempts}
 
 
+_WRITE_FLAGS = {"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"}
+
+
+def _is_write(args: list[str]) -> bool:
+    """True for any ghapp call that could change GitHub state: anything but a
+    plain `api` read, and any `api` call carrying a method or body flag."""
+    if not args or args[0] != "api":
+        return True
+    return any(a in _WRITE_FLAGS or a.startswith(("--method=", "--field=", "--raw-field="))
+               for a in args[1:])
+
+
+def _under_test() -> bool:
+    import sys  # noqa: PLC0415
+    return _scratch_home() or "unittest" in sys.modules or "pytest" in sys.modules
+
+
 def _ghapp(args: list[str], cwd: str | None) -> tuple[int, str]:
+    """The one door to GitHub for every alert module. A write is refused under a
+    test run or a scratch TARTCI_HOME, so a path a test forgot to stub can never
+    comment on or edit a real issue (tartci #5 collected several)."""
+    if _is_write(args) and _under_test():
+        return 1, "refused: GitHub writes from a test run never reach GitHub"
     try:
         proc = subprocess.run(["ghapp", *args], cwd=cwd, capture_output=True, text=True,
                               timeout=60, check=False)

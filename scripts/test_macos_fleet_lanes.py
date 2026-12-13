@@ -228,8 +228,9 @@ class MacosFleetLaneTests(unittest.TestCase):
         # m5 carries the table explicitly (baseline: off) so the canary flip is one line.
         self.assertIn(fleet.load(HOST_CONFIGS["m5"])["leases"]["rank_vm_waiters"], (True, False))
         for host, path in HOST_CONFIGS.items():
-            if host != "m5":
-                # Only slot_priority is shipped elsewhere; ranked waiters stay m5-only.
+            if host not in ("m5", "m5studio"):
+                # Only slot_priority is shipped elsewhere; ranked waiters stay
+                # on hosts that serve the VM fleet.
                 self.assertNotIn("rank_vm_waiters", fleet.load(path).get("leases", {}), host)
         body = HOST_CONFIGS["m5"].read_text()
         with tempfile.TemporaryDirectory() as td:
