@@ -154,10 +154,6 @@ class StrandedWorkTests(unittest.TestCase):
         return subprocess.run(["git", *args], check=True, text=True,
                               stdout=subprocess.PIPE).stdout
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_idle_is_measured_from_the_commits_own_utc_offset(self) -> None:
         # 25h old, written in a +14:00 offset: reading the wall-clock digits as
         # local time makes it look ~11h old on a UTC host, so the idle checkout
@@ -174,3 +170,7 @@ if __name__ == "__main__":
         result = sw.scan({"roots": [self.lanes], "lanes_roots": [self.lanes], "primary_repos": []},
                          pr_client=["fake"], runner=self.fake_prs(["feature/old"]))
         self.assertEqual(result["worktrees"][0]["classification"], "dirty-idle")
+
+
+if __name__ == "__main__":
+    unittest.main()
