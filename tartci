@@ -1713,11 +1713,18 @@ if fleet["managed"]:
             streak = lane.get("streak")
             extra = (f" cause=disk reason={lane.get('reason')}" if lane.get("cause") == "disk"
                      else f" cause={lane.get('cause')}" if lane.get("cause") else "")
+            if lane.get("cause") == "disk":
+                if lane.get("probe_path"):
+                    extra += f" probe_path={lane['probe_path']}"
+                if lane.get("volume_path"):
+                    extra += f" volume={lane['volume_path']}"
             print(
                 f"  lane {lane['label']}: blocked_seconds={lane['blocked_seconds']} "
                 f"streak={'unknown' if streak is None else streak} "
                 f"last_phase={lane.get('last_phase') or '-'}{extra}"
             )
+            if lane.get("cause") == "disk" and int(lane.get("blocked_seconds") or 0) > 600:
+                print(f"  WARNING: lane blocked on disk >10 min ({lane['label']})")
     else:
         print("serving: ok")
     for label in unmeasurable:

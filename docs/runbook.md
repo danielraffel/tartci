@@ -5953,11 +5953,12 @@ ending in `-vm` currently skips the check; judging should compare against
 must treat exit 78 as terminal and surface stderr; and `cache_root` (below) must
 be moved. Decide the flip from the `would_refuse` journal rows.
 
-**Known gap.** m5studio's profile `cache_root` (`~/.cache/pulp-ci`, mounted into
-every lane VM) is still internal, as it is not judged by the lease check; m3's is
-already on its external volume. Moving it cold-starts the gate ccache and needs
-a lane restart at an idle boundary, so it is an owner decision, not part of this
-change.
+The m5studio profile now points `cache_root` at its external volume's
+`/ci/pulp-ci` directory,
+which keeps new gate writes on the VM-store volume. The former
+`~/.cache/pulp-ci` directory is left untouched. After the lanes are idle and
+the new cache has been verified, the operator may remove that old directory to
+reclaim internal disk space.
 
 **One-time migration (owner runs it; nothing here deletes data).** Stop the
 writers first (no build, no `pulp dev`, no lane mid-job on the paths moved).
@@ -6004,11 +6005,12 @@ directories one by one:
     df -h /System/Volumes/Data
     du -sh ~/.pulp/*.pre-external ~/.cache/*.pre-external ~/Library/Caches/*.pre-external
 
-Do not symlink the profile's `cache_root` (m5studio: `~/.cache/pulp-ci`): lane
-start refuses a symlinked cache root. Change `cache_root` in the profile to a
-physical external directory and restart the lanes at an idle boundary. On m3 the
-real root is already external and `~/.cache/pulp-ci` is a stale 4.6 GB copy its
-owner can remove.
+Do not symlink the profile's `cache_root`: lane start refuses a symlinked cache
+root. Restart m5studio's lanes at an idle boundary after applying the profile.
+The old `~/.cache/pulp-ci` directory is a stale copy that its operator can
+remove after verifying new runs use Atelier. On m3 the real root is already
+external and its stale `~/.cache/pulp-ci` copy can likewise be removed by its
+operator.
 
 Leave `~/.codex` and `~/Library/Containers` alone: `~/.codex` is written by live
 agent sessions (move it only with every session stopped), and the containers hold
