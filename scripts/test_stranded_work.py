@@ -119,6 +119,82 @@ class StrandedWorkTests(unittest.TestCase):
         result = sw.scan({"roots": [self.lanes], "lanes_roots": [self.lanes], "primary_repos": []})
         self.assertEqual(result["worktrees"][0]["classification"], "unknown")
 
+    def detach(self, lane: pathlib.Path, url: str = "git@github.com:x/y.git") -> None:
+        self.git("-C", str(lane), "remote", "set-url", "origin", url)
+        self.git("-C", str(lane), "checkout", "--detach")
+
+    def scan_lanes(self, **kwargs):
+        return sw.scan({"roots": [self.lanes], "lanes_roots": [self.lanes], "primary_repos": []},
+                       **kwargs)
+
+    def test_a_detached_checkout_of_a_pushed_branch_without_a_pr_is_stranded(self) -> None:
+        lane = self.clone("det", "feature/det")
+        self.git("-C", str(lane), "push", "-u", "origin", "feature/det")
+        self.detach(lane)
+        row = self.scan_lanes(pr_client=["fake"], runner=self.fake_prs([]))["worktrees"][0]
+        self.assertEqual(row["classification"], "pushed-no-PR")
+        self.assertEqual(row["remote_ref"], "origin/feature/det")
+
+    def test_a_detached_checkout_covered_by_an_open_pr_is_ok(self) -> None:
+        # Control: the same detached shape, with the branch's PR open.
+        lane = self.clone("detpr", "feature/detpr")
+        self.git("-C", str(lane), "push", "-u", "origin", "feature/detpr")
+        self.detach(lane)
+        row = self.scan_lanes(pr_client=["fake"],
+                              runner=self.fake_prs(["feature/detpr"]))["worktrees"][0]
+        self.assertEqual(row["classification"], "ok")
+        self.assertIs(row["open_pr"], True)
+
+    def test_a_detached_checkout_with_an_unreadable_pr_list_is_pr_unknown(self) -> None:
+        lane = self.clone("detunk", "feature/detunk")
+        self.git("-C", str(lane), "push", "-u", "origin", "feature/detunk")
+        self.detach(lane)
+        row = self.scan_lanes(pr_client=None)["worktrees"][0]
+        self.assertEqual(row["classification"], "pr-unknown")
+
+    def test_a_detached_checkout_known_only_to_another_remote_is_unknown(self) -> None:
+        lane = self.clone("detfork", "feature/detfork")
+        other = self.tmp / "other.git"
+        self.git("init", "--bare", str(other))
+        self.git("-C", str(lane), "remote", "add", "fork", str(other))
+        self.git("-C", str(lane), "push", "fork", "feature/detfork")
+        self.git("-C", str(lane), "fetch", "fork")
+        self.detach(lane)
+        row = self.scan_lanes(pr_client=["fake"], runner=self.fake_prs([]))["worktrees"][0]
+        self.assertEqual(row["classification"], "unknown")
+
+    def test_a_primary_repository_that_cannot_be_listed_is_unknown_never_absent(self) -> None:
+        primary = self.clone("prim", "feature/prim")
+        real = subprocess.run
+
+        def broken(command, **kwargs):
+            if "worktree" in command:
+                return subprocess.CompletedProcess(command, 128, "", "fatal: not a git repository")
+            return real(command, **kwargs)
+        result = sw.scan({"roots": [self.tmp], "lanes_roots": [], "primary_repos": [primary]},
+                         runner=broken)
+        self.assertEqual([r["classification"] for r in result["worktrees"]], ["unknown"])
+        self.assertEqual(result["counts"]["unknown"], 1)
+        # Control: the same primary lists normally when git works.
+        ok = sw.scan({"roots": [self.tmp], "lanes_roots": [], "primary_repos": [primary]})
+        self.assertEqual({pathlib.Path(r["path"]).name for r in ok["worktrees"]}, {"prim"})
+
+    def test_a_configured_primary_that_is_not_a_directory_is_unknown(self) -> None:
+        result = sw.scan({"roots": [self.tmp], "lanes_roots": [],
+                          "primary_repos": [self.tmp / "gone"]})
+        self.assertEqual(result["worktrees"][0]["classification"], "unknown")
+
+    def test_an_unreadable_unpushed_count_is_unknown_never_zero(self) -> None:
+        self.clone("rl", "feature/rl")
+        real = subprocess.run
+
+        def broken(command, **kwargs):
+            if "--not" in command:
+                return subprocess.CompletedProcess(command, 128, "", "fatal")
+            return real(command, **kwargs)
+        row = self.scan_lanes(runner=broken)["worktrees"][0]
+        self.assertEqual(row["classification"], "unknown")
+
     def test_primary_repo_worktrees_are_scanned(self) -> None:
         primary = self.clone("primary", "feature/primary")
         extra = self.tmp / "extra-wt"

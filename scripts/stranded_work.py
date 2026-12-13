@@ -49,8 +49,14 @@ def _repo_slug(path: pathlib.Path, runner: Runner) -> Optional[str]:
     return raw if "/" in raw else None
 
 
-def _worktrees(primary: pathlib.Path, runner: Runner) -> List[pathlib.Path]:
+def _worktrees(primary: pathlib.Path, runner: Runner) -> Optional[List[pathlib.Path]]:
+    """Worktree paths of a primary repository, or None when git cannot list them.
+
+    A successful listing always names the primary itself, so empty output is a failure.
+    """
     output = _git(["worktree", "list", "--porcelain"], primary, runner)
+    if not output:
+        return None
     paths = []
     for line in output.splitlines():
         if line.startswith("worktree "):
@@ -110,13 +116,30 @@ def _count_from(path: pathlib.Path, base: str, runner: Runner) -> int:
         return 0
 
 
-def _unpushed(path: pathlib.Path, runner: Runner) -> int:
-    """Commits reachable from HEAD that no remote-tracking ref contains."""
+def _unpushed(path: pathlib.Path, runner: Runner) -> Optional[int]:
+    """Commits reachable from HEAD that no remote-tracking ref contains; None when git fails."""
     value = _git(["rev-list", "--count", "HEAD", "--not", "--remotes"], path, runner)
     try:
         return int(value)
     except ValueError:
-        return 0
+        return None
+
+
+def _detached_branches(path: pathlib.Path, runner: Runner) -> List[str]:
+    """Names of origin branches (other than main) whose history contains a detached HEAD."""
+    output = _git(["branch", "-r", "--contains", "HEAD", "--format=%(refname:short)"], path, runner)
+    names = []
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("origin/") and line not in ("origin/HEAD", "origin/main"):
+            names.append(line[len("origin/"):])
+    return names
+
+
+def _failed_row(path: pathlib.Path, reason: str) -> Dict[str, Any]:
+    return {"path": str(path), "branch": reason, "ahead": 0, "unpushed_commits": 0,
+            "last_commit": None, "dirty": False, "remote_branch": None, "remote_ref": None,
+            "open_pr": None, "classification": "unknown"}
 
 
 def _ahead(path: pathlib.Path, runner: Runner) -> Tuple[int, int]:
@@ -177,14 +200,18 @@ def scan(config: Dict[str, List[pathlib.Path]], *, now: Optional[float] = None,
     now = time.time() if now is None else now
     allowed = [path.resolve() for path in config.get("roots", []) if path.is_dir()]
     candidates: List[pathlib.Path] = []
+    rows: List[Dict[str, Any]] = []
     for primary in config.get("primary_repos", []):
-        if primary.is_dir():
-            candidates.extend(_worktrees(primary, runner))
+        # A configured repository that cannot be enumerated is reported, never dropped.
+        listed = _worktrees(primary, runner) if primary.is_dir() else None
+        if listed is None:
+            rows.append(_failed_row(primary, "(worktree-list-unavailable)"))
+        else:
+            candidates.extend(listed)
     for lanes in config.get("lanes_roots", []):
         if not lanes.is_dir() or not any(lanes.resolve() == root or root in lanes.resolve().parents for root in allowed):
             continue
         candidates.extend(child for child in lanes.iterdir() if child.is_dir() and (child / ".git").exists())
-    rows: List[Dict[str, Any]] = []
     pr_cache: Dict[str, Optional[Set[str]]] = {}
     for path in sorted(set(candidates)):
         try:
@@ -194,10 +221,16 @@ def scan(config: Dict[str, List[pathlib.Path]], *, now: Optional[float] = None,
         if not any(resolved == root or root in resolved.parents for root in allowed):
             continue
         branch = _git(["symbolic-ref", "--short", "HEAD"], path, runner) or "(detached)"
+        detached = branch == "(detached)"
         ahead, main_ahead = _ahead(path, runner)
         unpushed = _unpushed(path, runner)
         readable = bool(_git(["rev-parse", "--verify", "--quiet", "origin/main"], path, runner))
-        remote, remote_ref = _remote_branch(path, branch, runner)
+        detached_names = _detached_branches(path, runner) if detached else []
+        if detached:
+            remote_ref = f"origin/{detached_names[0]}" if detached_names else None
+            remote = bool(detached_names)
+        else:
+            remote, remote_ref = _remote_branch(path, branch, runner)
         dirty = bool(_git(["status", "--porcelain", "--untracked-files=all"], path, runner))
         last = _last_commit(path, runner)
         slug = _repo_slug(path, runner)
@@ -206,7 +239,12 @@ def scan(config: Dict[str, List[pathlib.Path]], *, now: Optional[float] = None,
             if slug not in pr_cache:
                 pr_cache[slug] = _pr_map(slug, _pr_client(slug, pr_client), runner)
             prs = pr_cache[slug]
-        pr_open = branch in prs if prs is not None else None
+        if prs is None:
+            pr_open = None
+        elif detached:
+            pr_open = any(name in prs for name in detached_names)
+        else:
+            pr_open = branch in prs
         finished = _lane_finished(path)
         idle = False
         if last:
@@ -217,7 +255,10 @@ def scan(config: Dict[str, List[pathlib.Path]], *, now: Optional[float] = None,
                 idle = now - stamp.timestamp() > 24 * 3600
             except ValueError:
                 pass
-        if not readable:
+        if not readable or unpushed is None:
+            classification = "unknown"
+        elif detached and main_ahead and not remote:
+            # Reachable only from a non-origin remote: no PR lookup is possible.
             classification = "unknown"
         elif unpushed:
             classification = "unpushed-commits"
@@ -230,7 +271,7 @@ def scan(config: Dict[str, List[pathlib.Path]], *, now: Optional[float] = None,
         else:
             classification = "ok"
         rows.append({"path": str(resolved), "branch": branch, "ahead": ahead,
-                     "unpushed_commits": unpushed,
+                     "unpushed_commits": unpushed or 0,
                      "last_commit": last, "dirty": dirty, "remote_branch": remote,
                      "remote_ref": remote_ref, "open_pr": pr_open,
                      "classification": classification})
