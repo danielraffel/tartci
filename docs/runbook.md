@@ -4204,7 +4204,9 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   `resize` (`reason=deferred_to_waiter`, rc 75) while a strictly
   higher-priority live waiter that fits now would not fit after it. Ties stay
   first-come, a waiter that cannot fit blocks nobody, and non-VM (agent build)
-  leases are never ranked or deferred. Waiters live in `waiters.json` beside
+  leases are never ranked themselves; they still defer behind a live VM waiter
+  that would not fit after them, and status reports a long VM wait as held by
+  builds only when non-floor build leases fill the non-gate cap. Waiters live in `waiters.json` beside
   `leases.json` and expire after `waiter_fresh_secs` (default 90) without a
   refresh or when their owner process exits. Full rules and the canary proxy:
   `docs/assignment-v2-rollout.md`, "Ranked VM lease waiters".

@@ -938,6 +938,31 @@ def holds_macos_slot(kind: Any) -> bool:
     return str(kind or "") == MACOS_GUEST_KIND
 
 
+def macos_guest_status(records: list[dict[str, Any]], cfg: dict[str, int]) -> dict[str, Any]:
+    guests = [
+        record for record in records
+        if not is_floor(record) and holds_macos_slot(record.get("command_kind"))
+    ]
+    lanes = sorted(
+        str(record.get("lane") or record.get("vm_name") or record.get("owner")
+            or record.get("id") or "unknown")
+        for record in guests
+    )
+    cap = int(cfg.get("macos_vm_cap", 2))
+    return {
+        "running": len(guests),
+        "cap": cap,
+        "lanes": lanes,
+        "reason": "slot_full" if len(guests) >= cap else None,
+    }
+
+
+def format_macos_guest_status(guests: dict[str, Any]) -> str:
+    line = f"macOS guests: {guests['running']}/{guests['cap']} (Apple cap)"
+    lanes = guests.get("lanes") or []
+    return f"{line}: {', '.join(lanes)}" if lanes else line
+
+
 def is_non_gate_vm(record: dict[str, Any], cfg: dict[str, int]) -> bool:
     """A non-gate lease that holds a macOS guest slot."""
     return (
@@ -1792,6 +1817,7 @@ def status_digest(args: argparse.Namespace | None = None) -> dict[str, Any]:
                 record_int(row, "lease_size_cores")
                 for row in active
                 if str(row.get("priority_class") or "") == "build"
+                and not is_floor(row)
             )
             long_ci_waits = []
             for row in ordered_waiters:
@@ -1826,6 +1852,7 @@ def status_digest(args: argparse.Namespace | None = None) -> dict[str, Any]:
             "store_dir": str(store_dir),
             "mode": "provider VM runners atomically acquire host core, memory, and per-volume disk-growth leases when enabled",
             "capacity": capacity,
+            "macos_guests": macos_guest_status(active, cfg),
             "disk_volumes": sorted(disk_volumes, key=lambda row: row["device_id"]),
             "leases": sort_records(active),
             "reaped": reaped_summary(reaped),
@@ -2763,9 +2790,10 @@ def emit(result: dict[str, Any], json_output: bool) -> None:
         print(json.dumps(result, indent=2, sort_keys=True))
         return
     if "leases" in result:
+        print(format_macos_guest_status(result["macos_guests"]))
         cap = result["capacity"]
         print(
-            "leases: "
+            "build leases: "
             f"{cap['used_cores']}/{cap['total_cores']} cores used "
             f"(reserved gate {cap['reserved_gate_cores']})"
         )

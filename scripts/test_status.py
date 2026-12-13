@@ -31,6 +31,27 @@ def write_plist(path: pathlib.Path, env: dict[str, str], **extra) -> None:
 
 
 class ReclaimAgentTests(unittest.TestCase):
+    def test_macos_guest_status_shows_zero_running_guests(self):
+        guests = status.leases.macos_guest_status([], {"macos_vm_cap": 2})
+        self.assertEqual(status.leases.format_macos_guest_status(guests),
+                         "macOS guests: 0/2 (Apple cap)")
+
+    def test_macos_guest_status_shows_one_running_lane(self):
+        records = [{"command_kind": "tart-macos-vm", "owner": "pulp-gate"}]
+        guests = status.leases.macos_guest_status(records, {"macos_vm_cap": 2})
+        self.assertEqual(status.leases.format_macos_guest_status(guests),
+                         "macOS guests: 1/2 (Apple cap): pulp-gate")
+
+    def test_macos_guest_status_shows_two_running_lanes_and_slot_full_reason(self):
+        records = [
+            {"command_kind": "tart-macos-vm", "owner": "vellum-gate"},
+            {"command_kind": "tart-macos-vm", "owner": "pulp-gate"},
+        ]
+        guests = status.leases.macos_guest_status(records, {"macos_vm_cap": 2})
+        self.assertEqual(status.leases.format_macos_guest_status(guests),
+                         "macOS guests: 2/2 (Apple cap): pulp-gate, vellum-gate")
+        self.assertEqual(guests["reason"], "slot_full")
+
     def test_missing_plist_reports_not_installed(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = status.janitor_agent(
@@ -265,16 +286,27 @@ class StatusOutputTests(unittest.TestCase):
             status.pool_disk_attribution(disk, root, runner=fake_du, cache=cache, now=900.0)
             self.assertEqual(len(calls), 2)
 
-    def _quiet_main(self, argv, lease_data=None):
+    def _quiet_main(self, argv, lease=None):
         buffer = io.StringIO()
         with mock.patch.object(status, "tart_vms", return_value={}), \
                 mock.patch.object(status, "qemu_processes", return_value=[]), \
                 mock.patch.object(status, "lease_status",
-                                  return_value=lease_data or {}), \
+                                  return_value={} if lease is None else lease), \
                 mock.patch.object(status, "profile_names", return_value=[]), \
                 redirect_stdout(buffer):
             code = status.main(argv)
         return code, buffer.getvalue()
+
+    def test_text_status_reports_guests_unavailable_when_lease_status_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"TARTCI_RECLAIM_ROOTS": tmp}), \
+                    mock.patch.object(status, "janitor_agent",
+                                      return_value={"installed": False,
+                                                    "loaded": None}):
+                code, text = self._quiet_main([], lease={"error": "lock busy"})
+        self.assertEqual(code, 0)
+        self.assertIn("macOS guests: unavailable (lock busy)", text)
+        self.assertNotIn("(Apple cap)", text)
 
     def test_json_carries_disk_and_both_janitors(self):
         with tempfile.TemporaryDirectory() as tmp:

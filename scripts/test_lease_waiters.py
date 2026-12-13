@@ -372,6 +372,28 @@ class AgentBuildTests(WaiterTestCase):
         self.assertTrue(wait["blocked_by_builds"])
         self.assertIn("non_gate cap held by builds", wait["message"])
 
+    def test_floor_build_leases_do_not_count_as_holding_the_cap(self) -> None:
+        self.knob(True)
+        self.assertEqual(self.agent_build(cores=6)[0], 0)
+        records = json.loads((self.store / "leases.json").read_text())
+        for record in records:
+            record["floor"] = True  # floor leases are charged to nobody
+        (self.store / "leases.json").write_text(json.dumps(records))
+        self.assertEqual(self.wait("waiter-fleet-handbook", "vm", cores=2,
+                                   lane="fleet-handbook-ci")[0], 0)
+        rows = self.waiter_rows()
+        rows[0]["waiting_since"] = (
+            dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=45)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows[0]["seen_at"] = dt.datetime.now(dt.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        (self.store / "waiters.json").write_text(json.dumps(rows))
+        rc, body = self.cli("status")
+        self.assertEqual(rc, 0, body)
+        wait = body["ci_runner_waits"][0]
+        self.assertFalse(wait["blocked_by_builds"])
+
 
 class KnobOffTests(WaiterTestCase):
     def test_knob_off_ignores_and_never_touches_the_waiter_file(self) -> None:
