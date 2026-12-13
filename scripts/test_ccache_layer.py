@@ -870,6 +870,7 @@ class SeedTests(Base):
         [event] = self.seed_events()
         self.assertEqual(event["verdict"], "seeded")
         self.assertEqual(event["peer"], "m5studio")
+        self.assertEqual(event["source_promotion_receipts"], ["20261117T000000Z-vm.keys"])
         self.assertEqual(event["bytes_received"], 2 * len(entry(0)))
         self.assertIsNotNone(event["trimmed"], "the store is trimmed after seeding")
         self.assertEqual(list(self.layout.jobs.iterdir()), [], "the seed layer is removed")
@@ -964,14 +965,26 @@ class SeedTests(Base):
         self.assertEqual(local_manifest.read_bytes(), entry(1, b"local"))
         self.assertEqual(local_result.read_bytes(), entry(0, b"local"))
 
-    def test_a_warm_store_is_refused_without_force_warm(self) -> None:
+    def test_rerunning_a_seed_is_idempotent(self) -> None:
         self.layout.ensure()
-        write_entry(self.layout.shared, "ef" + "3" * 38, entry(0))
-        self.peer_entry("ab" + "1" * 38, entry(0))
-        self.assert_refused("store_not_empty")
-        self.assertEqual(self.shared_keys(), {"ef" + "3" * 38})
-        self.run_seed(force_warm=True)
-        self.assertEqual(self.shared_keys(), {"ef" + "3" * 38, "ab" + "1" * 38})
+        key = "ab" + "1" * 38
+        self.peer_entry(key, entry(0, b"peer"))
+        self.run_seed()
+        before = (self.layout.shared / key[:2] / key[2:]).read_bytes()
+        result = self.run_seed()
+        after = (self.layout.shared / key[:2] / key[2:]).read_bytes()
+        self.assertEqual(before, after)
+        self.assertEqual(result["promoted"], 0)
+        self.assertEqual(self.shared_keys(), {key})
+
+    def test_dry_run_validates_without_copying(self) -> None:
+        key = "ab" + "1" * 38
+        self.peer_entry(key, entry(0))
+        result = self.run_seed(dry_run=True)
+        self.assertEqual(result, {"planned": 1, "source_promotion_receipts": 1})
+        self.assertEqual(self.shared_keys(), set())
+        [event] = self.seed_events()
+        self.assertEqual(event["verdict"], "planned")
 
     def test_a_pending_green_layer_refuses_the_seed(self) -> None:
         self.layout.ensure()
