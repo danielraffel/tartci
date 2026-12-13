@@ -122,21 +122,13 @@ def _command_specs(root: Path, source: str) -> dict[str, tuple[set[str], set[str
             flags.update(re.findall(_FLAG, text))
         for ref in seen_scripts:
             subcommands.update(_argparse_subcommands(_read_script(root, ref)))
+        # Usage text the command itself carries: `tartci <name> <a|b>`.
+        usage = r"\btartci\s+" + re.escape(name) + r"\s+<?([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)"
+        for text in texts:
+            for match in re.finditer(usage, text):
+                subcommands.update(match.group(1).split("|"))
         specs[name] = (flags, subcommands)
     return specs
-
-
-def _documented_subcommands(root: Path) -> dict[str, set[str]]:
-    """Subcommands the repository's own text documents as `tartci <cmd> <sub>`."""
-    parts = [(root / "tartci").read_text()]
-    for directory in (root / "scripts", root / "providers"):
-        for path in directory.rglob("*"):
-            if path.is_file() and path.suffix in {".py", ".sh"}:
-                parts.append(path.read_text(errors="replace"))
-    values: dict[str, set[str]] = {}
-    for match in re.finditer(r"\btartci\s+([a-z][a-z0-9-]*)\s+(?:<)?([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)", "\n".join(parts)):
-        values.setdefault(match.group(1), set()).update(match.group(2).split("|"))
-    return values
 
 
 def _prose_files(root: Path) -> list[Path]:
@@ -228,9 +220,6 @@ def validate(root: Path) -> list[Finding]:
     tartci = root / "tartci"
     source = tartci.read_text()
     specs = _command_specs(root, source)
-    for name, values in _documented_subcommands(root).items():
-        if name in specs:
-            specs[name] = (specs[name][0], specs[name][1] | values)
     findings: list[Finding] = []
     for path in _prose_files(root):
         text = path.read_text(errors="replace")
