@@ -6306,6 +6306,19 @@ class AnchorCanaryAndRefusalReadTests(Base):
         with mock.patch.object(su, "published_hosts", return_value=[]):
             self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 
+    def test_non_utf8_local_refusal_file_fails_closed(self) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / su.FLEET_REFUSALS_NAME).write_bytes(b"\xff\xfe\x00")
+        with mock.patch.object(su, "published_hosts", return_value=[]):
+            self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
+
+    def test_publishing_never_overwrites_an_unreadable_refusal_list(self) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        path = self.cfg.state_dir / su.FLEET_REFUSALS_NAME
+        path.write_text("{not json")
+        su.publish_fleet_refusal(self.cfg, self.TARGET, "boom", 1000.0)
+        self.assertEqual("{not json", path.read_text())
+
     def test_absent_local_refusal_file_is_no_refusal(self) -> None:
         with mock.patch.object(su, "published_hosts", return_value=[]):
             self.assertIsNone(su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))

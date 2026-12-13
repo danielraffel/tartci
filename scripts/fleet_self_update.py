@@ -1503,7 +1503,7 @@ def _read_publication_file(path: Path) -> list[dict]:
         text = path.read_text()
     except FileNotFoundError:
         return []
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise PublicationUnreadable(f"{path.name} unreadable: {exc}") from exc
     try:
         value = json.loads(text)
@@ -1543,7 +1543,9 @@ def publish_fleet_refusal(cfg: Config, target: str, reason: str, now: float) -> 
     try:
         rows = _read_publication_file(path)
     except PublicationUnreadable:
-        rows = []  # unreadable local list: the new refusal replaces it
+        # Never overwrite a refusal list that cannot be read: it may hold
+        # refusals, and the unreadable file keeps this host failing closed.
+        return
     try:
         host = (_toml(cfg.installed_profile).get("host") or {}).get("id", "unknown")
     except (OSError, ValueError, TypeError):
@@ -1591,7 +1593,7 @@ def publish_lane_class_canary(cfg: Config, target: str, profile: Path, now: floa
     try:
         rows = _read_publication_file(path)
     except PublicationUnreadable:
-        rows = []
+        rows = []  # canaries only ever widen what an anchor may do; a lost list refuses more
     rows.append({"target": target, "classes": sorted(_lane_classes(profile)), "at": _iso(now)})
     _write_json(path, rows[-20:])
 

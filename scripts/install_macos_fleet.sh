@@ -1258,7 +1258,7 @@ mv "$locked_config" "$PROFILE_SNAPSHOT"
 durable_file "$PROFILE_SNAPSHOT"
 
 receipt_tmp="$(mktemp "$(dirname "$RECEIPT")/.macos-fleet-install.json.XXXXXX")"
-if [ "${TARTCI_INSTALL_FAIL_AT:-}" = write-receipt ]; then
+if [ "${TARTCI_TESTING:-0}" = 1 ] && [ "${TARTCI_INSTALL_FAIL_AT:-}" = write-receipt ]; then
   echo "fleet install test failure: write-receipt" >&2
   exit 70
 fi
