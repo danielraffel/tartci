@@ -239,6 +239,8 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
             skip_next = False
         elif set(token) <= set("<>&") and ("<" in token or ">" in token):
             skip_next = True  # a redirection: its target is not an argument
+            if segments[-1] and segments[-1][-1].isdigit():
+                segments[-1].pop()  # the IO number of `2>&1`
         elif skip_next:
             skip_next = False
         else:

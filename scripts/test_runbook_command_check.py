@@ -111,6 +111,7 @@ tartci doctor; tartci up --nope
 tartci doctor | tee out.txt || tartci doctor --nope2
 (tartci doctor) && sudo tartci bogus2
 tartci doctor > out.txt 2>&1
+tartci up 2>/dev/null
 ```
 """
         )
