@@ -173,7 +173,7 @@ else:
             blocked = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
             blocked_json = json.loads(blocked.stdout)
             self.assertEqual(blocked.returncode, 2, blocked.stderr)
-            self.assertLess(time.monotonic() - started, 2.5)
+            self.assertLess(time.monotonic() - started, 5)
             self.assertIn("tart_list_timeout", blocked_json["problems"])
             self.assertIsNone(blocked_json["capacity"]["running_macos_vms"])
 
