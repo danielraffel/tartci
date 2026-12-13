@@ -1215,5 +1215,41 @@ class RunnerCensusScopeTests(unittest.TestCase):
             self.assertIn("-X DELETE orgs/Generous-Corp/actions/runners/7", line)
 
 
+class DisklessVmDirectoryTests(unittest.TestCase):
+    def test_reaps_partial_delete_residue_and_keeps_real_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "tart" / "vms"
+            residue = root / "studio-pulp-gate-01-123-1"
+            real = root / "studio-pulp-gate-01-123-2"
+            for path in (residue, real):
+                path.mkdir(parents=True)
+                for marker in ("config.json", "control.sock", "nvram.bin"):
+                    (path / marker).write_text("fixture", encoding="utf-8")
+                os.utime(path, (time.time() - 7200, time.time() - 7200))
+            (real / "disk.img").write_bytes(b"disk")
+
+            fixed, kept = vm_reap.reap_diskless_vm_dirs(
+                root.parent, ["studio-pulp-gate-"], fix=True, min_age_secs=3600
+            )
+
+            self.assertEqual(fixed, ["diskless_vm_deleted:studio-pulp-gate-01-123-1"])
+            self.assertFalse(residue.exists())
+            self.assertTrue(real.exists())
+            self.assertEqual(kept, {"studio-pulp-gate-01-123-2": "has_disk_image"})
+
+    def test_negative_control_disk_image_is_never_reapable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "studio-pulp-gate-01-123-1"
+            path.mkdir()
+            for marker in ("config.json", "control.sock", "nvram.bin", "disk.img"):
+                (path / marker).write_text("fixture", encoding="utf-8")
+            os.utime(path, (time.time() - 7200, time.time() - 7200))
+
+            self.assertEqual(
+                vm_reap.diskless_vm_verdict(path, ["studio-pulp-gate-"], min_age_secs=3600,
+                                             socket_in_use=lambda _: False),
+                (False, "has_disk_image"),
+            )
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
