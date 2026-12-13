@@ -699,6 +699,93 @@ def orphan_verdict(
     return True, f"{lane}supervisor {match.group('pid')} gone, stopped {int(age)}s"
 
 
+
+def diskless_vm_verdict(
+    path: pathlib.Path,
+    prefixes: list[str],
+    *,
+    now: float | None = None,
+    min_age_secs: int = 3600,
+    socket_in_use: Any = None,
+) -> tuple[bool, str]:
+    """Decide whether a Tart VM directory is killed-delete residue.
+
+    Tart omits directories without ``disk.img`` from ``tart list``.  Require
+    the characteristic partial-delete files and the normal per-boot name so a
+    filesystem walk cannot remove an unrelated directory.  The age and socket
+    checks keep a delete in progress or a freshly-created VM out of scope.
+    """
+    if not path.is_dir() or path.is_symlink():
+        return False, "not_a_directory"
+    if path.name == "" or not starts_with_any(path.name, prefixes):
+        return False, "not_this_hosts_prefix"
+    if ORPHAN_NAME_RE.match(path.name) is None:
+        return False, "not_a_per_boot_name"
+    if (path / "disk.img").exists():
+        return False, "has_disk_image"
+    if not all((path / marker).is_file() for marker in ("config.json", "control.sock", "nvram.bin")):
+        return False, "missing_residue_marker"
+    try:
+        age = (time.time() if now is None else now) - path.stat().st_mtime
+    except OSError:
+        return False, "directory_unreadable"
+    if age < min_age_secs:
+        return False, "recent"
+    if socket_in_use is not None and socket_in_use(path / "control.sock"):
+        return False, "control_socket_in_use"
+    return True, f"diskless_delete_residue:{int(age)}s"
+
+
+def diskless_socket_in_use(path: pathlib.Path) -> bool:
+    """Return whether a process currently has Tart's control socket open."""
+    try:
+        proc = run(["lsof", "-t", "--", str(path)])
+    except OSError:
+        return True
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def reap_diskless_vm_dirs(
+    tart_home: pathlib.Path,
+    prefixes: list[str],
+    *,
+    fix: bool,
+    min_age_secs: int,
+) -> tuple[list[str], dict[str, str]]:
+    """Reap or report partial Tart VM directories hidden from ``tart list``."""
+    root = tart_home / "vms"
+    fixed: list[str] = []
+    kept: dict[str, str] = {}
+    try:
+        root.stat()
+    except FileNotFoundError:
+        return [], {}
+    except OSError as exc:
+        return [], {str(root): f"vms_directory_unreadable:{exc}"}
+    try:
+        candidates = sorted(root.iterdir())
+    except OSError as exc:
+        return [], {str(root): f"vms_directory_unreadable:{exc}"}
+    for path in candidates:
+        ok, reason = diskless_vm_verdict(
+            path, prefixes, min_age_secs=min_age_secs, socket_in_use=diskless_socket_in_use
+        )
+        if not ok:
+            if reason != "not_this_hosts_prefix" and reason != "not_a_per_boot_name":
+                kept[path.name] = reason
+            continue
+        if fix:
+            try:
+                shutil.rmtree(path)
+            except OSError as exc:
+                kept[path.name] = f"delete_failed:{exc}"
+            else:
+                fixed.append(f"diskless_vm_deleted:{path.name}")
+        else:
+            kept[path.name] = reason
+    return fixed, kept
+
+
 def split_paths(value: str | None) -> list[str]:
     if not value:
         return []
@@ -1156,6 +1243,58 @@ def build_digest(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 "work_dir": state.get("work_dir"),
             }
         )
+    diskless_fixed, diskless_kept = reap_diskless_vm_dirs(
+        tart_home, prefixes, fix=args.fix, min_age_secs=args.orphan_age_secs
+    )
+    fixed.extend(diskless_fixed)
+    for name, reason in diskless_kept.items():
+        if reason.startswith("diskless_delete_residue:"):
+            problems.append(f"diskless_delete_residue:{name}")
+            vms.append(
+                {
+                    "name": name,
+                    "state": "diskless",
+                    "owned": True,
+                    "protected": False,
+                    "owner_pid_alive": False,
+                    "age_secs": None,
+                    "stale": True,
+                    "action": "delete_diskless_vm",
+                    "orphan": reason,
+                }
+            )
+        elif reason.startswith("vms_directory_unreadable:"):
+            problems.append(reason)
+            vms.append(
+                {
+                    "name": name,
+                    "state": "unreadable",
+                    "owned": True,
+                    "protected": False,
+                    "owner_pid_alive": None,
+                    "age_secs": None,
+                    "stale": True,
+                    "action": "inspect_vms_directory",
+                    "orphan": reason,
+                }
+            )
+        elif reason.startswith("delete_failed:"):
+            detail = reason.removeprefix("delete_failed:")
+            problems.append(f"fix_failed:delete_diskless_vm:{name}:{detail}")
+            vms.append(
+                {
+                    "name": name,
+                    "state": "diskless",
+                    "owned": True,
+                    "protected": False,
+                    "owner_pid_alive": False,
+                    "age_secs": None,
+                    "stale": True,
+                    "action": "delete_diskless_vm",
+                    "orphan": reason,
+                }
+            )
+
     if not unreadable:
         try:
             runners = github_runners(
@@ -1316,6 +1455,10 @@ def build_digest(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "capacity": capacity,
         # Lane VMs whose supervisor is gone: what this pass deletes (or, in a
         # dry run, would), and the lane VMs it keeps and why.
+        "diskless": {
+            "deleted": sorted(diskless_fixed),
+            "kept": {name: reason for name, reason in sorted(diskless_kept.items())},
+        },
         "orphans": {
             "delete": sorted(v["name"] for v in vms if v.get("action") == "delete_orphaned_stopped_vm"),
             "delete_gb": sum(v.get("size_gb") or 0 for v in vms
