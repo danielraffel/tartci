@@ -174,6 +174,80 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
         self.assertEqual(1, len(messages), messages)
         self.assertIn("unknown tartci command 'bogus'", messages[0])
 
+    def pos_fixture(self, body: str, script: str) -> Path:
+        root = self.fixture(body)
+        (root / "tartci").write_text(
+            DISPATCHER.replace("  *) exit 2", "  pos) shift; python3 \"$HERE/scripts/pos.py\" \"$@\" ;;\n  *) exit 2")
+        )
+        (root / "scripts" / "pos.py").write_text(script)
+        return root
+
+    def messages(self, root: Path) -> list[str]:
+        return [str(f).split(": ", 1)[1] for f in runbook_command_check.validate(root)]
+
+    def test_an_option_value_equal_to_a_subcommand_does_not_choose_it(self) -> None:
+        script = (
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('--parent-opt')\n"
+            "p.add_argument('--verbose', action='store_true')\n"
+            "sub = p.add_subparsers()\n"
+            "g = sub.add_parser('good')\n"
+            "g.add_argument('--child-only')\n"
+        )
+        root = self.pos_fixture(
+            "```sh\n"
+            "tartci pos --parent-opt good --child-only\n"  # `good` is --parent-opt's value
+            "tartci pos --parent-opt=good --child-only\n"  # joined value: `--child-only` has no subcommand
+            "tartci pos good --child-only\n"  # control: the subcommand is named
+            "tartci pos --verbose good --child-only\n"  # control: a boolean option takes no value
+            "tartci pos --parent-opt x good --child-only\n"  # control: value consumed, then named
+            "```\n", script)
+        self.assertEqual(
+            ["unknown tartci flag '--child-only' for 'pos'"] * 2, self.messages(root))
+
+    def test_a_flag_with_no_identifiable_parser_is_not_a_parent_option(self) -> None:
+        script = (
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('--parent-opt')\n"
+            "sub = p.add_subparsers()\n"
+            "for name in names():\n"
+            "    q = sub.add_parser(name)\n"
+            "    q.add_argument('--dynamic-only')\n"
+            "def add_common(parser):\n"
+            "    parser.add_argument('--common-only')\n"
+            "o = sub.add_parser('a')\n"
+            "o.add_argument('--a-only')\n"
+            "o = sub.add_parser('b')\n"
+            "o.add_argument('--b-only')\n"
+        )
+        root = self.pos_fixture(
+            "```sh\n"
+            "tartci pos --dynamic-only\n"
+            "tartci pos --common-only\n"
+            "tartci pos --a-only\n"
+            "tartci pos a --a-only\n"  # control: the owner names it
+            "tartci pos b --b-only\n"  # control: reused variable keeps its own owner
+            "tartci pos b --a-only\n"  # sibling
+            "tartci pos a --b-only\n"  # sibling
+            "tartci pos a --dynamic-only\n"  # an unidentified parser's flag is valid after a subcommand
+            "tartci pos --parent-opt\n"  # control: the root parser's flag
+            "```\n", script)
+        self.assertEqual(
+            ["unknown tartci flag '--dynamic-only' for 'pos'",
+             "unknown tartci flag '--common-only' for 'pos'",
+             "unknown tartci flag '--a-only' for 'pos'",
+             "unknown tartci flag '--a-only' for 'pos'",
+             "unknown tartci flag '--b-only' for 'pos'"], self.messages(root))
+
+    def test_a_single_parser_script_with_a_helper_keeps_its_flags_on_the_command(self) -> None:
+        script = (
+            "p = argparse.ArgumentParser()\n"
+            "def add_common(parser):\n"
+            "    parser.add_argument('--common')\n"
+        )
+        root = self.pos_fixture("```sh\ntartci pos --common\n```\n", script)
+        self.assertEqual([], self.messages(root))
+
     def test_nested_subcommand_flags_belong_to_that_subcommand(self) -> None:
         root = self.fixture(
             "```sh\n"
@@ -190,6 +264,7 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
             DISPATCHER.replace("  *) exit 2", "  pos) shift; python3 \"$HERE/scripts/pos.py\" \"$@\" ;;\n  *) exit 2")
         )
         (root / "scripts" / "pos.py").write_text(
+            "p = argparse.ArgumentParser()\n"
             "p.add_argument('--parent-opt')\n"
             "sub = p.add_subparsers()\n"
             "g = sub.add_parser('good')\n"
