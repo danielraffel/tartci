@@ -154,6 +154,17 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
         self.assertIn("'evil' for 'pos'", messages[0])
         self.assertIn("'evil2' for 'pos'", messages[1])
 
+    def test_unknown_top_level_option_is_rejected(self) -> None:
+        root = self.fixture("```sh\ntartci --bogus\ntartci --help\ntartci -V\ntartci --version\n```\n".replace("\\n", "\n"))
+        messages = [str(f) for f in runbook_command_check.validate(root)]
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("unknown tartci option '--bogus'", messages[0])
+
+    def test_global_options_match_the_real_dispatcher(self) -> None:
+        source = (Path(__file__).resolve().parent.parent / "tartci").read_text()
+        for option in runbook_command_check._GLOBAL_OPTIONS:
+            self.assertRegex(source, r"(?m)^\s+[A-Za-z|-]*" + option + r"[|)]", option)
+
 
 if __name__ == "__main__":
     unittest.main()

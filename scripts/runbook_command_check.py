@@ -292,12 +292,20 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
     return unique, None
 
 
+# Top-level options the `tartci` dispatcher accepts as its first argument.
+_GLOBAL_OPTIONS = frozenset({"-h", "--help", "-V", "--version"})
+
+
 def _check_command(args: list[str], specs: dict[str, tuple[set[str], set[str]]]) -> list[str]:
     if not args:
         return []
     top = args[0]
     if top.startswith("-"):
-        return []
+        # Dispatch is keyed by the first argument, so only the dispatcher's own
+        # top-level options are valid there.
+        if top in _GLOBAL_OPTIONS:
+            return []
+        return [f"unknown tartci option {top!r}"]
     if top not in specs:
         return [f"unknown tartci command {top!r}"]
     flags, nested = specs[top]
