@@ -1091,8 +1091,16 @@ cache is no longer mounted or hit; the fleet profiles set
 (m3's held 3.8 GB on 2026-11-14). The per-host disk delta is the new store, up
 to `CCACHE_MAX_SIZE`.
 
-**Seeding a cold host from a peer.** `ccache_layer.py seed` warms a cold store
-from the keys a trusted peer's own promoter recorded. It builds the pull itself:
+**Seeding a cold host from a peer.** `tartci ccache seed --from <host>` warms a
+cold store, and `--dry-run` validates identities and source receipts without
+copying. The command uses the same `ccache_layer.py seed` path as the lanes.
+It defaults to the host's `ccache-layer-state/identity.json` and
+`ccache-layer-state/peers/<host>.identity.json`; override those with
+`TARTCI_CCACHE_IDENTITY_FILE` and `TARTCI_CCACHE_PEER_IDENTITY_FILE` when the
+files live elsewhere. `--force-warm` is retained for explicit operator intent,
+and rerunning a seed is safe because existing keys are never replaced.
+The lower-level `ccache_layer.py seed` warms the store from keys a trusted
+peer's own promoter recorded. It builds the pull itself:
 `ssh <peer>`, then the peer's `<CACHE_ROOT>/ccache-layer-state/promotions/*.keys`
 select files from the fixed source `<CACHE_ROOT>/ccache-layers-v1/shared`, so a
 file in that store that no promotion recorded is never exported. There is no
@@ -1113,7 +1121,6 @@ host already has, result or manifest, always wins. The store is then trimmed to
   lose to the seeded ones. This is checked only when the seed starts: a job that
   settles green during a long seed can still lose a manifest to a seeded one,
   which costs that key a miss, never a wrong object;
-- when the local store already has entries, unless `--force-warm` is given;
 - while another seed holds `seed.lock`.
 
 Every run writes exactly one `ccache_seed` audit event: `seeded` (peer,
