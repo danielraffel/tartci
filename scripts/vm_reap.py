@@ -756,8 +756,12 @@ def reap_diskless_vm_dirs(
     root = tart_home / "vms"
     fixed: list[str] = []
     kept: dict[str, str] = {}
-    if not root.exists():
+    try:
+        root.stat()
+    except FileNotFoundError:
         return [], {}
+    except OSError as exc:
+        return [], {str(root): f"vms_directory_unreadable:{exc}"}
     try:
         candidates = sorted(root.iterdir())
     except OSError as exc:
@@ -1243,6 +1247,53 @@ def build_digest(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         tart_home, prefixes, fix=args.fix, min_age_secs=args.orphan_age_secs
     )
     fixed.extend(diskless_fixed)
+    for name, reason in diskless_kept.items():
+        if reason.startswith("diskless_delete_residue:"):
+            problems.append(f"diskless_delete_residue:{name}")
+            vms.append(
+                {
+                    "name": name,
+                    "state": "diskless",
+                    "owned": True,
+                    "protected": False,
+                    "owner_pid_alive": False,
+                    "age_secs": None,
+                    "stale": True,
+                    "action": "delete_diskless_vm",
+                    "orphan": reason,
+                }
+            )
+        elif reason.startswith("vms_directory_unreadable:"):
+            problems.append(reason)
+            vms.append(
+                {
+                    "name": name,
+                    "state": "unreadable",
+                    "owned": True,
+                    "protected": False,
+                    "owner_pid_alive": None,
+                    "age_secs": None,
+                    "stale": True,
+                    "action": "inspect_vms_directory",
+                    "orphan": reason,
+                }
+            )
+        elif reason.startswith("delete_failed:"):
+            detail = reason.removeprefix("delete_failed:")
+            problems.append(f"fix_failed:delete_diskless_vm:{name}:{detail}")
+            vms.append(
+                {
+                    "name": name,
+                    "state": "diskless",
+                    "owned": True,
+                    "protected": False,
+                    "owner_pid_alive": False,
+                    "age_secs": None,
+                    "stale": True,
+                    "action": "delete_diskless_vm",
+                    "orphan": reason,
+                }
+            )
 
     if not unreadable:
         try:

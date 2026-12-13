@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import io
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import tempfile
@@ -1216,6 +1219,103 @@ class RunnerCensusScopeTests(unittest.TestCase):
 
 
 class DisklessVmDirectoryTests(unittest.TestCase):
+    def make_residue(self, root: Path, name: str = "studio-pulp-gate-01-123-1") -> Path:
+        path = root / "vms" / name
+        path.mkdir(parents=True)
+        for marker in ("config.json", "control.sock", "nvram.bin"):
+            (path / marker).write_text("fixture", encoding="utf-8")
+        os.utime(path, (time.time() - 7200, time.time() - 7200))
+        return path
+
+    def build_digest_for_tart_home(self, tart_home: Path, *extra: str):
+        args = vm_reap.parse_args([
+            "--repo", "danielraffel/tartci",
+            "--state-root", str(tart_home / "state"),
+            "--prefixes", "studio-pulp-gate-",
+            *extra,
+        ])
+        with mock.patch.object(vm_reap, "ensure_tart_home",
+                               return_value={"path": str(tart_home), "source": "test"}), \
+             mock.patch.object(vm_reap.shutil, "which", return_value="/usr/bin/tool"), \
+             mock.patch.object(vm_reap, "tart_vms", return_value=[]), \
+             mock.patch.object(vm_reap, "github_runners", return_value=[]), \
+             mock.patch.object(vm_reap, "diskless_socket_in_use", return_value=False):
+            return vm_reap.build_digest(args)
+
+    def test_digest_surfaces_diskless_residue_as_stale_problem(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tart_home = Path(td) / "tart"
+            self.make_residue(tart_home)
+
+            digest, rc = self.build_digest_for_tart_home(tart_home)
+
+            self.assertEqual(rc, 1, digest)
+            self.assertIn("diskless_delete_residue:studio-pulp-gate-01-123-1", digest["problems"])
+            row = next(row for row in digest["vms"]
+                       if row["name"] == "studio-pulp-gate-01-123-1")
+            self.assertTrue(row["stale"])
+            self.assertEqual(row["action"], "delete_diskless_vm")
+
+    def test_dry_run_prints_diskless_residue_action(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tart_home = Path(td) / "tart"
+            self.make_residue(tart_home)
+            output = io.StringIO()
+            digest, rc = self.build_digest_for_tart_home(tart_home, "--dry-run")
+            self.assertEqual(rc, 1, digest)
+            self.assertIn("diskless_delete_residue:studio-pulp-gate-01-123-1", digest["problems"])
+
+            with mock.patch.object(vm_reap, "build_digest", return_value=(digest, rc)), \
+                 contextlib.redirect_stdout(output):
+                vm_reap.main(["--dry-run"])
+            self.assertIn("would delete_diskless_vm: studio-pulp-gate-01-123-1", output.getvalue())
+
+    def test_failed_diskless_delete_is_a_problem(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tart_home = Path(td) / "tart"
+            residue = self.make_residue(tart_home)
+            with mock.patch.object(vm_reap.shutil, "rmtree", side_effect=OSError("busy")):
+                fixed, kept = vm_reap.reap_diskless_vm_dirs(
+                    tart_home, ["studio-pulp-gate-"], fix=True, min_age_secs=3600
+                )
+
+            self.assertEqual(fixed, [])
+            self.assertEqual(kept, {residue.name: "delete_failed:busy"})
+            with mock.patch.object(vm_reap, "reap_diskless_vm_dirs",
+                                   return_value=(fixed, kept)):
+                digest, rc = self.build_digest_for_tart_home(tart_home, "--fix")
+            self.assertEqual(rc, 1, digest)
+            self.assertIn("fix_failed:delete_diskless_vm:studio-pulp-gate-01-123-1:busy",
+                          digest["problems"])
+
+    def test_unreadable_vms_directory_is_stale_and_actionable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tart_home = Path(td) / "tart"
+            root = tart_home / "vms"
+            kept = {str(root): "vms_directory_unreadable:permission denied"}
+            with mock.patch.object(vm_reap, "reap_diskless_vm_dirs",
+                                   return_value=([], kept)):
+                digest, rc = self.build_digest_for_tart_home(tart_home)
+
+            self.assertEqual(rc, 1, digest)
+            self.assertIn("vms_directory_unreadable:permission denied", digest["problems"])
+            row = next(row for row in digest["vms"] if row["name"] == str(root))
+            self.assertTrue(row["stale"])
+            self.assertEqual(row["action"], "inspect_vms_directory")
+
+    def test_unreadable_vms_root_stat_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tart_home = Path(td) / "tart"
+            root = tart_home / "vms"
+            with mock.patch.object(pathlib.Path, "stat",
+                                   side_effect=OSError("permission denied")):
+                fixed, kept = vm_reap.reap_diskless_vm_dirs(
+                    tart_home, ["studio-pulp-gate-"], fix=False, min_age_secs=3600
+                )
+
+            self.assertEqual(fixed, [])
+            self.assertEqual(kept, {str(root): "vms_directory_unreadable:permission denied"})
+
     def test_reaps_partial_delete_residue_and_keeps_real_disk(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "tart" / "vms"
