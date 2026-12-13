@@ -144,6 +144,26 @@ class RaceTests(WaiterTestCase):
         self.wait("waiter-big", "vm", cores=7, lane="big-ci")
         self.assertEqual(self.agent_build("agent-build-next", cores=1)[0], 0)
 
+    def test_an_interactive_build_may_still_borrow_past_a_waiting_runner(self) -> None:
+        # An interactive build borrows idle gate cores a non-gate runner could
+        # never use, so it yields only to a runner that fits now (it does not
+        # here: 5 + 2 > 6), never to the drain rule.
+        self.knob(True)
+        self.assertEqual(self.agent_build("agent-build", cores=5)[0], 0)
+        self.wait("waiter-fleet-handbook", "vm", cores=2, lane="fleet-handbook-ci")
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "acquire", "--id", "interactive-build",
+             "--cores", "3", "--priority", "build", "--kind", "shipyard-local",
+             "--class", "interactive", "--pid", str(os.getpid()),
+             "--dynamic-lending", "on", "--gate-prompt-reserve-cores", "0",
+             "--store-dir", str(self.store), "--capacity", str(CAPACITY),
+             "--reserved-gate-cores", str(RESERVED), "--capacity-mem-mb", "0",
+             "--agent-floor-cores", "0", "--json"],
+            text=True, capture_output=True, check=False, env=self.env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["capacity"]["non_gate_used_cores"], 8)
+
     def test_a_build_yielding_to_a_runner_takes_a_floor_lease_when_allowed(self) -> None:
         # The build fits the non-gate budget but would leave the runner no
         # room, so it yields; with --allow-floor it runs on a floor lease.

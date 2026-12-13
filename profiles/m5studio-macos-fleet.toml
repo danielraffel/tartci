@@ -427,9 +427,10 @@ runner_group_id = 8
 # time while 11 jobs queued (oldest 112 min): 197 jobs in 24 h, 172 lease
 # denials, all on the 6-core non-gate cap that agent builds filled. Each VM is
 # 2 cores, so both fit the non-gate budget, and rank_vm_waiters lets builds
-# drain toward a waiting runner. Stop rule: back to 1 if a Pulp gate VM lease
-# is denied for cores while both Linux VMs run, or if non-floor agent-build
-# denials on this host double day over day.
+# drain toward a waiting runner. Stop rule: back to 1 if the lane's runner
+# assignment timeouts (both slots booting for one queued job) exceed 10% of
+# its jobs over a day, or if agent-build lease wait p90 on this host doubles
+# day over day.
 # Enabled after the tartci#1438 owner steps for the root-owned setuid Softnet
 # copy and the bootpd lease record (marker `.absent-pre-softnet`, 2026-12-05).
 # The supervisor still refuses any VM that fails its isolation proofs or
@@ -460,7 +461,9 @@ golden_checks = "fleet-ci"
 # (launchd watchdog, scripts/linux_lane_queue_alarm.py); behind running jobs,
 # three times this.
 queued_alarm_seconds = 1800
-runner_idle_timeout_seconds = 300
+# Two slots do not coordinate boots, so with one queued job both may boot;
+# the spare gives its 2 cores back after 2 min instead of 5.
+runner_idle_timeout_seconds = 120
 
 # The support LaunchAgents this host carries (scripts/support_agents.py).
 # Self-update renders and compares them after every update; with bootstrap =
