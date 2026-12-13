@@ -335,6 +335,97 @@ def _common_dir(path: pathlib.Path, runner: Runner,
     return os.path.realpath(proc.stdout.strip())
 
 
+def _private_git_dir(checkout: pathlib.Path) -> pathlib.Path | None:
+    """Return a linked worktree's private git directory, if it is readable."""
+    marker = checkout / ".git"
+    try:
+        text = marker.read_text().strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    value = text[len("gitdir:"):].strip()
+    path = pathlib.Path(value)
+    return (checkout / path).resolve() if not path.is_absolute() else path.resolve()
+
+
+def _git_lock_holders(path: pathlib.Path, runner: Runner,
+                      deadline: float | None = None) -> tuple[bool, bool]:
+    """Return (no holders, observation complete) for a git lock or checkout.
+
+    Every process is enumerated (no command-name filter), so a non-git helper
+    holding the lock or using the checkout as its cwd is seen too.
+    """
+    try:
+        proc = runner(["/usr/sbin/lsof", "-w", "-n", "-P", "-t",
+                       "--", str(path)], capture_output=True, text=True,
+                      timeout=_bounded_timeout(FS_TIMEOUT_S, deadline),
+                      check=False)
+    except TimeoutError:
+        raise
+    except (OSError, subprocess.SubprocessError):
+        return False, False
+    if proc.returncode not in (0, 1) or proc.stderr.strip():
+        return False, False
+    return not proc.stdout.strip(), True
+
+
+def _remove_stale_git_locks(repo: pathlib.Path, checkout: pathlib.Path,
+                            common: str, runner: Runner,
+                            deadline: float | None = None) -> bool:
+    """Remove old locks only after proving they belong to our private worktree."""
+    if _common_dir(checkout, runner, deadline=deadline) != common:
+        return False
+    git_dir = _private_git_dir(checkout)
+    if git_dir is None or not git_dir.is_dir():
+        return False
+    # The marker must name this checkout's own linked-worktree metadata.
+    if git_dir.parent != pathlib.Path(common) / "worktrees":
+        return False
+    try:
+        back = (git_dir / "gitdir").read_text().strip()
+    except OSError:
+        return False
+    if os.path.realpath(back) != os.path.realpath(checkout / ".git"):
+        return False
+    locks = [git_dir / "index.lock", git_dir / "info" / "sparse-checkout.lock"]
+    removed = False
+    now = time.time()
+    for lock in locks:
+        try:
+            age = now - lock.stat().st_mtime
+        except OSError:
+            continue
+        if age <= GIT_TIMEOUT_S:
+            continue
+        clear, complete = _git_lock_holders(lock, runner, deadline)
+        if not complete or not clear:
+            continue
+        clear, complete = _git_lock_holders(checkout, runner, deadline)
+        if not complete or not clear:
+            continue
+        try:
+            lock.unlink()
+        except OSError:
+            continue
+        removed = True
+    return removed
+
+
+def _git_checkout_step(repo: pathlib.Path, checkout: pathlib.Path, common: str,
+                       args: tuple[str, ...], runner: Runner,
+                       deadline: float | None,
+                       sha: str) -> subprocess.CompletedProcess:
+    proc = _git(checkout, *args, runner=runner, deadline=deadline)
+    if proc.returncode == 0 or "File exists" not in proc.stderr:
+        return proc
+    # Only a verified stale lock with a complete, empty holder observation is
+    # removed; otherwise the checkout is preserved and the original error returned.
+    if _remove_stale_git_locks(repo, checkout, common, runner, deadline):
+        return _git(checkout, *args, runner=runner, deadline=deadline)
+    return proc
+
+
 def materialize(repo: pathlib.Path, checkout: pathlib.Path,
                 runner: Runner = subprocess.run,
                 deadline: float | None = None) -> tuple[pathlib.Path | None, str, str | None]:
@@ -392,15 +483,17 @@ def materialize(repo: pathlib.Path, checkout: pathlib.Path,
         if add.returncode != 0:
             return None, f"git worktree add failed: {add.stderr.strip()[:300]}", sha
     try:
-        sparse = _git(checkout, "sparse-checkout", "set", *SPARSE_PATHS,
-                      runner=runner, deadline=deadline)
+        sparse = _git_checkout_step(repo, checkout, common,
+                                    ("sparse-checkout", "set", *SPARSE_PATHS),
+                                    runner, deadline, sha)
     except TimeoutError as exc:
         return None, str(exc), sha
     if sparse.returncode != 0:
         return None, f"git sparse-checkout failed: {sparse.stderr.strip()[:300]}", sha
     try:
-        move = _git(checkout, "checkout", "--detach", "--force", sha,
-                    runner=runner, deadline=deadline)
+        move = _git_checkout_step(repo, checkout, common,
+                                  ("checkout", "--detach", "--force", sha),
+                                  runner, deadline, sha)
     except TimeoutError as exc:
         return None, str(exc), sha
     if move.returncode != 0:

@@ -324,6 +324,104 @@ class Materialize(Isolated):
         self.assertEqual(sha, newer, detail)
         self.assertEqual(git(checkout, "rev-parse", "HEAD"), newer)
 
+    def test_old_private_lock_without_a_holder_is_removed(self):
+        repo = PulpRepo(self.tmp)
+        checkout, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(checkout, detail)
+        lock = pr._private_git_dir(checkout) / "info" / "sparse-checkout.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        os.utime(lock, (time.time() - pr.GIT_TIMEOUT_S - 1,) * 2)
+        with unittest.mock.patch.object(pr, "_git_lock_holders", return_value=(True, True)):
+            self.assertTrue(pr._remove_stale_git_locks(
+                repo.primary, checkout, pr._common_dir(repo.primary, subprocess.run),
+                subprocess.run))
+        self.assertFalse(lock.exists())
+
+    def test_old_lock_is_removed_and_materialization_retries(self):
+        repo = PulpRepo(self.tmp)
+        checkout, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(checkout, detail)
+        lock = pr._private_git_dir(checkout) / "info" / "sparse-checkout.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        os.utime(lock, (time.time() - pr.GIT_TIMEOUT_S - 1,) * 2)
+        with unittest.mock.patch.object(pr, "_git_lock_holders", return_value=(True, True)):
+            refreshed, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(refreshed, detail)
+        self.assertTrue((refreshed / "tools" / "ci" / "build_dir_lock.py").is_file())
+
+    def test_fresh_or_held_private_lock_is_kept(self):
+        repo = PulpRepo(self.tmp)
+        checkout, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(checkout, detail)
+        lock = pr._private_git_dir(checkout) / "info" / "sparse-checkout.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        common = pr._common_dir(repo.primary, subprocess.run)
+        self.assertFalse(pr._remove_stale_git_locks(
+            repo.primary, checkout, common, subprocess.run))
+        self.assertTrue(lock.exists())
+        os.utime(lock, (time.time() - pr.GIT_TIMEOUT_S - 1,) * 2)
+        with unittest.mock.patch.object(pr, "_git_lock_holders", return_value=(False, True)):
+            self.assertFalse(pr._remove_stale_git_locks(
+                repo.primary, checkout, common, subprocess.run))
+        self.assertTrue(lock.exists())
+
+    def test_marker_pointing_outside_worktrees_dir_is_not_trusted(self):
+        repo = PulpRepo(self.tmp)
+        checkout, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(checkout, detail)
+        common = pr._common_dir(repo.primary, subprocess.run)
+        lock = pathlib.Path(common) / "index.lock"
+        lock.write_text("")
+        os.utime(lock, (time.time() - pr.GIT_TIMEOUT_S - 1,) * 2)
+        (checkout / ".git").write_text(f"gitdir: {common}\n")
+        with unittest.mock.patch.object(pr, "_git_lock_holders", return_value=(True, True)):
+            self.assertFalse(pr._remove_stale_git_locks(
+                repo.primary, checkout, common, subprocess.run))
+        self.assertTrue(lock.exists())
+
+    def test_lock_probe_sees_non_git_processes(self):
+        seen = []
+        def fake(argv, **kw):
+            seen.append((argv, kw["timeout"]))
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        pr._git_lock_holders(self.tmp, fake)
+        self.assertNotIn("-c", seen[0][0])
+
+    def test_lock_probe_timeout_is_clamped_to_deadline(self):
+        seen = []
+        def fake(argv, **kw):
+            seen.append(kw["timeout"])
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        pr._git_lock_holders(self.tmp, fake, time.monotonic() + 2)
+        self.assertLessEqual(seen[0], 2)
+        with self.assertRaises(TimeoutError):
+            pr._git_lock_holders(self.tmp, fake, time.monotonic() - 1)
+
+    def test_fresh_lock_error_never_removes_checkout(self):
+        repo = PulpRepo(self.tmp)
+        checkout, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(checkout, detail)
+        lock = pr._private_git_dir(checkout) / "info" / "sparse-checkout.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        real = subprocess.run
+        calls = []
+        def fake(argv, **kw):
+            calls.append(argv)
+            if "sparse-checkout" in argv:
+                return subprocess.CompletedProcess(argv, 128, "", "File exists")
+            return real(argv, **kw)
+        proc = pr._git_checkout_step(
+            repo.primary, checkout, pr._common_dir(repo.primary, subprocess.run),
+            ("sparse-checkout", "set", "x"), fake, None, "HEAD")
+        self.assertEqual(proc.returncode, 128)
+        self.assertTrue(lock.exists())
+        self.assertTrue(checkout.exists())
+        self.assertFalse(any("remove" in a for a in calls))
+
     @testing_support.requires_tomllib
     def test_origin_without_tools_ci_is_refused_and_nothing_runs(self):
         repo = PulpRepo(self.tmp, with_ci=False)
