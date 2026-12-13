@@ -16,6 +16,7 @@ cmd_doctor() {
     fleet) : ;;
   esac
 }
+cmd_one() { [ \"$1\" = --one-only ]; }
 cmd_up() {
   case \"$1\" in
     warm) : ;;
@@ -24,6 +25,7 @@ cmd_up() {
 }
 case \"${1:-help}\" in
   doctor) shift; cmd_doctor \"$@\" ;;
+  one) shift; cmd_one \"$@\" ;;
   up) shift; cmd_up \"$@\" ;;
   *) exit 2 ;;
 esac
@@ -68,13 +70,17 @@ tartci up --only-up
 tartci up warm
 tartci doctor --only-up
 tartci doctor warm
+tartci one --one-only
+tartci one --only-up
+tartci one warm
 ```
 """
         )
         messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(2, len(messages), messages)
+        self.assertEqual(3, len(messages), messages)
         self.assertIn("unknown tartci flag '--only-up' for 'doctor'", messages[0])
         self.assertIn("unknown tartci subcommand 'warm' for 'doctor'", messages[1])
+        self.assertIn("unknown tartci flag '--only-up' for 'one'", messages[2])
 
 
 if __name__ == "__main__":

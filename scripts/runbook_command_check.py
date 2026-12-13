@@ -58,7 +58,7 @@ def _dispatcher_commands(source: str) -> set[str]:
 def _shell_functions(source: str) -> dict[str, str]:
     return {
         m.group(1): m.group("body")
-        for m in re.finditer(r"^([a-z_][a-z0-9_]*)\(\) \{(?P<body>.*?)(?=^}\n|^[a-z_][a-z0-9_]*\(\) \{|\Z)", source, re.M | re.S)
+        for m in re.finditer(r"^([a-z_][a-z0-9_]*)\(\) \{(?P<body>[^\n]*[ ;]\}[ \t]*\n|.*?(?=^}\n|^[a-z_][a-z0-9_]*\(\) \{|\Z))", source, re.M | re.S)
     }
 
 
