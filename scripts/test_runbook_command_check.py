@@ -69,6 +69,16 @@ tartci doctor --renamed-flag
         self.assertIn("unknown tartci flag '--renamed-flag'", messages)
         self.assertIn("path does not exist: scripts/does-not-exist.py", messages)
 
+    def test_positional_choices_define_subcommands(self) -> None:
+        root = self.fixture("```sh\ntartci pos good\ntartci pos bogus\n```\n")
+        (root / "tartci").write_text(
+            DISPATCHER.replace("  *) exit 2", "  pos) shift; python3 \"$HERE/scripts/pos.py\" \"$@\" ;;\n  *) exit 2")
+        )
+        (root / "scripts" / "pos.py").write_text("p.add_argument('action', choices=['good', 'other'])\n")
+        messages = [str(f) for f in runbook_command_check.validate(root)]
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("unknown tartci subcommand 'bogus' for 'pos'", messages[0])
+
     def test_flags_and_subcommands_are_scoped_to_their_command(self) -> None:
         root = self.fixture(
             """```sh

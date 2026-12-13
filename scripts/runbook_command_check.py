@@ -76,6 +76,10 @@ def _forwarded(text: str) -> str:
 def _argparse_subcommands(script: str) -> set[str]:
     """Subcommands an owned Python script registers with argparse."""
     values = set(re.findall(r"add_parser\(\s*[\"']([a-z][a-z0-9-]*)[\"']", script))
+    for call in re.finditer(r"add_argument\(\s*[\"'][a-z][a-z0-9_-]*[\"']\s*,(?P<rest>[^)]*)\)", script):
+        choices = re.search(r"choices\s*=\s*[\[(](?P<items>[^\])]*)[\])]", call.group("rest"))
+        if choices:
+            values.update(re.findall(r"[\"']([a-z][a-z0-9-]*)[\"']", choices.group("items")))
     if "add_parser(" in script:
         for line in re.findall(r"^\s*for\b[^\n]* in \(.*$", script, re.M):
             values.update(re.findall(r"[\"']([a-z][a-z0-9-]*)[\"']", line))
