@@ -649,14 +649,64 @@ cmd_steward_scheduler() { tartci_toml_exec_or_python3 "$HERE/scripts/shipyard_st
 # generation so its launchd agent follows self-updates.
 cmd_queue_saturation() { tartci_toml_exec_or_python3 "$HERE/scripts/gh_queue_saturation.py" "$@"; }
 
-# `tartci ccache <scan|quarantine|reset> [--host-cache | --cache DIR] ...`
+# `tartci ccache <scan|quarantine|reset|seed> [--host-cache | --cache DIR] ...`
 # --host-cache (the default when --cache is absent) is the cache the macOS gate
 # VMs mount: ${TARTCI_CI_CACHE:-~/.cache/pulp-ci}/ccache.
 cmd_ccache() {
   local sub="${1:-}"; shift || true
   case "$sub" in
+    seed)
+      local peer="" dry_run=0 peer_root="${TARTCI_CCACHE_PEER_CACHE_ROOT:-$HOME/.cache/pulp-ci}"
+      local local_identity="${TARTCI_CCACHE_IDENTITY_FILE:-}" peer_identity="${TARTCI_CCACHE_PEER_IDENTITY_FILE:-}" peer_identity_dir="${TARTCI_CCACHE_PEER_IDENTITY_DIR:-}"
+      local max_bytes="${TARTCI_CCACHE_SEED_MAX_BYTES:-20G}" max_size="${TARTCI_CCACHE_MAX_SIZE:-40G}"
+      local timeout="${TARTCI_CCACHE_SEED_TIMEOUT:-3600}" force_warm=0 ssh="${TARTCI_CCACHE_SEED_SSH:-ssh}" arg
+      while [ "$#" -gt 0 ]; do
+        arg="$1"; shift
+        case "$arg" in
+          --from) [ "$#" -gt 0 ] || { echo "tartci ccache seed: --from needs a host" >&2; return 2; }; peer="$1"; shift ;;
+          --from=*) peer="${arg#*=}" ;;
+          --dry-run) dry_run=1 ;;
+          --peer-cache-root) [ "$#" -gt 0 ] || return 2; peer_root="$1"; shift ;;
+          --peer-cache-root=*) peer_root="${arg#*=}" ;;
+          --local-identity) [ "$#" -gt 0 ] || return 2; local_identity="$1"; shift ;;
+          --local-identity=*) local_identity="${arg#*=}" ;;
+          --peer-identity) [ "$#" -gt 0 ] || return 2; peer_identity="$1"; shift ;;
+          --peer-identity=*) peer_identity="${arg#*=}" ;;
+          --max-bytes) [ "$#" -gt 0 ] || return 2; max_bytes="$1"; shift ;;
+          --max-bytes=*) max_bytes="${arg#*=}" ;;
+          --max-size) [ "$#" -gt 0 ] || return 2; max_size="$1"; shift ;;
+          --max-size=*) max_size="${arg#*=}" ;;
+          --timeout) [ "$#" -gt 0 ] || return 2; timeout="$1"; shift ;;
+          --timeout=*) timeout="${arg#*=}" ;;
+          --force-warm) force_warm=1 ;;
+          --ssh) [ "$#" -gt 0 ] || return 2; ssh="$1"; shift ;;
+          --ssh=*) ssh="${arg#*=}" ;;
+          *) echo "usage: tartci ccache seed --from HOST [--dry-run]" >&2; return 2 ;;
+        esac
+      done
+      [ -n "$peer" ] || { echo "tartci ccache seed: --from is required" >&2; return 2; }
+      local cache_root="${CACHE_ROOT:-${TARTCI_CI_CACHE:-${PULP_CI_CACHE:-$HOME/.cache/pulp-ci}}}"
+      local layers_root="${TARTCI_CCACHE_LAYER_ROOT:-$cache_root/ccache-layers-v1}"
+      local state_root="${TARTCI_CCACHE_LAYER_STATE_DIR:-$cache_root/ccache-layer-state}"
+      local_identity="${local_identity:-$state_root/identity.json}"
+      if [ -z "$peer_identity" ]; then
+        if [ -n "$peer_identity_dir" ]; then
+          peer_identity="$peer_identity_dir/$peer.identity.json"
+        else
+          peer_identity="$state_root/peers/$peer.identity.json"
+        fi
+      fi
+      local seed_args=(--root "$layers_root" --state "$state_root" seed --from "$peer"
+        --peer-cache-root "$peer_root" --local-identity "$local_identity"
+        --peer-identity "$peer_identity" --max-bytes "$max_bytes" --max-size "$max_size"
+        --timeout "$timeout" --ssh "$ssh")
+      [ "$force_warm" = 1 ] && seed_args+=(--force-warm)
+      [ "$dry_run" = 1 ] && seed_args+=(--dry-run)
+      tartci_verified_python_run "$HERE/scripts/ccache_layer.py" ${seed_args[@]+"${seed_args[@]}"}
+      return $?
+      ;;
     scan|quarantine|reset) ;;
-    *) echo "usage: tartci ccache <scan|quarantine|reset> [--host-cache|--cache DIR] [--reset] [--force] [--plan] [--wait[=SECS]] [--json]"; return 2 ;;
+    *) echo "usage: tartci ccache <scan|quarantine|reset|seed> [--host-cache|--cache DIR] [--reset] [--force] [--plan] [--wait[=SECS]] [--json]"; return 2 ;;
   esac
   local args=() have_cache=0 have_wait=0 arg
   for arg in "$@"; do
@@ -1670,11 +1720,18 @@ if fleet["managed"]:
             streak = lane.get("streak")
             extra = (f" cause=disk reason={lane.get('reason')}" if lane.get("cause") == "disk"
                      else f" cause={lane.get('cause')}" if lane.get("cause") else "")
+            if lane.get("cause") == "disk":
+                if lane.get("probe_path"):
+                    extra += f" probe_path={lane['probe_path']}"
+                if lane.get("volume_path"):
+                    extra += f" volume={lane['volume_path']}"
             print(
                 f"  lane {lane['label']}: blocked_seconds={lane['blocked_seconds']} "
                 f"streak={'unknown' if streak is None else streak} "
                 f"last_phase={lane.get('last_phase') or '-'}{extra}"
             )
+            if lane.get("cause") == "disk" and int(lane.get("blocked_seconds") or 0) > 600:
+                print(f"  WARNING: lane blocked on disk >10 min ({lane['label']})")
     else:
         print("serving: ok")
     for label in unmeasurable:

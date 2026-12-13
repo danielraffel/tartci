@@ -156,6 +156,8 @@ ccache_write_isolation = true
 # builds run cold: Build step median 51.8 min (n=32) against 5.0 on the other
 # hosts. m1 only finishes first when a job would otherwise wait about 45 min.
 # Return to 600 once the store is seeded and the median is under 15 min.
+# Seed from a trusted peer with `tartci ccache seed --from m5studio`; use
+# `--dry-run` first. See docs/runbook.md, "Seeding a cold host from a peer".
 min_queued_age_seconds = 2700
 # Overflow only (2026-10-16): m1 takes a PR-head job only once it has queued
 # for min_queued_age_seconds (600 s then, 2700 s now). The young-work

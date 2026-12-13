@@ -1390,6 +1390,18 @@ class InstallMacosFleetTests(unittest.TestCase):
         )
         self.assertEqual(0, admitted.returncode, admitted.stderr)
 
+    def test_write_receipt_failure_restores_every_live_install_input(self) -> None:
+        first = self.run_installer("--apply")
+        self.assertEqual(0, first.returncode, first.stderr)
+        receipt = self.home / ".config/tartci/macos-fleet-install.json"
+        profile = self.home / ".config/tartci/macos-fleet-profile.toml"
+        before = {path: path.read_bytes() for path in [receipt, profile, *self.agents.glob("*.plist")]}
+        self.config.write_text(self.config.read_text().replace(
+            f'log_root = "{self.home}/logs"', f'log_root = "{self.home}/logs2"'))
+        failed = self.run_installer("--apply", TARTCI_INSTALL_FAIL_AT="write-receipt")
+        self.assertEqual(70, failed.returncode, failed.stderr)
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+
     def test_sigkill_after_wrapper_is_coherent_on_restart(self) -> None:
         crashed = self.run_installer(
             "--apply", TARTCI_TESTING="1", TARTCI_INSTALL_CRASH_AFTER="wrapper"
@@ -1978,6 +1990,7 @@ class InstallMacosFleetTests(unittest.TestCase):
         helper_config.write_text(
             self.config.read_text()
             .replace(f'tart_home = "{self.home}/VMs"', 'tart_home = "/Volumes/Example/VMs"')
+            .replace(f'cache_root = "{self.home}/cache"', 'cache_root = "/Volumes/Example/cache"')
             .replace("[github_app]", textwrap.dedent(f"""\
                 [launch_helper]
                 path = "{bundle}"

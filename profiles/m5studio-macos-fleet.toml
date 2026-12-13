@@ -2,8 +2,8 @@
 # profile. Since 2026-10-01 the Tart store, the Pulp checkout and agent worktrees
 # live on the external 4 TB APFS volume /Volumes/Atelier (owners disabled, not
 # encrypted), the same shape as M3's /Volumes/Workshop under a different volume
-# name. cache_root and log_root stay on the internal disk, as on M3. See
-# pulp-planning 2026-09-28-m5studio-host-bringup-plan.md §9.
+# name. The lane cache is on Atelier beside the Tart store. Existing data in
+# the former home-volume cache is left in place for the operator to remove.
 schema = 1
 name = "m5studio-macos-fleet"
 
@@ -28,7 +28,7 @@ external_root = "/Volumes/Atelier"
 # Report-only: warn, admit and journal a would_refuse row. Refuse mode is not
 # reachable from config yet (runbook: Keeping builds and caches on the external volume).
 external_only_mode = "report"
-cache_root = "/Users/danielraffel/.cache/pulp-ci"
+cache_root = "/Volumes/Atelier/ci/pulp-ci"
 log_root = "/Users/danielraffel/Library/Logs/tartci"
 # Measured 2026-09-21: of 209 assignment-scan failures on this host in 24h,
 # 184 (88%) were a single GitHub call exceeding the generic 15-second default,
