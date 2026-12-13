@@ -695,7 +695,7 @@ cmd_ccache() {
         --timeout "$timeout" --ssh "$ssh")
       [ "$force_warm" = 1 ] && seed_args+=(--force-warm)
       [ "$dry_run" = 1 ] && seed_args+=(--dry-run)
-      tartci_verified_python_run "$HERE/scripts/ccache_layer.py" "${seed_args[@]}"
+      tartci_verified_python_run "$HERE/scripts/ccache_layer.py" ${seed_args[@]+"${seed_args[@]}"}
       return $?
       ;;
     scan|quarantine|reset) ;;
