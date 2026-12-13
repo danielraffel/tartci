@@ -78,6 +78,7 @@ import secret_files  # noqa: E402 - reads keychain.env without leaking a value
 from python_child import child_python  # noqa: E402 - the interpreter children start with
 import fleet_source  # noqa: E402 - resolves the optional private fleet source
 import fleet_source_sync  # noqa: E402 - exports the private fleet source per commit
+import heartbeat_phases  # noqa: E402 - shared Linux heartbeat vocabulary
 from git_object_id import is_full_object_id  # noqa: E402
 
 try:
@@ -99,6 +100,9 @@ DEFAULT_STALE_HOURS = 24
 DEFAULT_WAIT_SECONDS = 90 * 60
 # While the drain waits on the same lanes, a receipt step at least this often.
 WAIT_IDLE_NOTE_SECONDS = 5 * 60
+# An unrecognised heartbeat must never hold an update indefinitely. This is a
+# separate bound from the normal mid-job wait because the phase may be idle.
+DEFAULT_WAIT_IDLE_UNKNOWN_PHASE_SECONDS = 20 * 60
 DEFAULT_POLL_SECONDS = 45
 # Queue-light: a host drains for an update only while at most this many queued
 # self-hosted gate jobs it serves are waiting fleet-wide (gate-queue.json, the
@@ -560,6 +564,7 @@ class Config:
     rate_hours: float = DEFAULT_RATE_HOURS
     stale_hours: float = DEFAULT_STALE_HOURS
     wait_seconds: int = DEFAULT_WAIT_SECONDS
+    wait_idle_unknown_phase_seconds: int = DEFAULT_WAIT_IDLE_UNKNOWN_PHASE_SECONDS
     poll_seconds: int = DEFAULT_POLL_SECONDS
     queue_light_max_jobs: int = QUEUE_LIGHT_MAX_JOBS
     queue_heavy_max_defer_seconds: int = QUEUE_HEAVY_MAX_DEFER_SECONDS
@@ -761,7 +766,7 @@ def load_config(home: Path, settings: Path | None = None) -> Config:
     if path.is_file() and tomllib is not None:
         data = tomllib.loads(path.read_text())
         cfg.peers = {str(k): str(v) for k, v in (data.get("peers") or {}).items()}
-        for key in ("soak_seconds", "wait_seconds", "poll_seconds", "queue_light_max_jobs",
+        for key in ("soak_seconds", "wait_seconds", "wait_idle_unknown_phase_seconds", "poll_seconds", "queue_light_max_jobs",
                     "queue_heavy_max_defer_seconds"):
             if isinstance(data.get(key), int) and not isinstance(data.get(key), bool):
                 setattr(cfg, key, data[key])
@@ -2107,6 +2112,34 @@ def mid_job_lanes(plan_text: str) -> list[str]:
                 break
             rows.append(line.strip()[:300])
     return rows
+
+
+_UNKNOWN_HEARTBEAT_PHASE = re.compile(r"unrecognised heartbeat phase ['\"]([^'\"]+)['\"]")
+
+
+def wait_idle_rows(rows: list[str]) -> tuple[list[str], list[str]]:
+    """Split plan rows into genuinely busy rows and unknown phase rows.
+
+    ``pool off --plan`` historically rendered every unknown heartbeat as a
+    mid-job row. Linux's ``pool-off`` is an intentional idle state, so use the
+    shared vocabulary before deciding whether the drain must keep waiting.
+    """
+    busy: list[str] = []
+    unknown: list[str] = []
+    for row in rows:
+        match = _UNKNOWN_HEARTBEAT_PHASE.search(row)
+        if not match:
+            busy.append(row)
+            continue
+        phase = match.group(1)
+        classification = heartbeat_phases.classify(phase)
+        if classification in (heartbeat_phases.IDLE, heartbeat_phases.TERMINAL):
+            continue
+        if classification is None:
+            unknown.append(phase)
+        else:
+            busy.append(row)
+    return busy, unknown
 
 
 def launcher_ack_path(cfg: Config) -> Path:
@@ -5707,6 +5740,7 @@ class Run:
         deadline = started + self.cfg.wait_seconds
         waiting_on: list[str] | None = None
         noted = started
+        unknown_started: dict[str, float] = {}
         while True:
             plan = tartci(self.cfg, self.sys, "pool", "off", "--plan", *self.flag)
             if plan.rc == 0:
@@ -5723,20 +5757,39 @@ class Run:
             # Say what the drain waits on, once per change: a receipt that
             # reads only "drain" for half an hour looks stuck (m1, 2026-10-16,
             # waiting on one Forge gate job).
-            busy = mid_job_lanes(f"{plan.out}\n{plan.err}")
+            rows = mid_job_lanes(f"{plan.out}\n{plan.err}")
+            busy_rows, unknown_phases = wait_idle_rows(rows)
+            # An exit-12 plan without its lane section is still an unknown
+            # refusal; retain the historical bounded wait instead of treating
+            # malformed output as proof that the pool is idle.
+            if not rows:
+                busy_rows = ["an owned lane (not named)"]
+            now = self.sys.now()
+            unknown_started = {phase: unknown_started.get(phase, now)
+                               for phase in unknown_phases}
+            expired = [phase for phase, since in unknown_started.items()
+                       if now - since >= self.cfg.wait_idle_unknown_phase_seconds]
+            if expired:
+                phase = expired[0]
+                self.receipt.step("wait-idle", f"wait_idle_unknown_phase:{phase}", ok=False)
+                raise Refused(f"wait-idle unknown heartbeat phase {phase!r} exceeded "
+                              f"{self.cfg.wait_idle_unknown_phase_seconds}s")
+            busy = busy_rows + [f"unknown heartbeat phase {phase!r}" for phase in unknown_phases]
+            if not busy:
+                break
             lanes = "; ".join(busy) or "an owned lane (not named)"
             if busy != waiting_on:
                 waiting_on = busy
-                noted = self.sys.now()
+                noted = now
                 self.receipt.step("wait-idle", "waiting on " + lanes)
-            elif self.sys.now() - noted >= WAIT_IDLE_NOTE_SECONDS:
+            elif now - noted >= WAIT_IDLE_NOTE_SECONDS:
                 # Unchanged, but say so: m1 on 2026-10-22 waited on one job
                 # with steps at 08:00 and 08:55 and nothing between, which
                 # reads as a hung update.
-                noted = self.sys.now()
+                noted = now
                 self.receipt.step("wait-idle", f"still waiting on {lanes}, "
                                   f"{int((noted - started) // 60)} min")
-            if self.sys.now() >= deadline:
+            if now >= deadline:
                 drain_timeout_alert(self.cfg, self.me, busy, self.sys.now() - started,
                                     self.sys.now())
                 raise Failed(f"a lane was still mid-job after {self.cfg.wait_seconds}s: "
