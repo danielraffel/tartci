@@ -1952,6 +1952,20 @@ class PeerTurnReplayTests(Base):
         self.assertEqual(0, self._pause_cli("--resume")[0])
         self.assertFalse((state / "scheduled-pause.json").exists())
 
+    def test_peer_marker_keeps_a_legacy_pause_without_a_timestamp_like_the_local_host(self) -> None:
+        import subprocess  # noqa: PLC0415
+        state = self.home / "peer" / ".tartci" / "state" / "self-update"
+        state.mkdir(parents=True)
+        (state / "scheduled-pause.json").write_text(json.dumps({"at": "x", "reason": "held"}))
+        self.assertIsNotNone(su.active_pause(state, time.time() + 10 * 86400))
+        # A clock that advances 10s per read: a fallback of "now + 1s" would lapse at once.
+        script = ("import time\n_t = [1.0e9]\ndef _now():\n    _t[0] += 10\n    return _t[0]\n"
+                  "time.time = _now\n" + su._PEER_PAUSED)
+        out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True,
+                             env={"TARTCI_HOME": str(self.home / "peer" / ".tartci"),
+                                  "PATH": "/usr/bin:/bin"}).stdout
+        self.assertEqual("paused", out.strip())
+
     def test_a_peer_mid_update_still_holds_the_turn_even_paused(self) -> None:
         # Control: a live update marker wins over the drain's age and the pause.
         self.sys.peers["m5"] = {"state": "draining", "participating": False}

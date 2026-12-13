@@ -1497,7 +1497,7 @@ _PEER_PAUSED = (
     "    try: return d.datetime.strptime(str(x), \"%Y-%m-%dT%H:%M:%SZ\").replace(tzinfo=d.timezone.utc).timestamp()\n"
     "    except ValueError: return 0.0\n"
     "if isinstance(v, dict) and v.get(\"reason\"):\n"
-    f"    at = t(v.get(\"paused_at\") or v.get(\"at\")); expires = t(v.get(\"expires_at\")) or (at + {MAX_PAUSE_SECONDS} if at else time.time() + 1)\n"
+    f"    at = t(v.get(\"paused_at\") or v.get(\"at\")); expires = t(v.get(\"expires_at\")) or (at + {MAX_PAUSE_SECONDS} if at else float(\"inf\"))\n"
     "    if time.time() < expires: print(\"paused\")\n")
 _PEER_MARKER = ('date +%s; cat "${TARTCI_HOME:-$HOME/.tartci}/state/self-update/active.json" '
                 '2>/dev/null || true; echo; echo "' + WAITING_SEPARATOR + '"; '
