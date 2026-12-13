@@ -529,6 +529,8 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   lease_cores="$(tartci_vm_lease_cores tart-linux)"
   lease_mem="$(tartci_vm_lease_mem_mb tart-linux)"
   lease_priority="$(tartci_vm_lease_priority "$LABELS")"
+  tartci_vm_lease_waiter_register "${TARTCI_QUEUE_LANE_ID:-tart-linux}" \
+    "$lease_cores" tart-linux-vm "$lease_priority" "$LABELS" "$lease_mem"
   CURRENT_VM="$vm"
   CURRENT_STATE_DIR="$state_dir"
   CURRENT_LEASE_ACTIVE=1

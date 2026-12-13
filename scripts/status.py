@@ -371,6 +371,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"{lease_capacity.get('used_cores', 0)}/"
                 f"{lease_capacity.get('total_cores', '?')} cores used"
             )
+        for wait in (data.get("leases") or {}).get("ci_runner_waits", []):
+            print(wait["message"])
     return 0
 
 
