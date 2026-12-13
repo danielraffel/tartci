@@ -285,11 +285,12 @@ def stranded_work_status(home: Path) -> dict[str, Any]:
         return {"state": "unreadable"}
     if not isinstance(value, dict):
         return {"state": "unreadable"}
-    try:
-        float(value.get("checked_at") or 0)
-        counts = value.get("counts") or {}
-        sum(int(v) for v in counts.values())
-    except (AttributeError, TypeError, ValueError):
+    def number(v: Any) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    counts = value.get("counts") or {}
+    if not number(value.get("checked_at") or 0) or not isinstance(counts, dict) \
+            or not all(number(v) for v in counts.values()):
         return {"state": "unreadable"}
     return value
 

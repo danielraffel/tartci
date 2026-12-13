@@ -416,7 +416,7 @@ class StrandedWorkStatusTests(unittest.TestCase):
     def test_malformed_state_is_unreadable_not_a_crash(self):
         import status
         for body in ('{"checked_at": "soon"}', '{"checked_at": [1]}',
-                     '{"counts": {"unpushed-commits": "many"}}', '{"counts": 3}', '[1]'):
+                     '{"counts": {"unpushed-commits": "many"}}', '{"counts": 3}', '{"counts": {"unpushed-commits": "2"}}', '{"checked_at": "1"}', '[1]'):
             with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
                 home = pathlib.Path(tmp)
                 (home / "state").mkdir()
