@@ -172,5 +172,40 @@ class StrandedWorkTests(unittest.TestCase):
         self.assertEqual(result["worktrees"][0]["classification"], "dirty-idle")
 
 
+class InstallerShadowTests(unittest.TestCase):
+    def test_a_label_loaded_from_another_plist_is_booted_out_and_reinstalled(self) -> None:
+        root = pathlib.Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            agents = td / "agents"
+            double = td / "launchctl-double"
+            calls = td / "calls"
+            loaded = td / "loaded"
+            double.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> '{calls}'\n"
+                f"case \"$1\" in print) [ -f '{loaded}' ] && printf '\\tpath = %s\\n' \"$(cat '{loaded}')\" ;; "
+                f"bootstrap) printf '%s' \"$3\" > '{loaded}' ;; bootout) rm -f '{loaded}' ;; esac\n")
+            double.chmod(0o755)
+            env = {**os.environ, "HOME": str(td / "home"), "TARTCI_AGENTS_DIR": str(agents),
+                   "TARTCI_LAUNCHCTL_BIN": str(double)}
+            (td / "home").mkdir()
+            script = str(root / "scripts" / "install_stranded_work_agent.sh")
+            run = lambda: subprocess.run(["bash", script, "--install"], check=True, env=env,
+                                         capture_output=True)
+            run()  # a clean install: the target file now matches the rendered plist
+            loaded.write_text("/elsewhere/stranded-work.plist")  # launchd now holds another path
+            calls.write_text("")
+            run()
+            log = calls.read_text()
+            self.assertIn("bootout", log)
+            self.assertEqual(loaded.read_text(),
+                             str(agents / "com.danielraffel.tartci.stranded-work.plist"))
+            self.assertEqual(log.count("bootstrap"), 1)
+            calls.write_text("")
+            run()  # converged now: left strictly alone
+            self.assertNotIn("bootout", calls.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
