@@ -106,14 +106,15 @@ def _remote_branch(path: pathlib.Path, branch: str, runner: Runner) -> Tuple[boo
     return exists, f"origin/{branch}" if exists else None
 
 
-def _count_from(path: pathlib.Path, base: str, runner: Runner) -> int:
+def _count_from(path: pathlib.Path, base: str, runner: Runner) -> Optional[int]:
+    """Commits in HEAD beyond `base`; None when git cannot say."""
     if not base:
-        return 0
+        return None
     value = _git(["rev-list", "--count", f"{base}..HEAD"], path, runner)
     try:
         return int(value)
     except ValueError:
-        return 0
+        return None
 
 
 def _unpushed(path: pathlib.Path, runner: Runner) -> Optional[int]:
@@ -142,11 +143,11 @@ def _failed_row(path: pathlib.Path, reason: str) -> Dict[str, Any]:
             "open_pr": None, "classification": "unknown"}
 
 
-def _ahead(path: pathlib.Path, runner: Runner) -> Tuple[int, int]:
+def _ahead(path: pathlib.Path, runner: Runner) -> Tuple[Optional[int], Optional[int]]:
+    """(commits beyond upstream or origin/main, commits beyond origin/main); None when unreadable."""
     upstream = _git(["rev-parse", "--verify", "@{upstream}"], path, runner)
     main = _git(["rev-parse", "--verify", "origin/main"], path, runner)
-    return (_count_from(path, upstream or main, runner) if upstream or main else 0,
-            _count_from(path, main, runner) if main else 0)
+    return _count_from(path, upstream or main, runner), _count_from(path, main, runner)
 
 
 def _last_commit(path: pathlib.Path, runner: Runner) -> Optional[str]:
@@ -255,10 +256,11 @@ def scan(config: Dict[str, List[pathlib.Path]], *, now: Optional[float] = None,
                 idle = now - stamp.timestamp() > 24 * 3600
             except ValueError:
                 pass
-        if not readable or unpushed is None:
+        if not readable or unpushed is None or ahead is None or main_ahead is None:
             classification = "unknown"
-        elif detached and main_ahead and not remote:
-            # Reachable only from a non-origin remote: no PR lookup is possible.
+        elif main_ahead and not remote and not unpushed:
+            # Held only by a non-origin remote (a fork) or another origin branch:
+            # there is no origin branch to look a PR up by.
             classification = "unknown"
         elif unpushed:
             classification = "unpushed-commits"
@@ -270,7 +272,7 @@ def scan(config: Dict[str, List[pathlib.Path]], *, now: Optional[float] = None,
             classification = "dirty-idle"
         else:
             classification = "ok"
-        rows.append({"path": str(resolved), "branch": branch, "ahead": ahead,
+        rows.append({"path": str(resolved), "branch": branch, "ahead": ahead or 0,
                      "unpushed_commits": unpushed or 0,
                      "last_commit": last, "dirty": dirty, "remote_branch": remote,
                      "remote_ref": remote_ref, "open_pr": pr_open,

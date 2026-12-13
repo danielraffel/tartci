@@ -195,6 +195,45 @@ class StrandedWorkTests(unittest.TestCase):
         row = self.scan_lanes(runner=broken)["worktrees"][0]
         self.assertEqual(row["classification"], "unknown")
 
+    def test_a_branch_held_only_by_another_remote_is_unknown_never_ok(self) -> None:
+        lane = self.clone("forked", "feature/forked")
+        other = self.tmp / "fork.git"
+        self.git("init", "--bare", str(other))
+        self.git("-C", str(lane), "remote", "add", "fork", str(other))
+        self.git("-C", str(lane), "push", "fork", "feature/forked")
+        self.git("-C", str(lane), "fetch", "fork")
+        row = self.scan_lanes(pr_client=["fake"], runner=self.fake_prs([]))["worktrees"][0]
+        self.assertEqual(row["unpushed_commits"], 0)
+        self.assertEqual(row["classification"], "unknown")
+
+    def test_a_branch_held_by_another_origin_branch_is_unknown(self) -> None:
+        lane = self.clone("renamed", "feature/renamed")
+        self.git("-C", str(lane), "push", "origin", "feature/renamed:refs/heads/feature/other")
+        self.git("-C", str(lane), "fetch", "origin")
+        row = self.scan_lanes(pr_client=["fake"], runner=self.fake_prs([]))["worktrees"][0]
+        self.assertEqual(row["classification"], "unknown")
+
+    def test_an_unpushed_branch_with_no_remote_stays_unpushed(self) -> None:
+        # Control: the no-remote case is still an unpushed-commits finding.
+        self.clone("local", "feature/local")
+        row = self.scan_lanes()["worktrees"][0]
+        self.assertEqual(row["classification"], "unpushed-commits")
+
+    def test_an_unreadable_ahead_count_is_unknown_never_current(self) -> None:
+        lane = self.clone("count", "feature/count")
+        self.git("-C", str(lane), "push", "-u", "origin", "feature/count")
+        real = subprocess.run
+
+        def broken(command, **kwargs):
+            if "rev-list" in command and "--not" not in command:
+                return subprocess.CompletedProcess(command, 128, "", "fatal")
+            return real(command, **kwargs)
+        row = self.scan_lanes(runner=broken)["worktrees"][0]
+        self.assertEqual(row["classification"], "unknown")
+        # Control: the same checkout with working git is a real finding.
+        ok = self.scan_lanes()["worktrees"][0]
+        self.assertEqual(ok["classification"], "pr-unknown")
+
     def test_primary_repo_worktrees_are_scanned(self) -> None:
         primary = self.clone("primary", "feature/primary")
         extra = self.tmp / "extra-wt"
