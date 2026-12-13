@@ -11,9 +11,20 @@ import runbook_command_check
 
 
 DISPATCHER = """#!/bin/sh
-cmd_doctor() { case \"$1\" in fleet) : ;; esac; }
+cmd_doctor() {
+  case \"$1\" in
+    fleet) : ;;
+  esac
+}
+cmd_up() {
+  case \"$1\" in
+    warm) : ;;
+  esac
+  [ \"$2\" = --only-up ]
+}
 case \"${1:-help}\" in
   doctor) shift; cmd_doctor \"$@\" ;;
+  up) shift; cmd_up \"$@\" ;;
   *) exit 2 ;;
 esac
 """
@@ -49,6 +60,21 @@ tartci doctor --renamed-flag
         messages = "\n".join(str(finding) for finding in findings)
         self.assertIn("unknown tartci flag '--renamed-flag'", messages)
         self.assertIn("path does not exist: scripts/does-not-exist.py", messages)
+
+    def test_flags_and_subcommands_are_scoped_to_their_command(self) -> None:
+        root = self.fixture(
+            """```sh
+tartci up --only-up
+tartci up warm
+tartci doctor --only-up
+tartci doctor warm
+```
+"""
+        )
+        messages = [str(f) for f in runbook_command_check.validate(root)]
+        self.assertEqual(2, len(messages), messages)
+        self.assertIn("unknown tartci flag '--only-up' for 'doctor'", messages[0])
+        self.assertIn("unknown tartci subcommand 'warm' for 'doctor'", messages[1])
 
 
 if __name__ == "__main__":

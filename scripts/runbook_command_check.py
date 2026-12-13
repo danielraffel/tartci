@@ -34,49 +34,108 @@ class Finding:
         return f"{self.path}:{self.line}: {self.message}"
 
 
-def _dispatcher_commands(source: str) -> set[str]:
+_ARM = r"^\s{2}([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)\)\s(?P<rest>[^\n]*)"
+_FLAG = r"(?<![A-Za-z0-9_])--[a-z][a-z0-9-]*"
+_SCRIPT_REF = r"(?:scripts|providers)/[A-Za-z0-9_./-]+\.(?:py|sh)"
+
+
+def _dispatcher_arms(source: str) -> dict[str, str]:
+    """Map each dispatcher command name to the text of its case arm."""
     match = re.search(r"case \"?\$\{1:-help\}\"? in(?P<body>.*?)\nesac", source, re.S)
     if not match:
-        return set()
-    commands: set[str] = set()
-    for arm in re.finditer(r"^\s{2}([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)\)\s", match.group("body"), re.M):
-        commands.update(arm.group(1).split("|"))
-    return commands
+        return {}
+    arms: dict[str, str] = {}
+    for arm in re.finditer(_ARM, match.group("body"), re.M):
+        for name in arm.group(1).split("|"):
+            arms[name] = arm.group("rest")
+    return arms
 
 
-def _command_specs(source: str) -> tuple[set[str], dict[str, set[str]]]:
-    """Return parser option spelling and nested subcommands from tartci source."""
-    flags = set(re.findall(r"(?<![A-Za-z0-9_])--[a-z][a-z0-9-]*", source))
-    flags.update(re.findall(r"(?<![A-Za-z0-9_])-\-[a-z][a-z0-9-]*", source))
-    subcommands: dict[str, set[str]] = {}
-    for function in re.finditer(r"^cmd_([a-z0-9-]+)\(\) \{(?P<body>.*?)(?=^}\n|\Z)", source, re.M | re.S):
-        name = function.group(1)
-        values: set[str] = set()
-        body = function.group("body")
-        for case in re.finditer(r"^\s*([^\n]+)\)\s", body, re.M):
-            for value in case.group(1).split("|"):
-                value = value.strip().strip('"')
-                if re.fullmatch(r"[a-z][a-z0-9-]*", value):
-                    values.add(value)
-        subcommands[name] = values
-    return flags, subcommands
+def _dispatcher_commands(source: str) -> set[str]:
+    return set(_dispatcher_arms(source))
 
 
-def _parser_source(root: Path) -> str:
+def _shell_functions(source: str) -> dict[str, str]:
+    return {
+        m.group(1): m.group("body")
+        for m in re.finditer(r"^([a-z_][a-z0-9_]*)\(\) \{(?P<body>.*?)(?=^}\n|^[a-z_][a-z0-9_]*\(\) \{|\Z)", source, re.M | re.S)
+    }
+
+
+def _read_script(root: Path, ref: str) -> str:
+    path = root / ref
+    return path.read_text(errors="replace") if path.is_file() else ""
+
+
+def _argparse_subcommands(script: str) -> set[str]:
+    """Subcommands an owned Python script registers with argparse."""
+    values = set(re.findall(r"add_parser\(\s*[\"']([a-z][a-z0-9-]*)[\"']", script))
+    if "add_parser(" in script:
+        for line in re.findall(r"^\s*for\b[^\n]* in \(.*$", script, re.M):
+            values.update(re.findall(r"[\"']([a-z][a-z0-9-]*)[\"']", line))
+    return values
+
+
+def _command_specs(root: Path, source: str) -> dict[str, tuple[set[str], set[str]]]:
+    """Return, per dispatcher command, its own option spellings and subcommands.
+
+    A command owns its dispatcher arm, the shell function it calls (and the
+    functions that one calls), and the scripts any of those reference.  Options
+    and nested subcommands from other commands are never visible to it.
+    """
+    functions = _shell_functions(source)
+    specs: dict[str, tuple[set[str], set[str]]] = {}
+    for name, arm in _dispatcher_arms(source).items():
+        texts = [arm]
+        seen_functions: set[str] = set()
+        seen_scripts: set[str] = set()
+        pending = [arm]
+        own_function = f"cmd_{name.replace('-', '_')}"
+        subcommands: set[str] = set()
+        queue = [own_function] + re.findall(r"\b(cmd_[a-z0-9_]+)\b", arm)
+        while queue or pending:
+            if pending:
+                text = pending.pop()
+                for ref in re.findall(_SCRIPT_REF, text):
+                    if ref not in seen_scripts:
+                        seen_scripts.add(ref)
+                        body = _read_script(root, ref)
+                        texts.append(body)
+                        pending.append(body)
+                continue
+            fn = queue.pop()
+            if fn in seen_functions or fn not in functions:
+                continue
+            seen_functions.add(fn)
+            body = functions[fn]
+            texts.append(body)
+            pending.append(body)
+            queue.extend(re.findall(r"\b([a-z_][a-z0-9_]*)\b", body))
+            if fn == own_function:
+                for case in re.finditer(r"^\s*([^\n]+)\)\s", body, re.M):
+                    for value in case.group(1).split("|"):
+                        value = value.strip().strip('"')
+                        if re.fullmatch(r"[a-z][a-z0-9-]*", value):
+                            subcommands.add(value)
+        flags: set[str] = set()
+        for text in texts:
+            flags.update(re.findall(_FLAG, text))
+        for ref in seen_scripts:
+            subcommands.update(_argparse_subcommands(_read_script(root, ref)))
+        specs[name] = (flags, subcommands)
+    return specs
+
+
+def _documented_subcommands(root: Path) -> dict[str, set[str]]:
+    """Subcommands the repository's own text documents as `tartci <cmd> <sub>`."""
     parts = [(root / "tartci").read_text()]
     for directory in (root / "scripts", root / "providers"):
         for path in directory.rglob("*"):
-            if path.is_file() and path.suffix in {".py", ".sh", ".lib.sh"}:
+            if path.is_file() and path.suffix in {".py", ".sh"}:
                 parts.append(path.read_text(errors="replace"))
-    return "\n".join(parts)
-
-
-def _documented_subcommands(source: str) -> set[str]:
-    values: set[str] = set()
-    for match in re.finditer(r"\btartci\s+[a-z][a-z0-9-]*\s+(?:<)?([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)", source):
-        values.update(match.group(1).split("|"))
-    for match in re.finditer(r"[<\[]([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)+)[>\]]", source):
-        values.update(match.group(1).split("|"))
+    values: dict[str, set[str]] = {}
+    for match in re.finditer(r"\btartci\s+([a-z][a-z0-9-]*)\s+(?:<)?([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)", "\n".join(parts)):
+        values.setdefault(match.group(1), set()).update(match.group(2).split("|"))
     return values
 
 
@@ -134,21 +193,21 @@ def _tartci_tokens(command: str) -> list[str] | None:
     return None
 
 
-def _check_command(args: list[str], commands: set[str], flags: set[str], subcommands: dict[str, set[str]]) -> list[str]:
+def _check_command(args: list[str], specs: dict[str, tuple[set[str], set[str]]]) -> list[str]:
     if not args:
         return []
     top = args[0]
     if top.startswith("-"):
         return []
-    errors: list[str] = []
-    if top not in commands:
+    if top not in specs:
         return [f"unknown tartci command {top!r}"]
+    flags, nested = specs[top]
+    errors: list[str] = []
     for token in args[1:]:
         if token.startswith("--"):
             name = token.split("=", 1)[0]
             if name != "--" and name not in flags:
-                errors.append(f"unknown tartci flag {name!r}")
-    nested = subcommands.get(top, set())
+                errors.append(f"unknown tartci flag {name!r} for {top!r}")
     if nested:
         first = next((token for token in args[1:] if not token.startswith("-")), "")
         if first and re.fullmatch(r"[A-Za-z][A-Za-z0-9_./:-]*", first) and first not in nested and not re.match(r"^[A-Z_][A-Z0-9_/-]*$", first):
@@ -168,11 +227,10 @@ def _path_candidates(text: str):
 def validate(root: Path) -> list[Finding]:
     tartci = root / "tartci"
     source = tartci.read_text()
-    commands = _dispatcher_commands(source)
-    parser_source = _parser_source(root)
-    flags, subcommands = _command_specs(parser_source)
-    all_subcommands = (set().union(*subcommands.values()) if subcommands else set()) | _documented_subcommands(parser_source)
-    subcommands = {name: values | all_subcommands for name, values in subcommands.items()}
+    specs = _command_specs(root, source)
+    for name, values in _documented_subcommands(root).items():
+        if name in specs:
+            specs[name] = (specs[name][0], specs[name][1] | values)
     findings: list[Finding] = []
     for path in _prose_files(root):
         text = path.read_text(errors="replace")
@@ -180,7 +238,7 @@ def validate(root: Path) -> list[Finding]:
             args = _tartci_tokens(command)
             if args is None:
                 continue
-            for error in _check_command(args, commands, flags, subcommands):
+            for error in _check_command(args, specs):
                 findings.append(Finding(path.relative_to(root), line, error))
         for value in _path_candidates(text):
             if any(char in value for char in "*{}"):
