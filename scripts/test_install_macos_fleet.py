@@ -1956,6 +1956,7 @@ class InstallMacosFleetTests(unittest.TestCase):
         helper_config.write_text(
             self.config.read_text()
             .replace(f'tart_home = "{self.home}/VMs"', 'tart_home = "/Volumes/Example/VMs"')
+            .replace(f'cache_root = "{self.home}/cache"', 'cache_root = "/Volumes/Example/cache"')
             .replace("[github_app]", textwrap.dedent(f"""\
                 [launch_helper]
                 path = "{bundle}"
