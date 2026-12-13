@@ -695,7 +695,7 @@ def _declared_volume(path: str) -> str:
     """Return a stable volume hint for profile paths, including absent paths."""
     value = PurePosixPath(path)
     if len(value.parts) >= 3 and value.parts[1] == "Volumes":
-        return "/".join(value.parts[:3])
+        return "/" + "/".join(value.parts[1:3])
     return "/"
 
 

@@ -3169,6 +3169,17 @@ class MacosFleetLaneTests(unittest.TestCase):
                 (Path(raw) / "r1.disk-admission.json").write_text(body)
                 self.assertEqual(fleet.disk_denial_details(raw, "r1", blocked), {})
 
+    def test_disk_probe_allowlist_accepts_a_volumes_mount_path(self) -> None:
+        host = {
+            "home": "/Users/x",
+            "tart_home": "/Volumes/Atelier/VMs",
+            "cache_root": "/Volumes/Other/cache",
+        }
+        fleet.validate_disk_probe_volumes(host, [{
+            "id": "pulp-gate",
+            "disk_probe_allow_volumes": ["/Volumes/Other"],
+        }])
+
     def test_lane_cache_root_through_a_symlink_is_refused(self) -> None:
         # A lane root reached through a link would mount the link's target,
         # e.g. the host-wide root every PR gate VM writes.
