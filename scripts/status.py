@@ -281,9 +281,17 @@ def stranded_work_status(home: Path) -> dict[str, Any]:
     path = home / "state" / "stranded-work.json"
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else {"state": "unreadable"}
     except (OSError, ValueError):
         return {"state": "unreadable"}
+    if not isinstance(value, dict):
+        return {"state": "unreadable"}
+    try:
+        float(value.get("checked_at") or 0)
+        counts = value.get("counts") or {}
+        sum(int(v) for v in counts.values())
+    except (AttributeError, TypeError, ValueError):
+        return {"state": "unreadable"}
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -382,7 +390,10 @@ def main(argv: list[str] | None = None) -> int:
             total = sum(counts.get(name, 0) for name in
                         ("unpushed-commits", "pushed-no-PR", "finished-lane-no-PR",
                          "dirty-idle", "pr-unknown", "unknown"))
-            age = time.time() - float(stranded.get("checked_at") or 0)
+            try:
+                age = time.time() - float(stranded.get("checked_at") or 0)
+            except (TypeError, ValueError):
+                age = float("inf")
             if not stranded.get("configured", True):
                 print("stranded work: unconfigured (no roots in the profile)")
             elif age > 1800:

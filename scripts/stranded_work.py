@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import pathlib
@@ -208,7 +209,10 @@ def scan(config: Dict[str, List[pathlib.Path]], *, now: Optional[float] = None,
         idle = False
         if last:
             try:
-                idle = now - time.mktime(time.strptime(last[:19], "%Y-%m-%dT%H:%M:%S")) > 24 * 3600
+                stamp = datetime.datetime.fromisoformat(last.strip().replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    stamp = stamp.astimezone()
+                idle = now - stamp.timestamp() > 24 * 3600
             except ValueError:
                 pass
         if not readable:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import datetime
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -155,3 +157,20 @@ class StrandedWorkTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_idle_is_measured_from_the_commits_own_utc_offset(self) -> None:
+        # 25h old, written in a +14:00 offset: reading the wall-clock digits as
+        # local time makes it look ~11h old on a UTC host, so the idle checkout
+        # was missed.
+        lane = self.clone("old", "feature/old")
+        old = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=25)
+        stamp = old.astimezone(datetime.timezone(datetime.timedelta(hours=14))).isoformat()
+        env = dict(os.environ, GIT_COMMITTER_DATE=stamp, GIT_AUTHOR_DATE=stamp)
+        subprocess.run(["git", "-C", str(lane), "commit", "--amend", "--no-edit", "--date", stamp],
+                       check=True, capture_output=True, env=env)
+        self.git("-C", str(lane), "push", "-u", "origin", "feature/old")
+        self.git("-C", str(lane), "remote", "set-url", "origin", "git@github.com:x/y.git")
+        (lane / "scratch.txt").write_text("wip\n")
+        result = sw.scan({"roots": [self.lanes], "lanes_roots": [self.lanes], "primary_repos": []},
+                         pr_client=["fake"], runner=self.fake_prs(["feature/old"]))
+        self.assertEqual(result["worktrees"][0]["classification"], "dirty-idle")
