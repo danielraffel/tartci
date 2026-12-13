@@ -17,6 +17,7 @@ cmd_doctor() {
   esac
 }
 cmd_one() { [ \"$1\" = --one-only ]; }
+echo --leaky-top-level
 cmd_up() {
   case \"$1\" in
     warm) : ;;
@@ -72,15 +73,17 @@ tartci doctor --only-up
 tartci doctor warm
 tartci one --one-only
 tartci one --only-up
+tartci one --leaky-top-level
 tartci one warm
 ```
 """
         )
         messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(3, len(messages), messages)
+        self.assertEqual(4, len(messages), messages)
         self.assertIn("unknown tartci flag '--only-up' for 'doctor'", messages[0])
         self.assertIn("unknown tartci subcommand 'warm' for 'doctor'", messages[1])
         self.assertIn("unknown tartci flag '--only-up' for 'one'", messages[2])
+        self.assertIn("unknown tartci flag '--leaky-top-level' for 'one'", messages[3])
 
 
 if __name__ == "__main__":
