@@ -61,10 +61,14 @@ tartci_check_disk_floor_observed(){
   elif [ "$floor_gb" -eq 0 ]; then
     return 0
   else
-    IFS=$'\t' read -r probe_path device_id < <(python3 - "$path" <<'PY'
+    IFS=$'\t' read -r probe_path device_id volume_path volume_name < <(python3 - "$path" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]).expanduser().resolve(strict=True)
-print(f"{p}\t{p.stat().st_dev}")
+device = p.stat().st_dev
+volume = p
+while volume.parent != volume and volume.parent.stat().st_dev == device:
+    volume = volume.parent
+print(f"{p}\t{device}\t{volume}\t{volume.name}")
 PY
     ) || true
     if [ -z "$probe_path" ] || [ -z "$device_id" ]; then
@@ -83,13 +87,15 @@ PY
     esac
   fi
   if [ "$reason" = disk_capacity_insufficient ]; then
-    attempt_json="$(python3 - "$probe_path" "$device_id" "$((avail_kb * 1024))" "$((floor_gb * 1024 * 1024 * 1024))" <<'PY'
+    attempt_json="$(python3 - "$probe_path" "$device_id" "$volume_path" "$volume_name" "$((avail_kb * 1024))" "$((floor_gb * 1024 * 1024 * 1024))" <<'PY'
 import json, sys
-path, device, free, floor = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+path, device, volume, volume_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+free, floor = int(sys.argv[5]), int(sys.argv[6])
 print(json.dumps({
     "ok": False, "reason": "disk_capacity_exceeded",
     "exceeded_axis": {"cores": False, "memory": False, "disk": True},
     "disk": {"probe_path": path, "reservation_path": path,
+             "volume_path": volume, "volume_name": volume_name,
              "device_id": device, "free_bytes": free, "reserved_bytes": 0,
              "requested_bytes": 0, "floor_bytes": floor,
              "required_bytes": floor, "available_after_reservations_bytes": free},
