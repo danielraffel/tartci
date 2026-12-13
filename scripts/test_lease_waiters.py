@@ -46,6 +46,7 @@ class WaiterTestCase(unittest.TestCase):
             if k not in ("TARTCI_RANK_VM_WAITERS", "TARTCI_VM_WAITER_FRESH_SECS")
         }
         self.env["TARTCI_FLEET_PROFILE"] = str(self.profile)
+        self.env["TARTCI_GOV_INTERACTIVE_SHARE_CORES"] = "14"
 
     def tearDown(self) -> None:
         self.tmp.cleanup()

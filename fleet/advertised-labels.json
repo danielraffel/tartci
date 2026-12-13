@@ -9,7 +9,7 @@
       "profiles/m5-macos-fleet.toml",
       "profiles/m5studio-macos-fleet.toml"
     ],
-    "profiles_sha256": "09c1c4d91b1d4a727aa515dd605a358e24c8edda494be6987f425be433f15dc4"
+    "profiles_sha256": "d67172995a67663954b7b3069b891d3ee6f75a6032f4080079af6854a20c469c"
   },
   "registrations": [
     {
