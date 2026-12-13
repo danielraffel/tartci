@@ -359,3 +359,9 @@ declared = ["reclaim", "artifact-cache-refresh", "keychain-unlock", "launchd-wat
 # Converge the VM janitor and the disk reclaimer (so reclaim fixes such as the
 # 90%-used pressure trigger reach the host); every other declared agent stays plan-only.
 bootstrap = ["reap", "reclaim"]
+
+[stranded_work]
+enabled = true
+roots = ["/Users/danielraffel/Code"]
+lanes_roots = ["/Users/danielraffel/Code/agent-worktrees/lanes"]
+primary_repos = ["/Users/danielraffel/Code/pulp"]

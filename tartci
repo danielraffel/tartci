@@ -29,6 +29,7 @@
 #                              # while a VM runs or holds a lease (exit 3)
 #   tartci version [--json]    # the commit this copy runs (installed generation or checkout)
 #   tartci status --json       # report host-local provider/profile state
+#   tartci stranded-work [--json] # scan configured agent checkouts read-only
 #   tartci host-profile [--json] # emit derived role/budget settings
 #   tartci host-profile --delivery [--json] # how code reaches each lane + staleness
 #   tartci network-profile [status|reconcile|rollback] # opt-in host relay convergence
@@ -375,6 +376,10 @@ cmd_status() {
   tartci_toml_exec_or_python3 "$HERE/scripts/status.py" "$@"
 }
 
+cmd_stranded_work() {
+  tartci_toml_exec "$HERE/scripts/stranded_work.py" "$@"
+}
+
 # `tartci host mode [auto|home|away]`: this host's participation mode, read by
 # every lane each poll (providers/tart-macos/host-mode.lib.sh). `home` is normal
 # participation, `away` makes every lane overflow-only (jobs queued at least the
@@ -564,6 +569,8 @@ cmd_setup() {
   # a usable host and `doctor` reports the gap.
   "$HERE/scripts/install_reclaim_agent.sh" --install ||
     echo "setup: could not install the disk reclaimer; 'tartci doctor' will keep reporting it" >&2
+  "$HERE/scripts/install_stranded_work_agent.sh" --install ||
+    echo "setup: could not install the stranded-work sensor" >&2
   # Keeps any artifact-cache git mirror current; a no-op on a host that has none.
   "$HERE/scripts/install_artifact_cache_refresh_agent.sh" --install ||
     echo "setup: could not install the artifact-cache refresher" >&2
@@ -1866,6 +1873,7 @@ case "${1:-help}" in
   ccache)  shift; cmd_ccache "$@" ;;
   version|--version|-V) shift; cmd_version "$@" ;;
   status)  shift; cmd_status "$@" ;;
+  stranded-work) shift; cmd_stranded_work "$@" ;;
   host-profile) shift; cmd_host_profile "$@" ;;
   host)    shift; cmd_host "$@" ;;
   network-profile) shift; cmd_network_profile "$@" ;;

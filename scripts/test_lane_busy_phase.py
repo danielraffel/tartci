@@ -104,6 +104,21 @@ class PhaseTests(unittest.TestCase):
                 host.beat(phase)
                 self.assertEqual(host.probe().state, lane_busy.IDLE)
 
+    def test_linux_lane_phases_use_the_shared_vocabulary(self) -> None:
+        # m5studio 2026-12-13: a drain parked the fleet-handbook Linux lane in
+        # `pool-off`, and every later `pool off` refused on it as unknown, so
+        # self-update could not finish for days.
+        import heartbeat_phases
+        want = {heartbeat_phases.IDLE: lane_busy.IDLE,
+                heartbeat_phases.TERMINAL: lane_busy.IDLE,
+                heartbeat_phases.BUSY: lane_busy.BUSY}
+        self.assertEqual(heartbeat_phases.classify("pool-off"), heartbeat_phases.IDLE)
+        for phase, cls in sorted(heartbeat_phases.LINUX_HEARTBEAT_PHASES.items()):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as td:
+                host = Host(Path(td))
+                host.beat(phase)
+                self.assertEqual(host.probe().state, want[cls])
+
     def test_unrecognised_phase_is_unknown(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             host = Host(Path(td))

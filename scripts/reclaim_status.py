@@ -204,6 +204,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-dir", default=None)
     args = parser.parse_args(argv)
     value = status(pathlib.Path(args.state_dir) if args.state_dir else None)
+    try:
+        import lead_relay
+        import os
+        home = pathlib.Path(os.environ.get("TARTCI_HOME", pathlib.Path.home() / ".tartci"))
+        host = os.environ.get("TARTCI_HOST_ID") or os.uname().nodename.split(".")[0]
+        relay_state = home / "state" / "reclaim-lead-relay.json"
+        if value.get("pulp_reapers_enabled") and (
+                value.get("pulp_error") or value.get("age_seconds", 0) >= 24 * 3600):
+            lead_relay.page(relay_state, host, "pulp_reapers", describe(value))
+        elif (value.get("pulp_reapers_enabled") and value.get("state") == "ok"
+              and not value.get("pulp_error")
+              and isinstance(value.get("age_seconds"), (int, float))
+              and value["age_seconds"] < 24 * 3600):
+            lead_relay.clear(relay_state, host, "pulp_reapers", "Pulp reapers are healthy again.")
+    except Exception:
+        pass
     if args.json:
         print(json.dumps(value, sort_keys=True))
     else:

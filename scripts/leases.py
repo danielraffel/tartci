@@ -534,6 +534,26 @@ def parse_priority(value: str | int | None) -> tuple[int, str]:
         ) from exc
 
 
+def normalize_priority_class(priority_class: Any, priority: Any = None) -> str:
+    """The named class of a stored priority, whether it was given by name or number.
+
+    parse_priority keeps a numeric request as its own text ("40"), so a
+    comparison against a class name must first map the number to the highest
+    named class at or below it.
+    """
+    text = str(priority_class or "").strip()
+    if text in PRIORITY_CLASSES:
+        return text
+    for candidate in (text, priority):
+        try:
+            value = int(candidate)
+        except (TypeError, ValueError):
+            continue
+        named = [name for name, floor in PRIORITY_CLASSES.items() if floor <= value]
+        return max(named, key=lambda name: PRIORITY_CLASSES[name]) if named else "background"
+    return text
+
+
 @contextlib.contextmanager
 def locked_store(store_dir: pathlib.Path) -> Iterator[None]:
     store_dir.mkdir(parents=True, exist_ok=True)
@@ -1393,8 +1413,9 @@ def floor_grant(
 #   * equal priority is not ranked, so ties stay first-come (the first acquire);
 #   * work-conserving: a waiter that cannot fit now anyway blocks nobody, and a
 #     lease that leaves room for the waiter is never deferred;
-#   * only VM leases are ranked or deferred. Agent and other governed builds
-#     never register, never wait behind a waiter and keep their whole budget;
+#   * VM leases are ranked against other VM leases. A new build lease also
+#     yields to a waiting vm-class lease when the VM fits before the build and
+#     not after it. Builds never register as waiters.
 #   * a waiter counts only while its owner process is alive and it was refreshed
 #     within waiter_fresh_secs, so a dead or wandering lane blocks nothing.
 #
@@ -1505,7 +1526,9 @@ def blocking_waiter(
     waiters: list[dict[str, Any]],
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],
+    kind: Any,
     priority: int,
+    priority_class: str,
     self_waiter_id: str,
     *,
     repo: str = "",
@@ -1524,7 +1547,7 @@ def blocking_waiter(
     queue head (`fair_share_hold`: merge-group or short-job demand) skips the
     fair-share check; priority ranking is unchanged.
     """
-    if fair_share.enabled(cfg) and not fair_share_hold:
+    if fair_share.enabled(cfg) and not fair_share_hold and is_vm_kind(kind):
         blocker = fair_share_blocker(
             cfg, waiters, before, after, repo=repo, since=since,
             self_waiter_id=self_waiter_id, vm_slot_cap=vm_slot_cap,
@@ -1550,6 +1573,12 @@ def blocking_waiter(
         if self_waiter_id and str(waiter.get("id")) == self_waiter_id:
             continue
         if not is_vm_kind(waiter.get("command_kind")):
+            continue
+        waiter_class = normalize_priority_class(waiter.get("priority_class"), waiter.get("priority"))
+        ranks_vm_ahead_of_build = (
+            normalize_priority_class(priority_class, priority) == "build" and waiter_class == "vm"
+        )
+        if not is_vm_kind(kind) and not ranks_vm_ahead_of_build:
             continue
         if starved_self and fair_share.other_repo(waiter.get("repo"), repo):
             continue
@@ -1587,6 +1616,7 @@ def rank_check(
     *,
     kind: Any,
     priority: int,
+    priority_class: str,
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],
     waiter_id: str,
@@ -1596,14 +1626,16 @@ def rank_check(
     fair_share_hold: str = "",
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Called under the store lock. Prunes expired waiters; returns the blocker."""
-    if not waiters_enabled(cfg) or not is_vm_kind(kind):
+    if not waiters_enabled(cfg) or (
+        not is_vm_kind(kind) and normalize_priority_class(priority_class, priority) != "build"
+    ):
         return None, []
     waiters, problems = load_waiters(store_dir)
     live, expired = live_waiters(waiters, int(cfg["waiter_fresh_secs"]))
     if expired:
         write_waiters(store_dir, live)
     return blocking_waiter(
-        cfg, live, before, after, priority, waiter_id,
+        cfg, live, before, after, kind, priority, priority_class, waiter_id,
         repo=repo, since=since, vm_slot_cap=vm_slot_cap, fair_share_hold=fair_share_hold,
     ), problems
 
@@ -1794,14 +1826,46 @@ def status_digest(args: argparse.Namespace | None = None) -> dict[str, Any]:
             waiters, waiter_problems = load_waiters(store_dir)
             problems.extend(waiter_problems)
             live, _ = live_waiters(waiters, int(cfg["waiter_fresh_secs"]))
+            ordered_waiters = sorted(
+                live,
+                key=lambda row: (-record_int(row, "priority"),
+                                 str(row.get("waiting_since") or "")),
+            )
             waiter_rows["waiters"] = [
                 waiter_summary(row)
-                for row in sorted(
-                    live,
-                    key=lambda row: (-record_int(row, "priority"),
-                                     str(row.get("waiting_since") or "")),
-                )
+                for row in ordered_waiters
             ]
+            now = utcnow()
+            non_gate_limit = max(1, cfg["total"] - cfg["reserved_gate_cores"])
+            build_cores = sum(
+                record_int(row, "lease_size_cores")
+                for row in active
+                if normalize_priority_class(row.get("priority_class"), row.get("priority")) == "build"
+                and not is_floor(row)
+            )
+            long_ci_waits = []
+            for row in ordered_waiters:
+                if normalize_priority_class(row.get("priority_class"), row.get("priority")) != "vm":
+                    continue
+                started = parse_ts(row.get("waiting_since"))
+                if started is None:
+                    continue
+                waited = max(0, int((now - started).total_seconds()))
+                if waited < 600:
+                    continue
+                lane = str(row.get("lane") or row.get("id") or "unknown")
+                held_by_builds = build_cores >= non_gate_limit
+                long_ci_waits.append({
+                    "lane": lane,
+                    "waited_s": waited,
+                    "blocked_by_builds": held_by_builds,
+                    "message": (
+                        f"{lane}: waiting {waited // 60}m, non_gate cap held by builds"
+                        if held_by_builds else f"{lane}: waiting {waited // 60}m"
+                    ),
+                })
+            if long_ci_waits:
+                waiter_rows["ci_runner_waits"] = long_ci_waits
         capacity = usage(active, cfg)
         if "dynamic_lending" in cfg:
             reserve, _ = prompt_reserve(store_dir, cfg)
@@ -2151,6 +2215,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 cfg,
                 kind=args.kind,
                 priority=requested_priority,
+                priority_class=priority_class,
                 before=active,
                 after=[*active, hypothetical],
                 waiter_id=waiter_id,
@@ -2615,6 +2680,7 @@ def resize(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                    "priority": priority}
         blocker, waiter_problems = rank_check(
             store_dir, cfg, kind=record.get("command_kind"), priority=priority,
+            priority_class=priority_class,
             before=active, after=[*others, resized], waiter_id=waiter_id,
         )
         problems.extend(waiter_problems)

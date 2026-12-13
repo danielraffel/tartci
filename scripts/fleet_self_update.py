@@ -7216,6 +7216,15 @@ def status_lines(state_dir: Path, sys_: System | None = None) -> list[str]:
     scheduled = scheduled_pause(state_dir, sys_.now() if sys_ else None)
     if scheduled:
         lines.append(scheduled)
+    halted = halt_reason(state_dir)
+    if halted:
+        try:
+            import lead_relay
+            host = os.environ.get("TARTCI_HOST_ID") or os.uname().nodename.split(".")[0]
+            lead_relay.page(state_dir / "self-update-halt-lead-relay.json", host,
+                            "self_update_halt", halted)
+        except Exception:
+            pass
     consent_lost = launcher_auto_apply_line(state_dir)
     if consent_lost:
         lines.append(consent_lost)
@@ -7818,6 +7827,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.clear_halt:
         _write_json(cfg.state_dir / "halt-cleared.json", {"at": _iso(sys_.now())})
+        try:
+            import lead_relay
+            lead_relay.clear(cfg.state_dir / "self-update-halt-lead-relay.json", self_host_id(cfg),
+                             "self_update_halt", "Self-update halt cleared.",)
+        except Exception:
+            pass
         print("self-update: halt cleared; automatic attempts resume")
         return 0
     if args.clear_refusal:
@@ -7837,11 +7852,23 @@ def main(argv: list[str] | None = None) -> int:
                     {"at": _iso(paused_at), "paused_at": _iso(paused_at),
                      "expires_at": _iso(paused_at + pause_seconds), "reason": reason})
         record_pause_control(cfg.state_dir, "pause", reason)
+        try:
+            import lead_relay
+            lead_relay.page(cfg.state_dir / "operator-pause-lead-relay.json", self_host_id(cfg),
+                            "operator_pause", f"Self-update paused by operator: {reason}")
+        except Exception:
+            pass
         print(f"self-update: scheduled attempts paused until {_iso(paused_at + pause_seconds)}: {reason}")
         return 0
     if args.resume:
         (cfg.state_dir / "scheduled-pause.json").unlink(missing_ok=True)
         record_pause_control(cfg.state_dir, "resume")
+        try:
+            import lead_relay
+            lead_relay.clear(cfg.state_dir / "operator-pause-lead-relay.json", self_host_id(cfg),
+                             "operator_pause", "Operator self-update pause cleared.")
+        except Exception:
+            pass
         print("self-update: scheduled attempts resumed")
         return 0
     if args.peers:

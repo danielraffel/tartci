@@ -4097,6 +4097,13 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   `vm` < `runner` < `gate`) order contention, and a reserved gate-core headroom
   (`reserved_gate_cores`) keeps the required `macos` gate schedulable even when
   non-gate work fills the host. `tartci leases` inspects/acquires/releases it.
+- **Required runner admission** — with `[leases] rank_vm_waiters = true`, a
+  waiting `vm`-class runner lease is checked before a new `build`-class lease
+  takes the same non-gate cores. The runner must fit before the build and fail
+  to fit after it, so existing builds are never preempted. m5studio enables this
+  for its Linux fleet runner. The gate reserve remains unchanged. `tartci
+  status` reports a runner that has waited at least ten minutes, including when
+  builds hold the non-gate cap.
 - **Memory as a second axis** — leases carry a memory weight (`--mem-mb`,
   capacity via `--capacity-mem-mb`); admission is `min(core-budget,
   memory-budget)`, so a build is refused when it would exhaust RAM even if cores
@@ -4197,7 +4204,9 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   `resize` (`reason=deferred_to_waiter`, rc 75) while a strictly
   higher-priority live waiter that fits now would not fit after it. Ties stay
   first-come, a waiter that cannot fit blocks nobody, and non-VM (agent build)
-  leases are never ranked or deferred. Waiters live in `waiters.json` beside
+  leases are never ranked themselves; they still defer behind a live VM waiter
+  that would not fit after them, and status reports a long VM wait as held by
+  builds only when non-floor build leases fill the non-gate cap. Waiters live in `waiters.json` beside
   `leases.json` and expire after `waiter_fresh_secs` (default 90) without a
   refresh or when their owner process exits. Full rules and the canary proxy:
   `docs/assignment-v2-rollout.md`, "Ranked VM lease waiters".

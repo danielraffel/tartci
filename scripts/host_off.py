@@ -234,7 +234,29 @@ def recover(sdir: Path, pool_file: Path, pool_on: Callable[[], tuple[int, str]],
     return {"attempted": True, "ok": ok, "reason": text[:200], "attempts": attempts}
 
 
+_WRITE_FLAGS = {"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"}
+
+
+def _is_write(args: list[str]) -> bool:
+    """True for any ghapp call that could change GitHub state: anything but a
+    plain `api` read, and any `api` call carrying a method or body flag."""
+    if not args or args[0] != "api":
+        return True
+    return any(a in _WRITE_FLAGS or a.startswith(("--method=", "--field=", "--raw-field="))
+               for a in args[1:])
+
+
+def _under_test() -> bool:
+    import sys  # noqa: PLC0415
+    return _scratch_home() or "unittest" in sys.modules or "pytest" in sys.modules
+
+
 def _ghapp(args: list[str], cwd: str | None) -> tuple[int, str]:
+    """The one door to GitHub for every alert module. A write is refused under a
+    test run or a scratch TARTCI_HOME, so a path a test forgot to stub can never
+    comment on or edit a real issue (tartci #5 collected several)."""
+    if _is_write(args) and _under_test():
+        return 1, "refused: GitHub writes from a test run never reach GitHub"
     try:
         proc = subprocess.run(["ghapp", *args], cwd=cwd, capture_output=True, text=True,
                               timeout=60, check=False)
@@ -265,7 +287,13 @@ def episode_alert(path: Path, *, active: bool, resolved: bool, since: str | None
 
     def close_all(numbers: list[str]) -> list[str]:
         """Close each; return the ones that failed, to retry next pass."""
-        return [n for n in numbers if closer(n)[0] != 0]
+        failed = []
+        for n in numbers:
+            if close is None and not _scratch_home():
+                _comment_issue(n, "Condition cleared; this incident is being closed.")
+            if closer(n)[0] != 0:
+                failed.append(n)
+        return failed
 
     stale = close_all([str(n) for n in state.get("stale_issues") or []])
     if active:
@@ -320,6 +348,16 @@ def alert(sdir: Path, pool_file: Path, host: str, now: float | None = None,
     """
     now = time.time() if now is None else now
     current = status(sdir, pool_file, now)
+    def close_with_comment(number: str) -> tuple[int, str]:
+        if close is not None:
+            return close(number)
+        comment = (f"Condition cleared on {host}. The self-update left the pool OFF, "
+                   "and the pool is serving again.")
+        rc, detail = _comment_issue(number, comment)
+        if rc != 0:
+            return rc, detail  # keep the issue open; the close is retried next pass
+        return (close or _close_issue)(number)
+
     out = episode_alert(
         sdir / "host-off-alert.json", active=current["loud"] or immediate,
         resolved=not current["unexpected"], since=current.get("since"),
@@ -334,8 +372,23 @@ def alert(sdir: Path, pool_file: Path, host: str, now: float | None = None,
             "retry `pool on` every 5 min; this issue closes itself when the pool is on "
             "again. Check tartci pool status and "
             "~/.tartci/state/self-update/last.json on the host."),
-        issue=issue, close=close,
+        issue=issue, close=close_with_comment,
         issues_enabled=os.environ.get("TARTCI_HOST_OFF_ISSUE", "1") != "0")
+    try:
+        import lead_relay
+        relay_state = sdir / "host-off-lead-relay.json"
+        if current["loud"] or immediate:
+            relay = lead_relay.page(
+                relay_state, host, "self_update_halt", current["detail"], now=now)
+        elif not current["unexpected"]:
+            relay = lead_relay.clear(
+                relay_state, host, "self_update_halt",
+                f"Condition cleared on {host}. The pool is serving again.")
+        else:
+            relay = {"sent": False, "skipped": "below alert threshold"}
+        out["lead_relay"] = relay
+    except Exception as exc:  # noqa: BLE001 - relay must not affect recovery
+        out["lead_relay"] = {"sent": False, "skipped": type(exc).__name__}
     out.pop("closed", None)
     return {"loud": current["loud"], **out}
 
@@ -372,6 +425,13 @@ def _patch_issue_body(number: str, body: str) -> tuple[int, str]:
         return 1, "refused: issue writes from a scratch TARTCI_HOME (a test run) never reach GitHub"
     return _ghapp(["api", "-X", "PATCH", f"repos/{ISSUE_REPO}/issues/{number}",
                    "-f", f"body={body}", "--jq", ".number"], _update_checkout())
+
+
+def _comment_issue(number: str, body: str) -> tuple[int, str]:
+    if _scratch_home():
+        return 1, "refused: issue writes from a scratch TARTCI_HOME (a test run) never reach GitHub"
+    return _ghapp(["api", "-X", "POST", f"repos/{ISSUE_REPO}/issues/{number}/comments",
+                   "-f", f"body={body}", "--jq", ".id"], _update_checkout())
 
 
 def _close_issue(number: str) -> tuple[int, str]:
