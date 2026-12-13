@@ -6339,35 +6339,48 @@ class AnchorCanaryAndRefusalReadTests(Base):
         with mock.patch.object(su, "published_hosts", return_value=[]):
             self.assertIsNone(su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 
+    def test_self_is_read_locally_never_over_ssh(self) -> None:
+        me = su.self_host_id(self.cfg)
+        ran = []
+
+        def run(*a, **k):
+            ran.append(a)
+            return su.Result(255, "")
+        with mock.patch.object(su, "published_hosts", return_value=[me]), \
+                mock.patch.object(su, "published_peers", return_value={me: me}), \
+                mock.patch.object(self.sys, "run", side_effect=run):
+            self.assertIsNone(su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
+        self.assertEqual([], ran)
+
     def test_peer_ssh_failure_fails_closed(self) -> None:
-        with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
-                mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
+        with mock.patch.object(su, "published_hosts", return_value=["m2"]), \
+                mock.patch.object(su, "published_peers", return_value={"m2": "m2"}), \
                 mock.patch.object(self.sys, "run", return_value=su.Result(255, "")):
             self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 
     def test_peer_invalid_json_fails_closed(self) -> None:
-        with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
-                mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
+        with mock.patch.object(su, "published_hosts", return_value=["m2"]), \
+                mock.patch.object(su, "published_peers", return_value={"m2": "m2"}), \
                 mock.patch.object(self.sys, "run", return_value=su.Result(0, "present\n{oops")):
             self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 
     def test_peer_empty_or_truncated_file_fails_closed(self) -> None:
         for out in ("present\n", "present\n   \n", ""):
-            with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
-                    mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
+            with mock.patch.object(su, "published_hosts", return_value=["m2"]), \
+                    mock.patch.object(su, "published_peers", return_value={"m2": "m2"}), \
                     mock.patch.object(self.sys, "run", return_value=su.Result(0, out)):
                 self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 
     def test_peer_with_no_refusal_file_is_clear(self) -> None:
-        with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
-                mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
+        with mock.patch.object(su, "published_hosts", return_value=["m2"]), \
+                mock.patch.object(su, "published_peers", return_value={"m2": "m2"}), \
                 mock.patch.object(self.sys, "run", return_value=su.Result(0, "absent\n")):
             self.assertIsNone(su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 
     def test_peer_refusal_for_the_target_is_reported(self) -> None:
-        out = json.dumps([{"target": self.TARGET, "host": "m1", "reason": "boom"}])
-        with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
-                mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
+        out = json.dumps([{"target": self.TARGET, "host": "m2", "reason": "boom"}])
+        with mock.patch.object(su, "published_hosts", return_value=["m2"]), \
+                mock.patch.object(su, "published_peers", return_value={"m2": "m2"}), \
                 mock.patch.object(self.sys, "run", return_value=su.Result(0, "present\n" + out)):
             self.assertIn("fleet-wide refusal", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 

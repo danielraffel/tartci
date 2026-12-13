@@ -1527,7 +1527,10 @@ def fleet_refusal_reason(cfg: Config, sys_: System, target: str) -> str | None:
     # Fail closed: a refusal list that cannot be read may hold the refusal.
     try:
         rows = _read_publication_file(cfg.state_dir / FLEET_REFUSALS_NAME)
+        me = self_host_id(cfg)
         for host in published_hosts(cfg, sys_):
+            if host == me:
+                continue  # this host's list was read directly above, never over SSH
             rows.extend(_read_publication(cfg, sys_, host, FLEET_REFUSALS_NAME))
     except (PublicationUnreadable, Refused) as exc:
         return f"fleet refusal state unreadable ({exc}); refusing until it can be read"
