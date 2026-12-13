@@ -408,10 +408,6 @@ class DiskSpaceBoundTests(unittest.TestCase):
         self.assertGreater(result["tightest_free_bytes"], 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class StrandedWorkStatusTests(unittest.TestCase):
     def test_malformed_state_is_unreadable_not_a_crash(self):
         import status
@@ -431,3 +427,7 @@ class StrandedWorkStatusTests(unittest.TestCase):
             (home / "state" / "stranded-work.json").write_text(
                 '{"checked_at": 12.5, "counts": {"unpushed-commits": 2}}', encoding="utf-8")
             self.assertEqual(status.stranded_work_status(home)["counts"], {"unpushed-commits": 2})
+
+
+if __name__ == "__main__":
+    unittest.main()
