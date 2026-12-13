@@ -324,6 +324,50 @@ class Materialize(Isolated):
         self.assertEqual(sha, newer, detail)
         self.assertEqual(git(checkout, "rev-parse", "HEAD"), newer)
 
+    def test_old_private_lock_without_a_holder_is_removed(self):
+        repo = PulpRepo(self.tmp)
+        checkout, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(checkout, detail)
+        lock = pr._private_git_dir(checkout) / "info" / "sparse-checkout.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        os.utime(lock, (time.time() - pr.GIT_TIMEOUT_S - 1,) * 2)
+        with unittest.mock.patch.object(pr, "_git_lock_holders", return_value=(True, True)):
+            self.assertTrue(pr._remove_stale_git_locks(
+                repo.primary, checkout, pr._common_dir(repo.primary, subprocess.run),
+                subprocess.run))
+        self.assertFalse(lock.exists())
+
+    def test_old_lock_is_removed_and_materialization_retries(self):
+        repo = PulpRepo(self.tmp)
+        checkout, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(checkout, detail)
+        lock = pr._private_git_dir(checkout) / "info" / "sparse-checkout.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        os.utime(lock, (time.time() - pr.GIT_TIMEOUT_S - 1,) * 2)
+        with unittest.mock.patch.object(pr, "_git_lock_holders", return_value=(True, True)):
+            refreshed, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(refreshed, detail)
+        self.assertTrue((refreshed / "tools" / "ci" / "build_dir_lock.py").is_file())
+
+    def test_fresh_or_held_private_lock_is_kept(self):
+        repo = PulpRepo(self.tmp)
+        checkout, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(checkout, detail)
+        lock = pr._private_git_dir(checkout) / "info" / "sparse-checkout.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        common = pr._common_dir(repo.primary, subprocess.run)
+        self.assertFalse(pr._remove_stale_git_locks(
+            repo.primary, checkout, common, subprocess.run))
+        self.assertTrue(lock.exists())
+        os.utime(lock, (time.time() - pr.GIT_TIMEOUT_S - 1,) * 2)
+        with unittest.mock.patch.object(pr, "_git_lock_holders", return_value=(False, True)):
+            self.assertFalse(pr._remove_stale_git_locks(
+                repo.primary, checkout, common, subprocess.run))
+        self.assertTrue(lock.exists())
+
     @testing_support.requires_tomllib
     def test_origin_without_tools_ci_is_refused_and_nothing_runs(self):
         repo = PulpRepo(self.tmp, with_ci=False)
