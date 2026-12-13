@@ -488,3 +488,9 @@ bootstrap = ["reap", "reclaim", "launchd-watchdog"]
 enabled = true
 repo = "/Volumes/Workshop/Code/pulp"
 worktrees_root = "/Volumes/Workshop/Code/agent-worktrees"
+
+[stranded_work]
+enabled = true
+roots = ["/Volumes/Workshop/Code/agent-worktrees"]
+lanes_roots = ["/Volumes/Workshop/Code/agent-worktrees/lanes"]
+primary_repos = ["/Volumes/Workshop/Code/pulp"]

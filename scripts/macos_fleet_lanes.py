@@ -66,6 +66,7 @@ TOP_KEYS = {
     "reclaim", "leases", "guest_network", "schedule_backstop", "support_agents",
     "reuse_canary", "debug_hold", "launchd_watchdog", "mise", "rustup",
     "linux_lane", "self_update",
+    "stranded_work",
 }
 # Opt-in lease-store policy read by scripts/leases.py through host_profile.py.
 LEASES_KEYS = {

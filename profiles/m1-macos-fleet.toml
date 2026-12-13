@@ -396,3 +396,9 @@ bootstrap = ["reap", "reclaim"]
 enabled = true
 repo = "/Users/danielraffel/Code/pulp"
 worktrees_root = "/Users/danielraffel/Code"
+
+[stranded_work]
+enabled = true
+roots = ["/Users/danielraffel/Code"]
+lanes_roots = ["/Users/danielraffel/Code/agent-worktrees/lanes"]
+primary_repos = ["/Users/danielraffel/Code/pulp"]
