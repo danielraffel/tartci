@@ -165,6 +165,15 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
         for option in runbook_command_check._GLOBAL_OPTIONS:
             self.assertRegex(source, r"(?m)^\s+[A-Za-z|-]*" + option + r"[|)]", option)
 
+    def test_option_aliased_dispatcher_arms_are_known_commands(self) -> None:
+        root = self.fixture("```sh\ntartci version\ntartci help\ntartci bogus\n```\n".replace("\\n", "\n"))
+        (root / "tartci").write_text(
+            DISPATCHER.replace("  *) exit 2", "  version|--version|-V) shift; echo v ;;\n  help|-h|--help) usage ;;\n  *) exit 2")
+        )
+        messages = [str(f) for f in runbook_command_check.validate(root)]
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("unknown tartci command 'bogus'", messages[0])
+
 
 if __name__ == "__main__":
     unittest.main()

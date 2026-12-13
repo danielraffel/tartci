@@ -35,7 +35,7 @@ class Finding:
         return f"{self.path}:{self.line}: {self.message}"
 
 
-_ARM = r"^\s{2}([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)\)\s(?P<rest>[^\n]*)"
+_ARM = r"^\s{2}(-{0,2}[A-Za-z][A-Za-z0-9-]*(?:\|-{0,2}[A-Za-z][A-Za-z0-9-]*)*)\)\s(?P<rest>[^\n]*)"
 _FLAG = r"(?<![A-Za-z0-9_])--[a-z][a-z0-9-]*"
 _SCRIPT_REF = r"(?:scripts|providers)/[A-Za-z0-9_./-]+\.(?:py|sh)"
 
