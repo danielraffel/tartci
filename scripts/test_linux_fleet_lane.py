@@ -12,6 +12,7 @@ import copy
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
+
+import heartbeat_phases
 
 MONITOR = ROOT / "providers/common/runner-assignment.lib.sh"
 VM_LEASE = ROOT / "providers/common/vm-lease.lib.sh"
@@ -93,6 +96,14 @@ class MaxJobTimeTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 proc, root = self.run_monitor(bad)
                 self.assertEqual(proc.returncode, 2, proc.stderr)
+
+
+class HeartbeatVocabularyTests(unittest.TestCase):
+    def test_every_linux_writer_phase_is_classified(self) -> None:
+        source = RUNNER.read_text()
+        phases = set(re.findall(r"linux_heartbeat\s+([a-z-]+)", source))
+        self.assertEqual(phases, set(heartbeat_phases.LINUX_HEARTBEAT_PHASES))
+        self.assertEqual(heartbeat_phases.classify("pool-off"), heartbeat_phases.IDLE)
 
 
 class IsolationConfigTests(unittest.TestCase):
@@ -692,7 +703,6 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(env["TARTCI_RUNNER_LABELS"], VERDICT_LABELS)
         self.assertEqual(env["TARTCI_LINUX_VM_CORES"], "1")
         self.assertEqual(env["TARTCI_LINUX_MAX_JOB_SECS"], "600")
-        self.assertTrue(env["TARTCI_JIT_ATTEST_KEY"].startswith("/Users/danielraffel/.config/"))
         # The ci lane runs pull request code; the verdict lane must not share its label.
         data = copy.deepcopy(data)
         data["linux_lane"][1]["labels"] = LANE_LABELS.split(",")

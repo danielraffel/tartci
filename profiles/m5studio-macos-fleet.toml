@@ -452,10 +452,6 @@ golden_checks = "fleet-ci"
 # three times this.
 queued_alarm_seconds = 1800
 runner_idle_timeout_seconds = 300
-# Signs each minted runner's GitHub id into the guest; fleet-handbook's ci.yml
-# refuses to check out on a runner without a valid statement (jit-attest.lib.sh).
-# 0600 ssh ed25519 key, never committed; its public half is in ci.yml.
-jit_attest_key = "/Users/danielraffel/.config/tartci/jit-attest/fleet-handbook-ci"
 
 # fleet-handbook `Review verdict` (review-verdict.yml), which posts the required
 # `review-verdict` status with a write token. It runs from the base branch on
@@ -484,7 +480,6 @@ min_runner_version = "2.339.0"
 golden_checks = "fleet-ci"
 queued_alarm_seconds = 900
 runner_idle_timeout_seconds = 300
-jit_attest_key = "/Users/danielraffel/.config/tartci/jit-attest/fleet-handbook-ci"
 
 # The support LaunchAgents this host carries (scripts/support_agents.py).
 # Self-update renders and compares them after every update; with bootstrap =

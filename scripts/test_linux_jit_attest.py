@@ -113,6 +113,28 @@ class KeyCheckTests(unittest.TestCase):
         self.key.chmod(0o600)
         self.assertEqual(self.problem(str(self.key)).returncode, 0)
 
+    def gnu_stat_path(self) -> str:
+        # GNU stat: `-f` is filesystem status (exits 0, prints unrelated text), `-c` is the format flag.
+        shim = self.tmp / "bin"
+        shim.mkdir()
+        real = shutil.which("stat")
+        (shim / "stat").write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "-f" ]; then echo "  File: \\"$3\\"  ID: 0 Namelen: 255"; exit 0; fi\n'
+            'if [ "$1" = "-c" ]; then\n'
+            f'  {real} -c "$2" "$3" 2>/dev/null && exit 0\n'  # the real stat is GNU on Linux hosts
+            f'  case "$2" in %a) exec {real} -f %Lp "$3";; %u) exec {real} -f %u "$3";; esac\n'  # BSD on macOS
+            'fi\nexit 1\n')
+        (shim / "stat").chmod(0o755)
+        return f"{shim}:{os.environ['PATH']}"
+
+    def test_gnu_stat_semantics_are_handled(self) -> None:
+        env = {"TARTCI_JIT_ATTEST_KEY": str(self.key), "PATH": self.gnu_stat_path()}
+        self.key.chmod(0o600)
+        self.assertEqual(lib("tartci_jit_attest_key_problem", env).returncode, 0)
+        self.key.chmod(0o644)
+        self.assertNotEqual(lib("tartci_jit_attest_key_problem", env).returncode, 0)
+
     def test_each_weak_key_is_refused(self) -> None:
         self.key.chmod(0o644)
         self.assertNotEqual(self.problem(str(self.key)).returncode, 0)
@@ -165,18 +187,23 @@ class ProfileTests(unittest.TestCase):
         import macos_fleet_lanes
         cls.m = macos_fleet_lanes
 
-    def test_fleet_handbook_lane_renders_its_attestation_key(self) -> None:
-        data = self.m.load(PROFILE)
+    def test_a_lane_renders_its_attestation_key(self) -> None:
+        # The profile does not enable the gate yet (rule first, data later), so
+        # the key is injected here rather than read from the profile.
+        key = "/Users/example/.config/tartci/jit-attest/fleet-handbook-ci"
+        data = copy.deepcopy(self.m.load(PROFILE))
+        for lane in data["linux_lane"]:
+            lane["jit_attest_key"] = key
+        self.m.validate_linux_lanes(data)
         envs = [plistlib.loads(v)["EnvironmentVariables"]
                 for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
-        # Both fleet-handbook lanes sign with one key; each statement names its
+        # Every fleet-handbook lane signs with one key; each statement names its
         # own lane's labels, which the workflows require.
-        self.assertEqual([e.get("TARTCI_JIT_ATTEST_KEY") for e in envs],
-                         ["/Users/danielraffel/.config/tartci/jit-attest/fleet-handbook-ci"] * 2)
+        self.assertEqual([e.get("TARTCI_JIT_ATTEST_KEY") for e in envs], [key] * len(envs))
 
     def test_a_key_outside_a_config_directory_is_refused(self) -> None:
-        for bad in ("/tmp/key", "/Users/danielraffel/.config/../key", 5,
-                    "/Users/danielraffel/.config/", "relative/.config/key"):
+        for bad in ("/tmp/key", "/Users/example/.config/../key", 5,
+                    "/Users/example/.config/", "relative/.config/key"):
             with self.subTest(key=bad):
                 data = copy.deepcopy(self.m.load(PROFILE))
                 data["linux_lane"][0]["jit_attest_key"] = bad
@@ -186,7 +213,7 @@ class ProfileTests(unittest.TestCase):
     def test_the_key_is_optional(self) -> None:
         data = copy.deepcopy(self.m.load(PROFILE))
         for lane in data["linux_lane"]:
-            lane.pop("jit_attest_key")
+            lane.pop("jit_attest_key", None)
         self.m.validate_linux_lanes(data)
         envs = [plistlib.loads(v)["EnvironmentVariables"]
                 for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
