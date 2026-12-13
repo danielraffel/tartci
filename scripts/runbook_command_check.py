@@ -223,6 +223,7 @@ def _parse_argparse(script: str) -> _Node:
     binding: dict[str, Any] = {}
     unresolved_nodes: list[_Node] = [root]  # where an unidentified parser's facts are recorded
     created_root = False
+    unresolved_subparsers = False
 
     def resolve(node: ast.AST) -> Any:
         """A list of parsers, a _Handle, or None when the owner cannot be identified."""
@@ -244,6 +245,8 @@ def _parse_argparse(script: str) -> _Node:
                 # A helper can receive a parser that is not visible to this
                 # source-order model.  Do not let its unknown subcommands
                 # become an empty, permissive parser.
+                nonlocal unresolved_subparsers
+                unresolved_subparsers = True
                 root.subparsers = True
                 root.dynamic = True
                 return None
@@ -287,6 +290,15 @@ def _parse_argparse(script: str) -> _Node:
         if parser.subparsers and not parser.children and not parser.words:
             parser.dynamic = True
         pending.extend(parser.children.values())
+    if unresolved_subparsers:
+        # The unresolved receiver may be a child parser passed through a
+        # helper.  Since its owner is unknown, every reachable parser must
+        # remain conservative about positional subcommands.
+        pending = [root]
+        while pending:
+            parser = pending.pop()
+            parser.dynamic = True
+            pending.extend(parser.children.values())
     if "add_parser" not in script:
         # No subcommands exist, so an unidentified parser is the root.
         for flag, kinds in root.unresolved.items():

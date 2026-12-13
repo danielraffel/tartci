@@ -346,6 +346,19 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
         self.assertEqual(1, len(messages), messages)
         self.assertIn("cannot validate subcommand 'bogus'", messages[0])
 
+    def test_unresolved_nested_subparsers_fail_closed_for_child_parsers(self) -> None:
+        root = self.pos_fixture(
+            "```sh\ntartci pos child arbitrary\n```\n",
+            "p = argparse.ArgumentParser()\n"
+            "sub = p.add_subparsers()\n"
+            "child = sub.add_parser('child')\n"
+            "def add_nested(parser):\n"
+            "    parser.add_subparsers()\n",
+        )
+        messages = self.messages(root)
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("cannot validate subcommand 'arbitrary'", messages[0])
+
     def test_non_string_choices_do_not_leave_the_command_unchecked(self) -> None:
         for choices in ("[1]", "['a', 2]", "(None,)"):
             with self.subTest(choices=choices):
