@@ -306,7 +306,7 @@ class StatusOutputTests(unittest.TestCase):
                 code, text = self._quiet_main([], lease={"error": "lock busy"})
         self.assertEqual(code, 0)
         self.assertIn("macOS guests: unavailable (lock busy)", text)
-        self.assertNotIn("0/2", text)
+        self.assertNotIn("(Apple cap)", text)
 
     def test_json_carries_disk_and_both_janitors(self):
         with tempfile.TemporaryDirectory() as tmp:
