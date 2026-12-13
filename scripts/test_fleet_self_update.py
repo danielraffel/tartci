@@ -404,7 +404,7 @@ class FakeSystem(su.System):
                 return ok(json.dumps(value)) if value else su.Result(255, "", "ssh: unreachable")
             if any(f"self-update/{name}" in a[-1]
                    for name in (su.FLEET_REFUSALS_NAME, su.LANE_CLASS_CANARIES_NAME)):
-                return ok()  # a peer that has published nothing
+                return ok("absent\n")  # a peer that has published nothing
             if "launchctl kickstart" in a[-1]:
                 active = (self.home / ".tartci" / "state" / "self-update" / "active.json").exists()
                 self.kicks.append((peer, a[-1], active))
@@ -6319,8 +6319,15 @@ class AnchorCanaryAndRefusalReadTests(Base):
     def test_peer_invalid_json_fails_closed(self) -> None:
         with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
                 mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
-                mock.patch.object(self.sys, "run", return_value=su.Result(0, "{oops")):
+                mock.patch.object(self.sys, "run", return_value=su.Result(0, "present\n{oops")):
             self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
+
+    def test_peer_empty_or_truncated_file_fails_closed(self) -> None:
+        for out in ("present\n", "present\n   \n", ""):
+            with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
+                    mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
+                    mock.patch.object(self.sys, "run", return_value=su.Result(0, out)):
+                self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 
     def test_peer_with_no_refusal_file_is_clear(self) -> None:
         with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
@@ -6332,7 +6339,7 @@ class AnchorCanaryAndRefusalReadTests(Base):
         out = json.dumps([{"target": self.TARGET, "host": "m1", "reason": "boom"}])
         with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
                 mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
-                mock.patch.object(self.sys, "run", return_value=su.Result(0, out)):
+                mock.patch.object(self.sys, "run", return_value=su.Result(0, "present\n" + out)):
             self.assertIn("fleet-wide refusal", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 
 

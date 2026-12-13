@@ -1480,13 +1480,17 @@ def _read_publication(cfg: Config, sys_: System, host: str, name: str) -> list[d
     if not ssh:
         raise PublicationUnreadable(f"{host}: no usable SSH destination")
     path = f"${{TARTCI_HOME:-$HOME/.tartci}}/state/self-update/{name}"
-    result = sys_.run([*ssh, f'if [ -e "{path}" ]; then cat "{path}"; fi'], timeout=60)
+    result = sys_.run([*ssh, f'if [ -e "{path}" ]; then echo present; cat "{path}"; '
+                             'else echo absent; fi'], timeout=60)
     if result.rc != 0:
         raise PublicationUnreadable(f"{host}: {name} unreadable (rc {result.rc})")
-    if not result.out.strip():
+    marker, _, body = result.out.partition("\n")
+    if marker.strip() == "absent":
         return []
+    if marker.strip() != "present":
+        raise PublicationUnreadable(f"{host}: {name} read gave no presence marker")
     try:
-        value = json.loads(result.out)
+        value = json.loads(body)
     except json.JSONDecodeError as exc:
         raise PublicationUnreadable(f"{host}: {name} is not valid JSON") from exc
     if not isinstance(value, list):
