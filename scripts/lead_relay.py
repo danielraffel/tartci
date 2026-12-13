@@ -35,9 +35,11 @@ def page(state: Path, host: str, alarm_class: str, text: str, *, now: float | No
         saved = json.loads(state.read_text()) if state.exists() else {}
     except (OSError, ValueError):
         saved = {}
-    if saved.get("key") == key and isinstance(saved.get("sent_at"), (int, float)) \
-            and now - float(saved["sent_at"]) < REPEAT_SECONDS:
-        return {"sent": False, "skipped": "daily limit"}
+    if saved.get("key") == key:
+        last = [float(saved[k]) for k in ("sent_at", "failed_at")
+                if isinstance(saved.get(k), (int, float))]
+        if last and now - max(last) < REPEAT_SECONDS:
+            return {"sent": False, "skipped": "daily limit"}
     argv = command()
     if argv is None:
         return {"sent": False, "skipped": "disabled"}
@@ -45,6 +47,12 @@ def page(state: Path, host: str, alarm_class: str, text: str, *, now: float | No
     runner = send or _send
     rc, detail = runner(argv, text)
     if rc != 0:
+        # A failed send also starts the daily fuse, so watchdog passes do not
+        # retry every run. sent_at is kept only for the same key.
+        receipt = {"key": key, "failed_at": now, "text": text[:500]}
+        if saved.get("key") == key and isinstance(saved.get("sent_at"), (int, float)):
+            receipt["sent_at"] = saved["sent_at"]
+        state.write_text(json.dumps(receipt) + "\n")
         return {"sent": False, "skipped": "send failed", "detail": detail[:200]}
     state.write_text(json.dumps({"key": key, "sent_at": now, "text": text[:500]}) + "\n")
     return {"sent": True, "detail": detail[:200]}
@@ -59,7 +67,8 @@ def clear(state: Path, host: str, alarm_class: str, text: str, *,
         saved = json.loads(state.read_text())
     except (OSError, ValueError):
         return {"sent": False, "skipped": "no open page"}
-    if saved.get("key") != f"{host}:{alarm_class}":
+    if saved.get("key") != f"{host}:{alarm_class}" \
+            or not isinstance(saved.get("sent_at"), (int, float)):
         return {"sent": False, "skipped": "no open page"}
     argv = command()
     if argv is None:

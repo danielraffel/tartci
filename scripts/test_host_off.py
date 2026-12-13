@@ -161,6 +161,28 @@ class AlertTests(Fixture):
         self.assertIn("studio", opened[0][0])
         self.assertIn("Remedy:", opened[0][1])
 
+    def test_immediate_alert_pages_the_lead_without_waiting_for_loud(self) -> None:
+        self.left_off()
+        sent = []
+        env = {"TARTCI_LEAD_RELAY_COMMAND": "lead-relay"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("lead_relay._send", lambda argv, text: sent.append(text) or (0, "ok")):
+            out = host_off.alert(self.sdir, self.pool, "studio", LEFT_AT + 30,
+                                 issue=lambda t, b: (0, "9"), immediate=True)
+        self.assertTrue(out["lead_relay"]["sent"])
+        self.assertEqual(len(sent), 1)
+
+    def test_a_failed_clear_comment_keeps_the_issue_open(self) -> None:
+        self.left_off()
+        closed = []
+        with mock.patch.object(host_off, "_ghapp", lambda args, cwd: (1, "nope")), \
+                mock.patch.object(host_off, "_close_issue", lambda n: closed.append(n) or (0, "")), \
+                mock.patch.object(host_off, "_open_issue", lambda t, b: (0, "5")):
+            host_off.alert(self.sdir, self.pool, "studio", LEFT_AT + 20 * 60)
+            self.pool.write_text("on\n")
+            host_off.alert(self.sdir, self.pool, "studio", LEFT_AT + 30 * 60)
+        self.assertEqual(closed, [])
+
     def test_a_failed_issue_is_retried_next_pass(self) -> None:
         self.left_off()
         results = iter([(1, "provenance required"), (0, "7")])

@@ -201,7 +201,10 @@ def main(argv: list[str] | None = None) -> int:
         if value.get("pulp_reapers_enabled") and (
                 value.get("pulp_error") or value.get("age_seconds", 0) >= 24 * 3600):
             lead_relay.page(relay_state, host, "pulp_reapers", describe(value))
-        elif not value.get("pulp_error") and value.get("age_seconds", 0) < 24 * 3600:
+        elif (value.get("pulp_reapers_enabled") and value.get("state") == "ok"
+              and not value.get("pulp_error")
+              and isinstance(value.get("age_seconds"), (int, float))
+              and value["age_seconds"] < 24 * 3600):
             lead_relay.clear(relay_state, host, "pulp_reapers", "Pulp reapers are healthy again.")
     except Exception:
         pass

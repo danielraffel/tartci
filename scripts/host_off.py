@@ -333,8 +333,10 @@ def alert(sdir: Path, pool_file: Path, host: str, now: float | None = None,
             return close(number)
         comment = (f"Condition cleared on {host}. The self-update left the pool OFF, "
                    "and the pool is serving again.")
-        _ghapp(["api", "-X", "POST", f"repos/{ISSUE_REPO}/issues/{number}/comments",
-                "-f", f"body={comment}", "--jq", ".id"], _update_checkout())
+        rc, detail = _ghapp(["api", "-X", "POST", f"repos/{ISSUE_REPO}/issues/{number}/comments",
+                             "-f", f"body={comment}", "--jq", ".id"], _update_checkout())
+        if rc != 0:
+            return rc, detail  # keep the issue open; the close is retried next pass
         return (close or _close_issue)(number)
 
     out = episode_alert(
@@ -356,7 +358,7 @@ def alert(sdir: Path, pool_file: Path, host: str, now: float | None = None,
     try:
         import lead_relay
         relay_state = sdir / "host-off-lead-relay.json"
-        if current["loud"]:
+        if current["loud"] or immediate:
             relay = lead_relay.page(
                 relay_state, host, "self_update_halt", current["detail"], now=now)
         elif not current["unexpected"]:
