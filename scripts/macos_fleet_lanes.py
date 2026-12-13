@@ -1971,6 +1971,12 @@ def replacements(data: dict) -> list[str]:
     return [label for lane in data["lane"] for label in lane.get("replaces_launchd_labels", [])]
 
 
+def is_retirable_label(label: str) -> bool:
+    """A label a receipt may record as retired: a managed family or a legacy replacement."""
+    return bool(REPLACED_AGENT.fullmatch(label)) or any(
+        fnmatch.fnmatchcase(f"{label}.plist", pattern) for pattern in MANAGED_PLIST_GLOBS)
+
+
 def retired_managed_labels(data: dict, previous_names: Iterable[str] = ()) -> list[str]:
     """Return managed labels intentionally absent from the new rendered profile.
 
@@ -1980,13 +1986,14 @@ def retired_managed_labels(data: dict, previous_names: Iterable[str] = ()) -> li
     plist families and to labels the new profile does not render.
     """
     rendered = set(rendered_plists(data))
-    candidates = set(replacements(data))
-    candidates.update(name.removesuffix(".plist") for name in previous_names)
+    explicit = set(replacements(data))
+    generation = {name.removesuffix(".plist") for name in previous_names}
     return sorted(
-        label for label in candidates
+        label for label in explicit | generation
         if f"{label}.plist" not in rendered
-        and any(fnmatch.fnmatchcase(f"{label}.plist", pattern)
-                for pattern in MANAGED_PLIST_GLOBS)
+        and (label in explicit and is_retirable_label(label)
+             or any(fnmatch.fnmatchcase(f"{label}.plist", pattern)
+                    for pattern in MANAGED_PLIST_GLOBS))
     )
 
 
@@ -2555,15 +2562,11 @@ def verify_receipt(
         fail("install receipt retired-label set is malformed")
     rendered_names = set(expected)
     for label in recorded_retired:
-        if f"{label}.plist" in rendered_names or not any(
-                fnmatch.fnmatchcase(f"{label}.plist", pattern)
-                for pattern in MANAGED_PLIST_GLOBS):
+        if f"{label}.plist" in rendered_names or not is_retirable_label(label):
             fail("install receipt retired-label set contains a rendered or unmanaged label")
     expected_explicit = {
         label for label in replacements(data)
-        if f"{label}.plist" not in rendered_names and any(
-            fnmatch.fnmatchcase(f"{label}.plist", pattern)
-            for pattern in MANAGED_PLIST_GLOBS)
+        if f"{label}.plist" not in rendered_names and is_retirable_label(label)
     }
     if not expected_explicit.issubset(recorded_retired):
         fail("install receipt retired-label set omits a declared replacement")

@@ -438,6 +438,18 @@ class MacosFleetLaneTests(unittest.TestCase):
         self.assertNotIn(rendered_name.removesuffix(".plist"), retired)
         self.assertNotIn("com.example.unmanaged", retired)
 
+    def test_legacy_replacement_labels_are_kept_and_accepted_by_the_receipt(self) -> None:
+        legacy = "com.danielraffel.pulp.tart-runner"
+        data = fleet.load(HOST_CONFIGS["m5"])
+        data["lane"][0]["replaces_launchd_labels"] = [legacy, "com.example.unmanaged"]
+        retired = fleet.retired_managed_labels(data, {"com.example.other.plist"})
+        self.assertIn(legacy, retired)
+        self.assertNotIn("com.example.unmanaged", retired)
+        self.assertNotIn("com.example.other", retired)
+        # verify_receipt must accept a pre-change receipt listing a legacy label.
+        self.assertTrue(fleet.is_retirable_label(legacy))
+        self.assertFalse(fleet.is_retirable_label("com.example.unmanaged"))
+
     def test_vm_slot_lending_is_a_policed_boolean_on_the_m5_canary(self) -> None:
         self.assertIs(fleet.load(HOST_CONFIGS["m5"])["leases"]["vm_slot_lending"], True)
         vellum = next(lane for lane in fleet.load(HOST_CONFIGS["m5"])["lane"]
