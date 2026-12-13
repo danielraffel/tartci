@@ -1580,8 +1580,10 @@ def anchor_canary_reason(cfg: Config, sys_: System, me: str, target: str,
         except PublicationUnreadable:
             continue
         for row in canaries:
-            if isinstance(row, dict) and row.get("target") == target \
-                    and new_classes <= set(row.get("classes", [])):
+            classes = row.get("classes") if isinstance(row, dict) else None
+            if not isinstance(classes, list) or not all(isinstance(c, str) for c in classes):
+                continue  # malformed row: not a usable canary
+            if row.get("target") == target and new_classes <= set(classes):
                 return None
     return (f"anchor host {me} refuses untried lane class(es): {', '.join(sorted(new_classes))}; "
             "the same class must install successfully on a non-anchor host first "

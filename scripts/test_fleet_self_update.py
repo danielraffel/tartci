@@ -6297,6 +6297,11 @@ class AnchorCanaryAndRefusalReadTests(Base):
         self.assertIn("refuses untried", self.canary(
             ["m1"], {"m1": su.PublicationUnreadable("ssh failed")}))
 
+    def test_malformed_canary_rows_are_ignored_not_fatal(self) -> None:
+        for bad in (None, [["x"]], "new-class", 7):
+            rows = [{"target": self.TARGET, "classes": bad}, "junk", None]
+            self.assertIn("refuses untried", self.canary(["m1"], {"m1": rows}))
+
     def test_a_missing_class_in_the_canary_is_not_enough(self) -> None:
         self.assertIn("refuses untried", self.canary(["m1"], {"m1": self.row(("other",))}))
 
