@@ -402,6 +402,9 @@ class FakeSystem(su.System):
                     return su.Result(255, "", self.peer_status_errors[peer])
                 value = self.peers.get(peer)
                 return ok(json.dumps(value)) if value else su.Result(255, "", "ssh: unreachable")
+            if any(f"self-update/{name}" in a[-1]
+                   for name in (su.FLEET_REFUSALS_NAME, su.LANE_CLASS_CANARIES_NAME)):
+                return ok()  # a peer that has published nothing
             if "launchctl kickstart" in a[-1]:
                 active = (self.home / ".tartci" / "state" / "self-update" / "active.json").exists()
                 self.kicks.append((peer, a[-1], active))
@@ -6248,6 +6251,89 @@ class OsInterpreterRefreshTests(Base):
                                      "detail": "macOS build changed"}]
         self.assertEqual(self.apply(), su.EXIT_NOTHING)
         self.assertEqual(self.sys.mutations(), [])
+
+
+class AnchorCanaryAndRefusalReadTests(Base):
+    """Anchor lane-class canary gate and fail-closed refusal reads."""
+    TARGET = "a" * 40
+
+    def canary(self, peers, rows_by_host, me="studio", override=False, classes=None):
+        classes = classes or {"new-class"}
+
+        def read(cfg, sys_, host, name):
+            value = rows_by_host.get(host, [])
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        def lane_classes(profile):
+            return classes if profile == "new-profile" else set()
+        with mock.patch.object(su, "published_hosts", return_value=peers), \
+                mock.patch.object(su, "_read_publication", side_effect=read), \
+                mock.patch.object(su, "_lane_classes", side_effect=lane_classes):
+            return su.anchor_canary_reason(self.cfg, self.sys, me, self.TARGET,
+                                           "new-profile", override=override)
+
+    def row(self, classes=("new-class",)):
+        return [{"target": self.TARGET, "classes": list(classes)}]
+
+    def test_anchor_refuses_an_untried_class(self) -> None:
+        self.assertIn("refuses untried", self.canary(["m1"], {}))
+
+    def test_anchor_accepts_a_non_anchor_canary(self) -> None:
+        self.assertIsNone(self.canary(["m1"], {"m1": self.row()}))
+
+    def test_anchor_rejects_a_canary_published_by_another_anchor(self) -> None:
+        self.assertIn("refuses untried", self.canary(["m5studio"], {"m5studio": self.row()}))
+        self.assertIn("refuses untried", self.canary(["studio"], {"studio": self.row()}, me="m5studio"))
+
+    def test_anchor_override_skips_the_gate(self) -> None:
+        self.assertIsNone(self.canary(["m1"], {}, override=True))
+
+    def test_non_anchor_host_is_never_gated(self) -> None:
+        self.assertIsNone(self.canary(["m1"], {}, me="m1"))
+
+    def test_anchor_does_not_trust_an_unreadable_canary_list(self) -> None:
+        self.assertIn("refuses untried", self.canary(
+            ["m1"], {"m1": su.PublicationUnreadable("ssh failed")}))
+
+    def test_a_missing_class_in_the_canary_is_not_enough(self) -> None:
+        self.assertIn("refuses untried", self.canary(["m1"], {"m1": self.row(("other",))}))
+
+    def test_corrupt_local_refusal_file_fails_closed(self) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / su.FLEET_REFUSALS_NAME).write_text("{not json")
+        with mock.patch.object(su, "published_hosts", return_value=[]):
+            self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
+
+    def test_absent_local_refusal_file_is_no_refusal(self) -> None:
+        with mock.patch.object(su, "published_hosts", return_value=[]):
+            self.assertIsNone(su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
+
+    def test_peer_ssh_failure_fails_closed(self) -> None:
+        with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
+                mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
+                mock.patch.object(self.sys, "run", return_value=su.Result(255, "")):
+            self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
+
+    def test_peer_invalid_json_fails_closed(self) -> None:
+        with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
+                mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
+                mock.patch.object(self.sys, "run", return_value=su.Result(0, "{oops")):
+            self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
+
+    def test_peer_with_no_refusal_file_is_clear(self) -> None:
+        with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
+                mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
+                mock.patch.object(self.sys, "run", return_value=su.Result(0, "")):
+            self.assertIsNone(su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
+
+    def test_peer_refusal_for_the_target_is_reported(self) -> None:
+        out = json.dumps([{"target": self.TARGET, "host": "m1", "reason": "boom"}])
+        with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
+                mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
+                mock.patch.object(self.sys, "run", return_value=su.Result(0, out)):
+            self.assertIn("fleet-wide refusal", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 
 
 class TartUpgradeTests(Base):

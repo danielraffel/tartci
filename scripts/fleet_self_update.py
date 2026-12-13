@@ -1467,25 +1467,47 @@ def _lane_classes(profile: Path) -> set[str]:
     return classes
 
 
+class PublicationUnreadable(Exception):
+    """A published list exists or may exist but could not be read or parsed."""
+
+
 def _read_publication(cfg: Config, sys_: System, host: str, name: str) -> list[dict]:
+    """A peer's published list. An absent file is []; anything else that goes
+    wrong (no usable SSH target, ssh failure, bad JSON) raises
+    PublicationUnreadable so callers can fail closed."""
     target = published_peers(cfg, sys_).get(host)
     ssh = peer_ssh(target) if target else None
     if not ssh:
+        raise PublicationUnreadable(f"{host}: no usable SSH destination")
+    path = f"${{TARTCI_HOME:-$HOME/.tartci}}/state/self-update/{name}"
+    result = sys_.run([*ssh, f'if [ -e "{path}" ]; then cat "{path}"; fi'], timeout=60)
+    if result.rc != 0:
+        raise PublicationUnreadable(f"{host}: {name} unreadable (rc {result.rc})")
+    if not result.out.strip():
         return []
-    result = sys_.run([*ssh, "cat", f"${{TARTCI_HOME:-$HOME/.tartci}}/state/self-update/{name}"], timeout=60)
     try:
-        value = json.loads(result.out) if result.rc == 0 else []
-    except json.JSONDecodeError:
-        value = []
-    return value if isinstance(value, list) else []
+        value = json.loads(result.out)
+    except json.JSONDecodeError as exc:
+        raise PublicationUnreadable(f"{host}: {name} is not valid JSON") from exc
+    if not isinstance(value, list):
+        raise PublicationUnreadable(f"{host}: {name} is not a list")
+    return value
 
 
 def _read_publication_file(path: Path) -> list[dict]:
     try:
-        value = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        text = path.read_text()
+    except FileNotFoundError:
         return []
-    return value if isinstance(value, list) else []
+    except OSError as exc:
+        raise PublicationUnreadable(f"{path.name} unreadable: {exc}") from exc
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise PublicationUnreadable(f"{path.name} is not valid JSON") from exc
+    if not isinstance(value, list):
+        raise PublicationUnreadable(f"{path.name} is not a list")
+    return value
 
 
 def _target_is_descendant(cfg: Config, sys_: System, refused: str, target: str) -> bool:
@@ -1496,9 +1518,13 @@ def _target_is_descendant(cfg: Config, sys_: System, refused: str, target: str) 
 
 
 def fleet_refusal_reason(cfg: Config, sys_: System, target: str) -> str | None:
-    rows = _read_publication_file(cfg.state_dir / FLEET_REFUSALS_NAME)
-    for host in published_hosts(cfg, sys_):
-        rows.extend(_read_publication(cfg, sys_, host, FLEET_REFUSALS_NAME))
+    # Fail closed: a refusal list that cannot be read may hold the refusal.
+    try:
+        rows = _read_publication_file(cfg.state_dir / FLEET_REFUSALS_NAME)
+        for host in published_hosts(cfg, sys_):
+            rows.extend(_read_publication(cfg, sys_, host, FLEET_REFUSALS_NAME))
+    except (PublicationUnreadable, Refused) as exc:
+        return f"fleet refusal state unreadable ({exc}); refusing until it can be read"
     for row in rows:
         if isinstance(row, dict) and row.get("target") and _target_is_descendant(
                 cfg, sys_, str(row["target"]), target):
@@ -1510,7 +1536,10 @@ def fleet_refusal_reason(cfg: Config, sys_: System, target: str) -> str | None:
 
 def publish_fleet_refusal(cfg: Config, target: str, reason: str, now: float) -> None:
     path = cfg.state_dir / FLEET_REFUSALS_NAME
-    rows = _read_publication_file(path)
+    try:
+        rows = _read_publication_file(path)
+    except PublicationUnreadable:
+        rows = []  # unreadable local list: the new refusal replaces it
     try:
         host = (_toml(cfg.installed_profile).get("host") or {}).get("id", "unknown")
     except (OSError, ValueError, TypeError):
@@ -1522,7 +1551,10 @@ def publish_fleet_refusal(cfg: Config, target: str, reason: str, now: float) -> 
 
 def clear_fleet_refusal(cfg: Config, target: str) -> None:
     path = cfg.state_dir / FLEET_REFUSALS_NAME
-    rows = _read_publication_file(path)
+    try:
+        rows = _read_publication_file(path)
+    except PublicationUnreadable:
+        return  # never rewrite a list that cannot be read
     if isinstance(rows, list):
         _write_json(path, [row for row in rows if not (isinstance(row, dict) and row.get("target") == target)])
 
@@ -1535,9 +1567,13 @@ def anchor_canary_reason(cfg: Config, sys_: System, me: str, target: str,
     if not new_classes:
         return None
     for host in published_hosts(cfg, sys_):
-        if host == me:
+        if host == me or host in ANCHOR_HOSTS:
+            continue  # only a non-anchor host's install counts as a canary
+        try:
+            canaries = _read_publication(cfg, sys_, host, LANE_CLASS_CANARIES_NAME)
+        except PublicationUnreadable:
             continue
-        for row in _read_publication(cfg, sys_, host, LANE_CLASS_CANARIES_NAME):
+        for row in canaries:
             if isinstance(row, dict) and row.get("target") == target \
                     and new_classes <= set(row.get("classes", [])):
                 return None
@@ -1548,7 +1584,10 @@ def anchor_canary_reason(cfg: Config, sys_: System, me: str, target: str,
 
 def publish_lane_class_canary(cfg: Config, target: str, profile: Path, now: float) -> None:
     path = cfg.state_dir / LANE_CLASS_CANARIES_NAME
-    rows = _read_publication_file(path)
+    try:
+        rows = _read_publication_file(path)
+    except PublicationUnreadable:
+        rows = []
     rows.append({"target": target, "classes": sorted(_lane_classes(profile)), "at": _iso(now)})
     _write_json(path, rows[-20:])
 
