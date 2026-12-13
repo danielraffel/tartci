@@ -6324,6 +6324,17 @@ class AnchorCanaryAndRefusalReadTests(Base):
         su.publish_fleet_refusal(self.cfg, self.TARGET, "boom", 1000.0)
         self.assertEqual("{not json", path.read_text())
 
+    def test_unresolvable_refused_commit_fails_closed(self) -> None:
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg.state_dir / su.FLEET_REFUSALS_NAME).write_text(
+            json.dumps([{"target": "b" * 40, "host": "m1", "reason": "x"}]))
+        with mock.patch.object(su, "published_hosts", return_value=[]), \
+                mock.patch.object(self.sys, "run", return_value=su.Result(128, "")):
+            self.assertIn("unreadable", su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
+        with mock.patch.object(su, "published_hosts", return_value=[]), \
+                mock.patch.object(self.sys, "run", return_value=su.Result(1, "")):
+            self.assertIsNone(su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
+
     def test_absent_local_refusal_file_is_no_refusal(self) -> None:
         with mock.patch.object(su, "published_hosts", return_value=[]):
             self.assertIsNone(su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))

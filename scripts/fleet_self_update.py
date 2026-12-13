@@ -1518,6 +1518,8 @@ def _target_is_descendant(cfg: Config, sys_: System, refused: str, target: str) 
     if refused == target:
         return True
     result = sys_.run(["git", "-C", str(cfg.checkout), "merge-base", "--is-ancestor", refused, target])
+    if result.rc not in (0, 1):  # 1 is "not an ancestor"; anything else is "cannot tell"
+        raise PublicationUnreadable(f"cannot relate refused {refused[:12]} to {target[:12]} (git rc {result.rc})")
     return result.rc == 0
 
 
@@ -1530,8 +1532,12 @@ def fleet_refusal_reason(cfg: Config, sys_: System, target: str) -> str | None:
     except (PublicationUnreadable, Refused) as exc:
         return f"fleet refusal state unreadable ({exc}); refusing until it can be read"
     for row in rows:
-        if isinstance(row, dict) and row.get("target") and _target_is_descendant(
-                cfg, sys_, str(row["target"]), target):
+        try:
+            hit = isinstance(row, dict) and row.get("target") and _target_is_descendant(
+                cfg, sys_, str(row["target"]), target)
+        except PublicationUnreadable as exc:
+            return f"fleet refusal state unreadable ({exc}); refusing until it can be read"
+        if hit:
             return (f"fleet-wide refusal: {row['target'][:12]} broke host "
                     f"{row.get('host', 'unknown')} ({row.get('reason', 'unknown failure')}); "
                     "operator must clear the refusal before retrying")
