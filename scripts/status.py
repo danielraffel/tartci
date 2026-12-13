@@ -321,12 +321,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(data, indent=2, sort_keys=True))
     else:
         lease_data = data.get("leases") or {}
-        guests = lease_data.get("macos_guests") or {
-            "running": 0,
-            "cap": 2,
-            "lanes": [],
-        }
-        print(leases.format_macos_guest_status(guests))
+        guests = lease_data.get("macos_guests")
+        if guests:
+            print(leases.format_macos_guest_status(guests))
+        else:
+            reason = lease_data.get("error") or "no lease data"
+            print(f"macOS guests: unavailable ({reason})")
         print(f"host: {data['host']['hostname']} ({data['host']['machine']})")
         print(f"profiles: {', '.join(data['profiles']) or '-'}")
         qemu_count = len(data["providers"]["qemu_windows"]["processes"])
