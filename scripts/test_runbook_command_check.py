@@ -210,9 +210,6 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
             "p = argparse.ArgumentParser()\n"
             "p.add_argument('--parent-opt')\n"
             "sub = p.add_subparsers()\n"
-            "for name in names():\n"
-            "    q = sub.add_parser(name)\n"
-            "    q.add_argument('--dynamic-only')\n"
             "def add_common(parser):\n"
             "    parser.add_argument('--common-only')\n"
             "o = sub.add_parser('a')\n"
@@ -222,19 +219,17 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
         )
         root = self.pos_fixture(
             "```sh\n"
-            "tartci pos --dynamic-only\n"
             "tartci pos --common-only\n"
             "tartci pos --a-only\n"
             "tartci pos a --a-only\n"  # control: the owner names it
             "tartci pos b --b-only\n"  # control: reused variable keeps its own owner
             "tartci pos b --a-only\n"  # sibling
             "tartci pos a --b-only\n"  # sibling
-            "tartci pos a --dynamic-only\n"  # an unidentified parser's flag is valid after a subcommand
+            "tartci pos a --common-only\n"  # an unidentified parser's flag is valid after a subcommand
             "tartci pos --parent-opt\n"  # control: the root parser's flag
             "```\n", script)
         self.assertEqual(
-            ["unknown tartci flag '--dynamic-only' for 'pos'",
-             "unknown tartci flag '--common-only' for 'pos'",
+            ["unknown tartci flag '--common-only' for 'pos'",
              "unknown tartci flag '--a-only' for 'pos'",
              "unknown tartci flag '--a-only' for 'pos'",
              "unknown tartci flag '--b-only' for 'pos'"], self.messages(root))
@@ -247,6 +242,55 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
         )
         root = self.pos_fixture("```sh\ntartci pos --common\n```\n", script)
         self.assertEqual([], self.messages(root))
+
+    def test_subcommands_created_at_run_time_fail_closed(self) -> None:
+        body = "```sh\ntartci pos anything\ntartci pos --flag\n```\n"
+        for script in (
+            "for name in names():\n    sub.add_parser(name)\n",
+            "sub.add_parser(make_name())\n",
+            "for name in ('a', other()):\n    sub.add_parser(name)\n",
+            "p.add_argument('action', choices=ACTIONS)\n",
+            "p.add_argument('action', choices=list_actions())\n",
+        ):
+            with self.subTest(script=script):
+                root = self.pos_fixture(body, "p = argparse.ArgumentParser()\np.add_argument('--flag')\n"
+                                        "sub = p.add_subparsers()\n" + script)
+                messages = self.messages(root)
+                self.assertEqual(1, len(messages), messages)
+                self.assertIn("cannot validate subcommand 'anything' for 'pos'", messages[0])
+
+    def test_static_subcommands_and_a_reused_loop_name_still_validate(self) -> None:
+        # Control: literal loops (including a name reused by an unrelated loop
+        # and a tuple-unpacked one) are static, so a bogus positional is the
+        # ordinary unknown-subcommand finding.
+        script = (
+            "p = argparse.ArgumentParser()\n"
+            "sub = p.add_subparsers()\n"
+            "for name in names():\n    print(name)\n"
+            "for name, func in (('x', 1), ('y', 2)):\n    sub.add_parser(name)\n"
+        )
+        root = self.pos_fixture("```sh\ntartci pos x\ntartci pos bogus\n```\n", script)
+        self.assertEqual(["unknown tartci subcommand 'bogus' for 'pos'"], self.messages(root))
+
+    def test_a_multi_value_option_can_swallow_a_subcommand_name(self) -> None:
+        script = (
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('--files', nargs='+')\n"
+            "p.add_argument('--maybe', nargs='?')\n"
+            "p.add_argument('--rest', nargs=2)\n"
+            "sub = p.add_subparsers()\n"
+            "g = sub.add_parser('good')\n"
+            "g.add_argument('--child-only')\n"
+        )
+        root = self.pos_fixture(
+            "```sh\n"
+            "tartci pos --files a good --child-only\n"  # `good` may be a second --files value
+            "tartci pos --maybe good --child-only\n"  # `good` may be --maybe's value
+            "tartci pos --rest a good --child-only\n"
+            "tartci pos good --child-only\n"  # control
+            "tartci pos --files a -- good\n"  # control: nothing after -- is parsed
+            "```\n", script)
+        self.assertEqual(["unknown tartci flag '--child-only' for 'pos'"] * 3, self.messages(root))
 
     def test_nested_subcommand_flags_belong_to_that_subcommand(self) -> None:
         root = self.fixture(

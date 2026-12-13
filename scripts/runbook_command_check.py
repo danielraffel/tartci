@@ -84,6 +84,40 @@ def _string_values(node: ast.AST) -> list[str]:
     return []
 
 
+def _enclosing_loops(tree: ast.AST) -> dict[int, list[ast.For]]:
+    """Map each node to the `for` loops that enclose it, outermost first."""
+    enclosing: dict[int, list[ast.For]] = {}
+
+    def visit(node: ast.AST, loops: list[ast.For]) -> None:
+        enclosing[id(node)] = loops
+        inner = loops + [node] if isinstance(node, ast.For) else loops
+        for child in ast.iter_child_nodes(node):
+            visit(child, inner)
+
+    visit(tree, [])
+    return enclosing
+
+
+def _loop_values(loops: list[ast.For], name: str) -> list[str] | None:
+    """Strings `name` takes in the nearest enclosing loop binding it, or None when not static."""
+    for loop in reversed(loops):
+        targets = loop.target.elts if isinstance(loop.target, ast.Tuple) else [loop.target]
+        for position, target in enumerate(targets):
+            if not (isinstance(target, ast.Name) and target.id == name):
+                continue
+            if not isinstance(loop.iter, (ast.List, ast.Tuple, ast.Set)):
+                return None
+            values = []
+            for item in loop.iter.elts:
+                if isinstance(loop.target, ast.Tuple):
+                    item = item.elts[position] if isinstance(item, (ast.Tuple, ast.List)) and position < len(item.elts) else None
+                if not (isinstance(item, ast.Constant) and isinstance(item.value, str)):
+                    return None
+                values.append(item.value)
+            return values
+    return None
+
+
 def _argparse_subcommands(script: str) -> set[str]:
     """Subcommands an owned Python script registers with argparse.
 
@@ -97,6 +131,7 @@ def _argparse_subcommands(script: str) -> set[str]:
     except SyntaxError:
         return values
     name_re = re.compile(r"[a-z][a-z0-9-]*")
+    enclosing = _enclosing_loops(tree)
     for call in ast.walk(tree):
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
             continue
@@ -106,6 +141,9 @@ def _argparse_subcommands(script: str) -> set[str]:
         ]
         if call.func.attr == "add_parser" and strings and name_re.fullmatch(strings[0]):
             values.add(strings[0])
+        elif call.func.attr == "add_parser" and call.args and isinstance(call.args[0], ast.Name):
+            values.update(v for v in _loop_values(enclosing.get(id(call), []), call.args[0].id) or []
+                          if name_re.fullmatch(v))
         elif call.func.attr == "add_argument" and strings and not any(s.startswith("-") for s in strings):
             for keyword in call.keywords:
                 if keyword.arg == "choices":
@@ -128,10 +166,7 @@ def _argparse_calls(script: str):
         tree = ast.parse(script)
     except SyntaxError:
         return None, {}
-    loops: dict[str, list[str]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-            loops[node.target.id] = _string_values(node.iter)
+    loops = _enclosing_loops(tree)
     events = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
@@ -179,8 +214,10 @@ def _argparse_flag_owners(script: str) -> tuple[dict[str, set[str]], set[str], s
                 arg = node.args[0]
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                     return {arg.value}
-                if isinstance(arg, ast.Name) and loops.get(arg.id):
-                    return set(loops[arg.id])
+                if isinstance(arg, ast.Name):
+                    values = _loop_values(loops.get(id(node), []), arg.id)
+                    if values:
+                        return set(values)
         return {_UNRESOLVED}
 
     scopes: list[dict[str, set[str]]] = []
@@ -217,9 +254,9 @@ def _argparse_flag_owners(script: str) -> tuple[dict[str, set[str]], set[str], s
     return owned, parent, unresolved
 
 
-def _argparse_arity(script: str) -> dict[str, set[bool]]:
-    """Per `--flag`, whether argparse registers it as taking a value (True) or not."""
-    arity: dict[str, set[bool]] = {}
+def _argparse_arity(script: str) -> dict[str, set[str]]:
+    """Per `--flag`, how many tokens argparse lets it take: none, one, or an open count."""
+    arity: dict[str, set[str]] = {}
     try:
         tree = ast.parse(script)
     except SyntaxError:
@@ -228,16 +265,51 @@ def _argparse_arity(script: str) -> dict[str, set[bool]]:
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
                 and call.func.attr == "add_argument"):
             continue
-        takes_value = True
+        kind = "one"
         for keyword in call.keywords:
-            if keyword.arg == "action" and isinstance(keyword.value, ast.Constant):
-                takes_value = keyword.value.value not in _NO_VALUE_ACTIONS
-            if keyword.arg == "nargs" and isinstance(keyword.value, ast.Constant) and keyword.value.value == 0:
-                takes_value = False
+            value = keyword.value.value if isinstance(keyword.value, ast.Constant) else _UNRESOLVED
+            if keyword.arg == "action":
+                kind = "none" if value in _NO_VALUE_ACTIONS else ("one" if value in ("store", "append") else "multi")
+            if keyword.arg == "nargs":
+                if value == 0:
+                    kind = "none"
+                elif value != 1:
+                    kind = "multi"  # '+', '*', '?', REMAINDER, N > 1 or a non-literal
         for arg in call.args:
             if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
-                arity.setdefault(arg.value.split("=", 1)[0], set()).add(takes_value)
+                arity.setdefault(arg.value.split("=", 1)[0], set()).add(kind)
     return arity
+
+
+def _has_dynamic_subcommands(script: str) -> bool:
+    """True when a script creates subcommands or positional choices at run time."""
+    try:
+        tree = ast.parse(script)
+    except SyntaxError:
+        return "add_parser(" in script or "add_subparsers(" in script
+    enclosing = _enclosing_loops(tree)
+
+    def static_name(arg: ast.AST, call: ast.AST) -> bool:
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            return True
+        return isinstance(arg, ast.Name) and _loop_values(enclosing.get(id(call), []), arg.id) is not None
+
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
+            continue
+        if call.func.attr == "add_parser":
+            if call.args and static_name(call.args[0], call):
+                continue
+            return True
+        if call.func.attr == "add_argument" and not any(
+                isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("-")
+                for a in call.args):
+            for keyword in call.keywords:
+                if keyword.arg == "choices" and not (
+                        isinstance(keyword.value, (ast.List, ast.Tuple, ast.Set))
+                        and all(isinstance(i, ast.Constant) for i in keyword.value.elts)):
+                    return True
+    return False
 
 
 class _Spec(NamedTuple):
@@ -245,7 +317,9 @@ class _Spec(NamedTuple):
     nested: set[str]
     sub_flags: dict[str, set[str]]
     boolean: set[str]  # options known to take no value
-    valued: set[str]   # options known to take a value
+    valued: set[str]   # options known to take exactly one value
+    multi: set[str]    # options that may take several values
+    dynamic: bool      # subcommands are created at run time and cannot be listed
 
 
 def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
@@ -295,10 +369,12 @@ def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
             if text not in script_bodies:
                 flags.update(re.findall(_FLAG, text))
         sub_flags: dict[str, set[str]] = {}
-        arity: dict[str, set[bool]] = {}
+        arity: dict[str, set[str]] = {}
+        dynamic = False
         for ref in seen_scripts:
             script = _read_script(root, ref)
             subcommands.update(_argparse_subcommands(script))
+            dynamic = dynamic or _has_dynamic_subcommands(script)
             owned, parent_flags, unresolved = _argparse_flag_owners(script)
             for sub, owned_flags in owned.items():
                 sub_flags.setdefault(sub, set()).update(owned_flags)
@@ -316,8 +392,10 @@ def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
                 subcommands.update(match.group(1).split("|"))
         specs[name] = _Spec(
             flags, subcommands, sub_flags,
-            {flag for flag, kinds in arity.items() if kinds == {False}},
-            {flag for flag, kinds in arity.items() if kinds == {True}})
+            {flag for flag, kinds in arity.items() if kinds == {"none"}},
+            {flag for flag, kinds in arity.items() if kinds == {"one"}},
+            {flag for flag, kinds in arity.items() if "multi" in kinds},
+            dynamic)
     return specs
 
 
@@ -447,24 +525,31 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
 _GLOBAL_OPTIONS = frozenset({"-h", "--help", "-V", "--version"})
 
 
-def _positionals(own: list[str], spec: _Spec, *, unknown_takes_value: bool) -> list[tuple[int, str]]:
+def _positionals(own: list[str], spec: _Spec, *, strict: bool) -> list[tuple[int, str]]:
     """The non-option tokens of a command, as (index, token), skipping option values.
 
-    An option written `--name=value` carries its value.  A known value-taking
-    option consumes the next token and a known boolean one does not.  An option
-    whose arity is not known from argparse consumes the next token only when
-    `unknown_takes_value` says to assume it does.
+    An option written `--name=value` carries its value.  A known boolean option
+    takes none and a known one-value option takes the next token.  An option
+    whose arity is unknown, or that may take several values, is read two ways:
+    leniently it takes one token, strictly it takes the next token (unknown) or
+    every following non-option token (several values).
     """
     found: list[tuple[int, str]] = []
-    skip = False
+    skip = 0
     for index, token in enumerate(own):
-        if skip:
-            skip = False
-            continue
         if token.startswith("-") and token != "-":
+            skip = 0
             if "=" in token or token in spec.boolean:
                 continue
-            skip = token in spec.valued or unknown_takes_value
+            if token in spec.valued:
+                skip = 1
+            elif token in spec.multi:
+                skip = len(own) if strict else 1
+            else:
+                skip = 1 if strict else 0
+            continue
+        if skip:
+            skip -= 1
             continue
         found.append((index, token))
     return found
@@ -491,8 +576,8 @@ def _check_command(args: list[str], specs: dict[str, _Spec]) -> list[str]:
     # named by a positional token: never by the value of an option.  Where an
     # option's arity is unknown, the subcommand counts only when it is the same
     # token whether or not that option takes a value.
-    lenient = _positionals(own, spec, unknown_takes_value=False)
-    strict = _positionals(own, spec, unknown_takes_value=True)
+    lenient = _positionals(own, spec, strict=False)
+    strict = _positionals(own, spec, strict=True)
     chosen_at = next(
         (index for index, token in lenient if token in nested and (index, token) in strict), -1)
     chosen = own[chosen_at] if chosen_at >= 0 else ""
@@ -504,7 +589,11 @@ def _check_command(args: list[str], specs: dict[str, _Spec]) -> list[str]:
             name = token.split("=", 1)[0]
             if name != "--" and name not in allowed:
                 errors.append(f"unknown tartci flag {name!r} for {top!r}")
-    if nested:
+    if spec.dynamic and lenient:
+        errors.append(
+            f"cannot validate subcommand {lenient[0][1]!r} for {top!r}: its parser creates "
+            "subcommands or positional choices at run time")
+    elif nested:
         first = lenient[0][1] if lenient else ""
         if first and re.fullmatch(r"[A-Za-z][A-Za-z0-9_./:-]*", first) and first not in nested and not re.match(r"^[A-Z_][A-Z0-9_/-]*$", first):
             errors.append(f"unknown tartci subcommand {first!r} for {top!r}")
