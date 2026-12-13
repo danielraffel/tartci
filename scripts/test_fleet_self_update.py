@@ -762,6 +762,13 @@ class Base(unittest.TestCase):
         self.assertEqual(self.sys.mutations(), [])
         self.assertIn("self-update PAUSED", "\n".join(su.status_lines(self.cfg.state_dir)))
 
+    def test_expired_pause_does_not_refuse_and_status_keeps_reason(self) -> None:
+        paused = self.sys.now() - 25 * 3600
+        su._write_json(self.cfg.state_dir / "scheduled-pause.json",
+                       {"paused_at": su._iso(paused), "reason": "old rollout"})
+        self.assertIsNone(su.active_pause(self.cfg.state_dir, self.sys.now()))
+        self.assertIn("EXPIRED-PAUSE (since", su.scheduled_pause(self.cfg.state_dir, self.sys.now()))
+
 
 class SkewTests(Base):
     def test_abbreviated_installed_commit_is_not_treated_as_known(self) -> None:
@@ -5450,6 +5457,7 @@ class RecordTests(Base):
         self.assertIn("FAILED", su.summary(self.home)["problem"])
 
     def test_consecutive_failures_halt_until_cleared(self) -> None:
+        self.sys.log_lines = f"{T_OLD} {int(NOW - 7200)}\n"
         self.sys.install_rcs = [1]
         for _ in range(su.MAX_CONSECUTIVE_FAILURES):
             self.assertEqual(self.apply(), su.EXIT_FAILED)
@@ -5461,6 +5469,25 @@ class RecordTests(Base):
         self.sys.clock += 1
         self.sys.install_rcs = [0]
         self.assertUpdated(self.apply())
+
+    def test_new_target_gets_an_attempt_after_old_target_halts(self) -> None:
+        attempts = self.cfg.state_dir / "attempts"
+        for n in range(su.MAX_CONSECUTIVE_FAILURES):
+            su._write_json(attempts / f"2027010{n}T000000Z-old.json",
+                           {"mode": "apply", "status": "failed", "target": T_OLD,
+                            "started_at": f"2027-01-0{n + 1}T00:00:00Z"})
+        su._write_json(attempts / "20270104T000000Z-new.json",
+                       {"mode": "apply", "status": "failed", "target": T_NEW,
+                        "started_at": "2027-01-04T00:00:00Z"})
+        self.assertIsNone(su.halt_reason(self.cfg.state_dir))
+
+    def test_same_target_failures_still_halt(self) -> None:
+        attempts = self.cfg.state_dir / "attempts"
+        for n in range(su.MAX_CONSECUTIVE_FAILURES):
+            su._write_json(attempts / f"2027010{n}T000000Z-same.json",
+                           {"mode": "apply", "status": "failed", "target": T_OLD,
+                            "started_at": f"2027-01-0{n + 1}T00:00:00Z"})
+        self.assertIn("HALTED", su.halt_reason(self.cfg.state_dir))
 
     def test_old_refusal_receipts_are_pruned(self) -> None:
         self.sys.peers["m5"] = {"state": "draining", "participating": False}

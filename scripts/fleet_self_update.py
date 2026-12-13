@@ -216,6 +216,8 @@ PEER_DRAIN_STALE_SECONDS = ACTIVE_MARKER_TTL
 # pool state has been unchanged this long (see read_peer).
 PEER_DRAIN_GRACE_SECONDS = 15 * 60
 MAX_CONSECUTIVE_FAILURES = 3
+DEFAULT_PAUSE_SECONDS = 6 * 3600
+MAX_PAUSE_SECONDS = 24 * 3600
 REFUSAL_RECEIPT_TTL = 7 * 86400
 CHECK_CANDIDATES = 5
 SIGNING_PROBE_TIMEOUT = 60
@@ -820,6 +822,17 @@ def _toml(path: Path) -> dict:
 
 def _iso(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pause_seconds(text: str) -> int:
+    match = re.fullmatch(r"([0-9]+)([smhd])", text.strip().lower())
+    if not match:
+        raise ValueError("duration must be an integer followed by s, m, h, or d")
+    amount, unit = int(match.group(1)), match.group(2)
+    seconds = amount * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    if seconds <= 0 or seconds > MAX_PAUSE_SECONDS:
+        raise ValueError("duration must be greater than zero and at most 24h")
+    return seconds
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -1466,14 +1479,26 @@ _PEER_HALTED = (
     "    try: v = json.load(open(p))\n"
     "    except Exception: return None\n"
     "    return v if isinstance(v, dict) else None\n"
-    "c = t((r(s + \"/halt-cleared.json\") or {}).get(\"at\")); n = 0\n"
+    "c = t((r(s + \"/halt-cleared.json\") or {}).get(\"at\")); streaks = {}; latest = None\n"
     "for p in sorted(glob.glob(s + \"/attempts/*.json\")):\n"
     "    v = r(p)\n"
     f"    if not v or v.get(\"mode\") != \"apply\" or v.get(\"status\") not in {json.dumps(list(TERMINAL_STATUSES))}:\n"
     "        continue\n"
     "    if t(v.get(\"started_at\")) < c: continue\n"
-    "    n = 0 if v.get(\"status\") == \"succeeded\" else n + 1\n"
-    f"print(\"halted\" if n >= {MAX_CONSECUTIVE_FAILURES} else \"\")\n")
+    "    target = v.get(\"target\") or \"<legacy>\"; latest = target\n"
+    "    streaks[target] = 0 if v.get(\"status\") == \"succeeded\" else streaks.get(target, 0) + 1\n"
+    f"print(\"halted\" if latest is not None and streaks.get(latest, 0) >= {MAX_CONSECUTIVE_FAILURES} else \"\")\n")
+_PEER_PAUSED = (
+    "import json, os, datetime as d, time\n"
+    "p = (os.environ.get(\"TARTCI_HOME\") or os.path.expanduser(\"~/.tartci\")) + \"/state/self-update/scheduled-pause.json\"\n"
+    "try: v = json.load(open(p))\n"
+    "except Exception: v = None\n"
+    "def t(x):\n"
+    "    try: return d.datetime.strptime(str(x), \"%Y-%m-%dT%H:%M:%SZ\").replace(tzinfo=d.timezone.utc).timestamp()\n"
+    "    except ValueError: return 0.0\n"
+    "if isinstance(v, dict) and v.get(\"reason\"):\n"
+    f"    at = t(v.get(\"paused_at\") or v.get(\"at\")); expires = t(v.get(\"expires_at\")) or (at + {MAX_PAUSE_SECONDS} if at else time.time() + 1)\n"
+    "    if time.time() < expires: print(\"paused\")\n")
 _PEER_MARKER = ('date +%s; cat "${TARTCI_HOME:-$HOME/.tartci}/state/self-update/active.json" '
                 '2>/dev/null || true; echo; echo "' + WAITING_SEPARATOR + '"; '
                 'cat "${TARTCI_HOME:-$HOME/.tartci}/state/self-update/waiting.json" 2>/dev/null || true; '
@@ -1482,8 +1507,8 @@ _PEER_MARKER = ('date +%s; cat "${TARTCI_HOME:-$HOME/.tartci}/state/self-update/
                 + '" 2>/dev/null || true; echo; echo "' + POOL_SINCE_SEPARATOR + '"; '
                 'stat -f %m "${TARTCI_POOL_STATE_FILE:-$HOME/.config/tartci/pool-state}" '
                 '2>/dev/null || true; echo; echo "' + PAUSED_SEPARATOR + '"; '
-                'test -s "${TARTCI_HOME:-$HOME/.tartci}/state/self-update/scheduled-pause.json" '
-                '&& echo paused || true; /usr/bin/python3 -c \'' + _PEER_HALTED + '\' 2>/dev/null || true')
+                "/usr/bin/python3 -c '" + _PEER_PAUSED + "' 2>/dev/null || true; "
+                "/usr/bin/python3 -c '" + _PEER_HALTED + "' 2>/dev/null || true")
 
 
 def _ssh_failure_kind(result: Result) -> str:
@@ -3911,27 +3936,65 @@ def recent_attempt(cfg: Config, target: str, now: float,
 
 
 def halt_reason(state_dir: Path) -> str | None:
-    """Stop automatic attempts after consecutive failures until a human clears it."""
+    """Stop automatic attempts after same-target failures until a human clears it."""
     cleared = _ts((_read_json(state_dir / "halt-cleared.json") or {}).get("at"))
-    streak = 0
+    streaks: dict[str, int] = {}
+    latest_target = None
     for _, value in _attempts(state_dir):
         if value.get("mode") != "apply" or value.get("status") not in TERMINAL_STATUSES:
             continue
         if _ts(value.get("started_at")) < cleared:
             continue
-        streak = 0 if value.get("status") == "succeeded" else streak + 1
-    if streak >= MAX_CONSECUTIVE_FAILURES:
+        target = value.get("target") or "<legacy>"
+        latest_target = target
+        streaks[target] = (0 if value.get("status") == "succeeded"
+                           else streaks.get(target, 0) + 1)
+    streak = streaks.get(latest_target, 0)
+    if latest_target is not None and streak >= MAX_CONSECUTIVE_FAILURES:
         return (f"self-update HALTED after {streak} consecutive failed attempts; read the "
                 "receipts, fix the cause, then tartci fleet-macos self-update --clear-halt")
     return None
 
 
-def scheduled_pause(state_dir: Path) -> str | None:
+def _pause_value(state_dir: Path) -> dict | None:
     value = _read_json(state_dir / "scheduled-pause.json")
     if not isinstance(value, dict) or not value.get("reason"):
         return None
-    return (f"self-update PAUSED by operator at {value.get('at')}: {value['reason']} "
-            "(resume with tartci fleet-macos self-update --resume)")
+    return value
+
+
+def _pause_expiry(value: dict) -> float:
+    paused_at = _ts(value.get("paused_at") or value.get("at"))
+    expires_at = _ts(value.get("expires_at"))
+    if expires_at:
+        return expires_at
+    if paused_at:
+        return paused_at + MAX_PAUSE_SECONDS
+    return float("inf")
+
+
+def scheduled_pause(state_dir: Path, now: float | None = None) -> str | None:
+    value = _pause_value(state_dir)
+    if value is None:
+        return None
+    now = time.time() if now is None else now
+    paused_at = value.get("paused_at") or value.get("at")
+    if now >= _pause_expiry(value):
+        return (f"self-update EXPIRED-PAUSE (since {paused_at}, reason: {value['reason']})")
+    expiry = _pause_expiry(value)
+    expires = _iso(expiry) if expiry != float("inf") else "unknown"
+    return (f"self-update PAUSED by operator at {paused_at}: {value['reason']} "
+            f"(expires {expires}; resume with tartci fleet-macos self-update --resume)")
+
+
+def active_pause(state_dir: Path, now: float | None = None) -> str | None:
+    value = _pause_value(state_dir)
+    if value is None:
+        return None
+    now = time.time() if now is None else now
+    if now >= _pause_expiry(value):
+        return None
+    return scheduled_pause(state_dir, now)
 
 
 def record_pause_control(state_dir: Path, action: str, reason: str | None = None) -> None:
@@ -4556,7 +4619,7 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         # could wait forever for a fresh report.  Plans remain read-only.
         survey = survey_peers(cfg, sys_, me, record=apply)
         if apply:
-            paused = scheduled_pause(cfg.state_dir)
+            paused = active_pause(cfg.state_dir, now)
             if paused:
                 raise Refused(paused)
             halted = halt_reason(cfg.state_dir)
@@ -6961,7 +7024,7 @@ def status_lines(state_dir: Path, sys_: System | None = None) -> list[str]:
     tart = tart_status_line(state_dir)
     if tart:
         lines.append(tart)
-    scheduled = scheduled_pause(state_dir)
+    scheduled = scheduled_pause(state_dir, sys_.now() if sys_ else None)
     if scheduled:
         lines.append(scheduled)
     consent_lost = launcher_auto_apply_line(state_dir)
@@ -7501,6 +7564,9 @@ def main(argv: list[str] | None = None) -> int:
                       help="resume automatic attempts after consecutive failures")
     mode.add_argument("--pause", metavar="REASON",
                       help="pause scheduled self-updates with an operator reason")
+    parser.add_argument("--for", dest="pause_for", default=f"{DEFAULT_PAUSE_SECONDS // 3600}h",
+                        metavar="DURATION",
+                        help="with --pause, how long to pause (default 6h, maximum 24h)")
     mode.add_argument("--resume", action="store_true",
                       help="resume scheduled self-updates")
     mode.add_argument("--peers", action="store_true",
@@ -7565,10 +7631,16 @@ def main(argv: list[str] | None = None) -> int:
         reason = args.pause.strip()
         if not reason:
             parser.error("--pause requires a non-empty reason")
+        try:
+            pause_seconds = _pause_seconds(args.pause_for)
+        except ValueError as exc:
+            parser.error(f"--for {exc}")
+        paused_at = sys_.now()
         _write_json(cfg.state_dir / "scheduled-pause.json",
-                    {"at": _iso(sys_.now()), "reason": reason})
+                    {"at": _iso(paused_at), "paused_at": _iso(paused_at),
+                     "expires_at": _iso(paused_at + pause_seconds), "reason": reason})
         record_pause_control(cfg.state_dir, "pause", reason)
-        print(f"self-update: scheduled attempts paused: {reason}")
+        print(f"self-update: scheduled attempts paused until {_iso(paused_at + pause_seconds)}: {reason}")
         return 0
     if args.resume:
         (cfg.state_dir / "scheduled-pause.json").unlink(missing_ok=True)

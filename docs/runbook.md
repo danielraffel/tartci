@@ -3425,9 +3425,14 @@ fleet`), and check GitHub's job history against it with
 - **Receipts, rate limit, halt.** One receipt per attempt under
   `attempts/`; `last.json` holds only real outcomes (succeeded, failed,
   rolled_back), so a refusal never hides a failure. One attempt per target per
-  6 h. After 3 consecutive failed or rolled-back attempts automatic attempts
-  stop until `self-update --clear-halt`. Refusal receipts older than 7 days are
-  pruned.
+  6 h. After 3 consecutive failed or rolled-back attempts for the same target
+  automatic attempts stop until `self-update --clear-halt`. A new target gets
+  its own attempt window. Refusal receipts older than 7 days are pruned.
+- **Pausing scheduled updates.** `tartci fleet-macos self-update --pause
+  "reason" --for 6h` pauses automatic attempts for up to 24 h. The default is
+  6 h. Older pause records without `expires_at` expire 24 h after `paused_at`
+  (or their legacy `at` field), and status shows the expired reason until the
+  pause is resumed or cleared.
 - **Recovering a halted host after a lane retirement.** A profile update that
   removes a managed lane records that removal in the new install receipt, so
   `pool on` can distinguish an intentional retirement from a stopped live lane.
