@@ -224,7 +224,14 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
     """
     if "tartci" not in command:
         return [], None
-    command = command.replace("`", " ; ")  # legacy command substitution
+    # Command substitutions (`...` and $(...)) may sit inside quotes; validate
+    # each body as its own command line, innermost first.
+    nested: list[list[str]] = []
+    for body in re.findall(r"\$\(([^()]*)\)|`([^`]*)`", command):
+        found, problem = _tartci_invocations(body[0] or body[1])
+        if problem:
+            return [], problem
+        nested.extend(found)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = "#"
@@ -246,7 +253,7 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
             skip_next = False
         else:
             segments[-1].append(token)
-    invocations: list[list[str]] = []
+    invocations: list[list[str]] = list(nested)
     for segment in segments:
         for index, token in enumerate(segment):
             if Path(token).name == "tartci":
@@ -254,7 +261,11 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
                 if all(item in _WRAPPERS or "=" in item for item in prefix):
                     invocations.append(segment[index + 1 :])
                 break
-    return invocations, None
+    unique: list[list[str]] = []
+    for args in invocations:
+        if args not in unique:
+            unique.append(args)
+    return unique, None
 
 
 def _check_command(args: list[str], specs: dict[str, tuple[set[str], set[str]]]) -> list[str]:
