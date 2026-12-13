@@ -762,6 +762,13 @@ class Base(unittest.TestCase):
         self.assertEqual(self.sys.mutations(), [])
         self.assertIn("self-update PAUSED", "\n".join(su.status_lines(self.cfg.state_dir)))
 
+    def test_expired_pause_does_not_refuse_and_status_keeps_reason(self) -> None:
+        paused = self.sys.now() - 25 * 3600
+        su._write_json(self.cfg.state_dir / "scheduled-pause.json",
+                       {"paused_at": su._iso(paused), "reason": "old rollout"})
+        self.assertIsNone(su.active_pause(self.cfg.state_dir, self.sys.now()))
+        self.assertIn("EXPIRED-PAUSE (since", su.scheduled_pause(self.cfg.state_dir, self.sys.now()))
+
 
 class SkewTests(Base):
     def test_abbreviated_installed_commit_is_not_treated_as_known(self) -> None:
@@ -1880,6 +1887,84 @@ class PeerTurnReplayTests(Base):
         self.assertEqual(set(), words())
         (state / "scheduled-pause.json").write_text(json.dumps({"at": "x", "reason": "held"}))
         self.assertEqual({"paused"}, words())
+
+    def _pause_cli(self, *args: str) -> tuple[int, str]:
+        settings = self.home / "settings.toml"
+        settings.write_text("")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = su.main(["--home", str(self.home), "--settings", str(settings), *args])
+        return rc, out.getvalue()
+
+    def _pause_record(self) -> dict:
+        return json.loads((su.load_config(self.home, self.home / "settings.toml").state_dir
+                           / "scheduled-pause.json").read_text())
+
+    def _expiry_seconds(self, rec: dict) -> int:
+        t = su._ts
+        return int(t(rec["expires_at"]) - t(rec["paused_at"]))
+
+    def test_pause_cli_default_custom_and_max_durations_persist_expires_at(self) -> None:
+        rc, out = self._pause_cli("--pause", "bad rollout")
+        self.assertEqual(0, rc)
+        rec = self._pause_record()
+        self.assertEqual(su.DEFAULT_PAUSE_SECONDS, self._expiry_seconds(rec))
+        self.assertEqual("bad rollout", rec["reason"])
+        self.assertIn(rec["expires_at"], out)
+        self.assertEqual(0, self._pause_cli("--pause", "x", "--for", "90m")[0])
+        self.assertEqual(90 * 60, self._expiry_seconds(self._pause_record()))
+        self.assertEqual(0, self._pause_cli("--pause", "x", "--for", "24h")[0])
+        self.assertEqual(su.MAX_PAUSE_SECONDS, self._expiry_seconds(self._pause_record()))
+        self.assertEqual(0, self._pause_cli("--pause", "x", "--for", "1d")[0])
+        self.assertEqual(su.MAX_PAUSE_SECONDS, self._expiry_seconds(self._pause_record()))
+
+    def test_pause_cli_rejects_invalid_durations_and_writes_nothing(self) -> None:
+        marker = su.load_config(self.home, self.home / "settings.toml").state_dir / "scheduled-pause.json"
+        for bad in ("0h", "0s", "25h", "2d", "1w", "abc", "-1h", "", "1.5h", "90"):
+            with self.subTest(duration=bad), self.assertRaises(SystemExit) as ctx:
+                self._pause_cli("--pause", "x", "--for", bad)
+            self.assertEqual(2, ctx.exception.code)
+            self.assertFalse(marker.exists())
+        with self.assertRaises(SystemExit):
+            self._pause_cli("--pause", "   ")
+        self.assertFalse(marker.exists())
+
+    def test_pause_cli_expiry_is_what_the_peer_marker_and_active_pause_read(self) -> None:
+        import subprocess  # noqa: PLC0415
+        env = {"HOME": str(self.home), "TARTCI_HOME": str(self.home / ".tartci"),
+               "PATH": "/usr/bin:/bin"}
+
+        def peer_words() -> set[str]:
+            out = subprocess.run(["/bin/bash", "-c", su._PEER_MARKER], env=env,
+                                 capture_output=True, text=True, check=True).stdout
+            return set(out.partition(su.PAUSED_SEPARATOR)[2].split())
+        self.assertEqual(0, self._pause_cli("--pause", "held", "--for", "1h")[0])
+        state = su.load_config(self.home, self.home / "settings.toml").state_dir
+        self.assertEqual({"paused"}, peer_words())
+        self.assertIsNotNone(su.active_pause(state, time.time()))
+        # Past the persisted expires_at the pause no longer holds, on this host or a peer.
+        self.assertIsNone(su.active_pause(state, time.time() + 3601))
+        rec = self._pause_record()
+        rec["expires_at"] = su._iso(time.time() - 5)
+        su._write_json(state / "scheduled-pause.json", rec)
+        self.assertEqual(set(), peer_words())
+        self.assertIsNone(su.active_pause(state, time.time()))
+        self.assertEqual(0, self._pause_cli("--resume")[0])
+        self.assertFalse((state / "scheduled-pause.json").exists())
+
+    def test_peer_marker_keeps_a_legacy_pause_without_a_timestamp_like_the_local_host(self) -> None:
+        import subprocess  # noqa: PLC0415
+        state = self.home / "peer" / ".tartci" / "state" / "self-update"
+        state.mkdir(parents=True)
+        (state / "scheduled-pause.json").write_text(json.dumps({"at": "x", "reason": "held"}))
+        self.assertIsNotNone(su.active_pause(state, time.time() + 10 * 86400))
+        # A clock that advances 10s per read: a fallback of "now + 1s" would lapse at once.
+        script = ("import time\n_t = [1.0e9]\ndef _now():\n    _t[0] += 10\n    return _t[0]\n"
+                  "time.time = _now\n" + su._PEER_PAUSED)
+        out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True,
+                             env={"TARTCI_HOME": str(self.home / "peer" / ".tartci"),
+                                  "PATH": "/usr/bin:/bin"}).stdout
+        self.assertEqual("paused", out.strip())
 
     def test_a_peer_mid_update_still_holds_the_turn_even_paused(self) -> None:
         # Control: a live update marker wins over the drain's age and the pause.
@@ -5450,6 +5535,7 @@ class RecordTests(Base):
         self.assertIn("FAILED", su.summary(self.home)["problem"])
 
     def test_consecutive_failures_halt_until_cleared(self) -> None:
+        self.sys.log_lines = f"{T_OLD} {int(NOW - 7200)}\n"
         self.sys.install_rcs = [1]
         for _ in range(su.MAX_CONSECUTIVE_FAILURES):
             self.assertEqual(self.apply(), su.EXIT_FAILED)
@@ -5461,6 +5547,25 @@ class RecordTests(Base):
         self.sys.clock += 1
         self.sys.install_rcs = [0]
         self.assertUpdated(self.apply())
+
+    def test_new_target_gets_an_attempt_after_old_target_halts(self) -> None:
+        attempts = self.cfg.state_dir / "attempts"
+        for n in range(su.MAX_CONSECUTIVE_FAILURES):
+            su._write_json(attempts / f"2027010{n}T000000Z-old.json",
+                           {"mode": "apply", "status": "failed", "target": T_OLD,
+                            "started_at": f"2027-01-0{n + 1}T00:00:00Z"})
+        su._write_json(attempts / "20270104T000000Z-new.json",
+                       {"mode": "apply", "status": "failed", "target": T_NEW,
+                        "started_at": "2027-01-04T00:00:00Z"})
+        self.assertIsNone(su.halt_reason(self.cfg.state_dir))
+
+    def test_same_target_failures_still_halt(self) -> None:
+        attempts = self.cfg.state_dir / "attempts"
+        for n in range(su.MAX_CONSECUTIVE_FAILURES):
+            su._write_json(attempts / f"2027010{n}T000000Z-same.json",
+                           {"mode": "apply", "status": "failed", "target": T_OLD,
+                            "started_at": f"2027-01-0{n + 1}T00:00:00Z"})
+        self.assertIn("HALTED", su.halt_reason(self.cfg.state_dir))
 
     def test_old_refusal_receipts_are_pruned(self) -> None:
         self.sys.peers["m5"] = {"state": "draining", "participating": False}
