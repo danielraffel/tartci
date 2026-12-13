@@ -171,6 +171,21 @@ class StrandedWorkTests(unittest.TestCase):
                          pr_client=["fake"], runner=self.fake_prs(["feature/old"]))
         self.assertEqual(result["worktrees"][0]["classification"], "dirty-idle")
 
+    def test_a_disabled_profile_section_is_unconfigured(self) -> None:
+        profile = self.tmp / "profile.toml"
+        profile.write_text(f'[stranded_work]\nenabled = false\nroots = ["{self.lanes}"]\n')
+        if sw.tomllib is None:
+            self.skipTest("needs tomllib")
+        saved = os.environ.get("TARTCI_STRANDED_WORK_ROOTS")
+        os.environ["TARTCI_STRANDED_WORK_ROOTS"] = str(self.lanes)
+        try:
+            self.assertEqual(sw.configured_roots(profile)["roots"], [])
+        finally:
+            if saved is None:
+                os.environ.pop("TARTCI_STRANDED_WORK_ROOTS")
+            else:
+                os.environ["TARTCI_STRANDED_WORK_ROOTS"] = saved
+
 
 class InstallerShadowTests(unittest.TestCase):
     def test_a_label_loaded_from_another_plist_is_booted_out_and_reinstalled(self) -> None:

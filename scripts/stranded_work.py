@@ -71,6 +71,8 @@ def configured_roots(profile: Optional[pathlib.Path] = None) -> Dict[str, List[p
         except (OSError, tomllib.TOMLDecodeError):
             data = {}
     section = data.get("stranded_work") or {}
+    if section.get("enabled", True) is False:
+        return {"roots": [], "lanes_roots": [], "primary_repos": []}
     reclaim = data.get("reclaim") or {}
     if not section:
         worktrees = reclaim.get("worktrees_root")
