@@ -9,6 +9,7 @@ drift when a flag or subcommand is renamed.
 from __future__ import annotations
 
 import argparse
+import ast
 import glob
 import re
 import shlex
@@ -73,13 +74,41 @@ def _forwarded(text: str) -> str:
     return "\n".join(seg for seg in segments if re.search(r"\$\{?[@*]|\[@\]", seg))
 
 
+def _string_values(node: ast.AST) -> list[str]:
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return [
+            item.value for item in node.elts
+            if isinstance(item, ast.Constant) and isinstance(item.value, str)
+        ]
+    return []
+
+
 def _argparse_subcommands(script: str) -> set[str]:
-    """Subcommands an owned Python script registers with argparse."""
-    values = set(re.findall(r"add_parser\(\s*[\"']([a-z][a-z0-9-]*)[\"']", script))
-    for call in re.finditer(r"add_argument\(\s*[\"'][a-z][a-z0-9_-]*[\"']\s*,(?P<rest>[^)]*)\)", script):
-        choices = re.search(r"choices\s*=\s*[\[(](?P<items>[^\])]*)[\])]", call.group("rest"))
-        if choices:
-            values.update(re.findall(r"[\"']([a-z][a-z0-9-]*)[\"']", choices.group("items")))
+    """Subcommands an owned Python script registers with argparse.
+
+    Only `add_parser(name)` and the `choices` of a *positional* `add_argument`
+    count.  An option's `choices` constrain that option's value, never the
+    command word, so they must not whitelist a positional.
+    """
+    values: set[str] = set()
+    try:
+        tree = ast.parse(script)
+    except SyntaxError:
+        return values
+    name_re = re.compile(r"[a-z][a-z0-9-]*")
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
+            continue
+        strings = [
+            arg.value for arg in call.args
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+        ]
+        if call.func.attr == "add_parser" and strings and name_re.fullmatch(strings[0]):
+            values.add(strings[0])
+        elif call.func.attr == "add_argument" and strings and not any(s.startswith("-") for s in strings):
+            for keyword in call.keywords:
+                if keyword.arg == "choices":
+                    values.update(v for v in _string_values(keyword.value) if name_re.fullmatch(v))
     if "add_parser(" in script:
         for line in re.findall(r"^\s*for\b[^\n]* in \(.*$", script, re.M):
             values.update(re.findall(r"[\"']([a-z][a-z0-9-]*)[\"']", line))
@@ -178,21 +207,51 @@ def _logical_commands(text: str, start_line: int):
         yield buffer_line, "\n".join(buffer)
 
 
-def _tartci_tokens(command: str) -> list[str] | None:
+_WRAPPERS = {
+    "sudo", "env", "command", "exec", "time", "nohup", "nice", "!",
+    "if", "then", "elif", "else", "do", "while", "until",
+}
+_SEPARATORS = {";", ";;", "&", "&&", "|", "||", "|&", "(", ")", "{", "}"}
+
+
+def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
+    """Return the argument list of every `tartci` invocation on a command line.
+
+    Shell operators (`&&`, `||`, `;`, `|`, `&`, subshell parentheses) split the
+    line into segments and each one is examined, so a valid first invocation
+    cannot hide a later invalid one.  Malformed shell input is reported as an
+    error string instead of being skipped.
+    """
+    if "tartci" not in command:
+        return [], None
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
     try:
-        tokens = shlex.split(command, comments=True)
-    except ValueError:
-        return None
-    for index, token in enumerate(tokens):
-        if Path(token).name == "tartci" or token == "tartci":
-            prefix = tokens[:index]
-            if prefix and not all(
-                item in {"sudo", "env", "command", "exec"} or "=" in item
-                for item in prefix
-            ):
-                return None
-            return tokens[index + 1 :]
-    return None
+        tokens = list(lexer)
+    except ValueError as exc:
+        return [], f"malformed shell command ({exc}); cannot validate tartci invocation"
+    segments: list[list[str]] = [[]]
+    skip_next = False
+    for token in tokens:
+        if token in _SEPARATORS or set(token) <= set(";&|()"):
+            segments.append([])
+            skip_next = False
+        elif set(token) <= set("<>&") and ("<" in token or ">" in token):
+            skip_next = True  # a redirection: its target is not an argument
+        elif skip_next:
+            skip_next = False
+        else:
+            segments[-1].append(token)
+    invocations: list[list[str]] = []
+    for segment in segments:
+        for index, token in enumerate(segment):
+            if Path(token).name == "tartci":
+                prefix = segment[:index]
+                if all(item in _WRAPPERS or "=" in item for item in prefix):
+                    invocations.append(segment[index + 1 :])
+                break
+    return invocations, None
 
 
 def _check_command(args: list[str], specs: dict[str, tuple[set[str], set[str]]]) -> list[str]:
@@ -236,11 +295,12 @@ def validate(root: Path) -> list[Finding]:
     for path in _prose_files(root):
         text = path.read_text(errors="replace")
         for line, command in _logical_commands(text, 1):
-            args = _tartci_tokens(command)
-            if args is None:
-                continue
-            for error in _check_command(args, specs):
-                findings.append(Finding(path.relative_to(root), line, error))
+            invocations, problem = _tartci_invocations(command)
+            if problem:
+                findings.append(Finding(path.relative_to(root), line, problem))
+            for args in invocations:
+                for error in _check_command(args, specs):
+                    findings.append(Finding(path.relative_to(root), line, error))
         for value in _path_candidates(text):
             if any(char in value for char in "*{}"):
                 matches = glob.glob(str(root / value))

@@ -103,6 +103,45 @@ tartci one warm
         self.assertIn("unknown tartci flag '--doc-only' for 'setup'", messages[3])
         self.assertIn("unknown tartci flag '--leaky-top-level' for 'one'", messages[4])
 
+    def test_every_invocation_on_a_line_is_checked(self) -> None:
+        root = self.fixture(
+            """```sh
+tartci doctor && tartci bogus
+tartci doctor; tartci up --nope
+tartci doctor | tee out.txt || tartci doctor --nope2
+(tartci doctor) && sudo tartci bogus2
+tartci doctor > out.txt 2>&1
+```
+"""
+        )
+        messages = [str(f) for f in runbook_command_check.validate(root)]
+        self.assertEqual(4, len(messages), messages)
+        self.assertIn("unknown tartci command 'bogus'", messages[0])
+        self.assertIn("unknown tartci flag '--nope' for 'up'", messages[1])
+        self.assertIn("unknown tartci flag '--nope2' for 'doctor'", messages[2])
+        self.assertIn("unknown tartci command 'bogus2'", messages[3])
+
+    def test_malformed_shell_fails_closed(self) -> None:
+        root = self.fixture("```sh\ntartci doctor --json 'unterminated\n```\n".replace("\\n", "\n"))
+        messages = [str(f) for f in runbook_command_check.validate(root)]
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("malformed shell command", messages[0])
+
+    def test_option_choices_do_not_whitelist_subcommands(self) -> None:
+        root = self.fixture("```sh\ntartci pos good\ntartci pos evil\ntartci pos evil2\n```\n".replace("\\n", "\n"))
+        (root / "tartci").write_text(
+            DISPATCHER.replace("  *) exit 2", "  pos) shift; python3 \"$HERE/scripts/pos.py\" \"$@\" ;;\n  *) exit 2")
+        )
+        (root / "scripts" / "pos.py").write_text(
+            "p.add_argument('action', help=f('x'), choices=['good'])\n"
+            "p.add_argument('--mode', choices=['evil'])\n"
+            "p.add_argument('x', '--opt', choices=['evil2'])\n"
+        )
+        messages = [str(f) for f in runbook_command_check.validate(root)]
+        self.assertEqual(2, len(messages), messages)
+        self.assertIn("'evil' for 'pos'", messages[0])
+        self.assertIn("'evil2' for 'pos'", messages[1])
+
 
 if __name__ == "__main__":
     unittest.main()
