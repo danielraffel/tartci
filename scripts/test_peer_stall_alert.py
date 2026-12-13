@@ -458,6 +458,8 @@ class PeerStall(unittest.TestCase):
         github: dict[str, dict] = {}
 
         def ghapp(args: list[str], cwd) -> tuple[int, str]:
+            if "-X" in args and "POST" in args and any(a.endswith("/comments") for a in args):
+                return 0, "1"  # the clearing comment posted before an incident closes
             if "-X" in args and "POST" in args:
                 number = str(600 + len(github))
                 title = next(a[len("title="):] for a in args if a.startswith("title="))

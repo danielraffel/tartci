@@ -171,12 +171,26 @@ def publish_quarantine(reason: str) -> None:
                 "observed_at": now(),
             },
         )
+        try:
+            import lead_relay
+            host = os.environ.get("TARTCI_HOST_ID") or os.uname().nodename.split(".")[0]
+            lead_relay.page(QUARANTINE_PATH.with_name("lead-relay.json"), host,
+                            "shipyard_quarantine", reason)
+        except Exception:
+            pass
 
 
 def clear_quarantine() -> None:
     """Remove a completed mutation's fence and durably record its absence."""
     if QUARANTINE_PATH is None:
         return
+    try:
+        import lead_relay
+        host = os.environ.get("TARTCI_HOST_ID") or os.uname().nodename.split(".")[0]
+        lead_relay.clear(QUARANTINE_PATH.with_name("lead-relay.json"), host,
+                         "shipyard_quarantine", "Shipyard quarantine cleared.")
+    except Exception:
+        pass
     QUARANTINE_PATH.unlink(missing_ok=True)
     directory = os.open(QUARANTINE_PATH.parent, os.O_RDONLY)
     try:
