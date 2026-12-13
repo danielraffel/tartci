@@ -3368,6 +3368,13 @@ fleet`), and check GitHub's job history against it with
   `[tartci] <host> self-update drain timed out after <N> min waiting on a lane`
   (`self_update_drain_timeout`). It names the lane and closes on the next
   drain that completes.
+  If a plan repeats `wait-idle: still waiting` with an `UNKNOWN` heartbeat
+  phase, pause scheduled attempts with `tartci fleet-macos self-update
+  --pause "wait-idle investigation"`, send the active self-update agent
+  `SIGTERM` (the documented abort path), inspect the receipt's
+  `wait_idle_unknown_phase:<phase>` entry, then run `tartci pool on`. Unknown phases are bounded
+  (20 minutes by default, configurable as `wait_idle_unknown_phase_seconds`),
+  so they never hold the fleet indefinitely.
 - **A failure never leaves the host off if `pool on` can work.** Every
   failure path ends with `pool on` (three attempts, 15/45/90 s apart). If it
   still refuses (for example a receipt it rejects after a macOS update), the
