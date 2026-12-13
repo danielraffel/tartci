@@ -45,14 +45,16 @@ def page(state: Path, host: str, alarm_class: str, text: str, *, now: float | No
         return {"sent": False, "skipped": "disabled"}
     state.parent.mkdir(parents=True, exist_ok=True)
     runner = send or _send
+    # Claim the daily fuse before sending, so a crash after a successful send
+    # (or an overlapping pass) cannot page twice; a success replaces the claim.
+    receipt = {"key": key, "failed_at": now, "text": text[:500]}
+    if saved.get("key") == key and isinstance(saved.get("sent_at"), (int, float)):
+        receipt["sent_at"] = saved["sent_at"]
+    tmp = state.with_name(state.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(receipt) + "\n")
+    os.replace(tmp, state)
     rc, detail = runner(argv, text)
     if rc != 0:
-        # A failed send also starts the daily fuse, so watchdog passes do not
-        # retry every run. sent_at is kept only for the same key.
-        receipt = {"key": key, "failed_at": now, "text": text[:500]}
-        if saved.get("key") == key and isinstance(saved.get("sent_at"), (int, float)):
-            receipt["sent_at"] = saved["sent_at"]
-        state.write_text(json.dumps(receipt) + "\n")
         return {"sent": False, "skipped": "send failed", "detail": detail[:200]}
     state.write_text(json.dumps({"key": key, "sent_at": now, "text": text[:500]}) + "\n")
     return {"sent": True, "detail": detail[:200]}
