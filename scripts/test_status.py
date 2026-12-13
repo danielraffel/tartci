@@ -31,6 +31,27 @@ def write_plist(path: pathlib.Path, env: dict[str, str], **extra) -> None:
 
 
 class ReclaimAgentTests(unittest.TestCase):
+    def test_macos_guest_status_shows_zero_running_guests(self):
+        guests = status.leases.macos_guest_status([], {"macos_vm_cap": 2})
+        self.assertEqual(status.leases.format_macos_guest_status(guests),
+                         "macOS guests: 0/2 (Apple cap)")
+
+    def test_macos_guest_status_shows_one_running_lane(self):
+        records = [{"command_kind": "tart-macos-vm", "owner": "pulp-gate"}]
+        guests = status.leases.macos_guest_status(records, {"macos_vm_cap": 2})
+        self.assertEqual(status.leases.format_macos_guest_status(guests),
+                         "macOS guests: 1/2 (Apple cap): pulp-gate")
+
+    def test_macos_guest_status_shows_two_running_lanes_and_slot_full_reason(self):
+        records = [
+            {"command_kind": "tart-macos-vm", "owner": "vellum-gate"},
+            {"command_kind": "tart-macos-vm", "owner": "pulp-gate"},
+        ]
+        guests = status.leases.macos_guest_status(records, {"macos_vm_cap": 2})
+        self.assertEqual(status.leases.format_macos_guest_status(guests),
+                         "macOS guests: 2/2 (Apple cap): pulp-gate, vellum-gate")
+        self.assertEqual(guests["reason"], "slot_full")
+
     def test_missing_plist_reports_not_installed(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = status.janitor_agent(

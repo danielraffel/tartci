@@ -320,6 +320,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(data, indent=2, sort_keys=True))
     else:
+        lease_data = data.get("leases") or {}
+        guests = lease_data.get("macos_guests") or {
+            "running": 0,
+            "cap": 2,
+            "lanes": [],
+        }
+        print(leases.format_macos_guest_status(guests))
         print(f"host: {data['host']['hostname']} ({data['host']['machine']})")
         print(f"profiles: {', '.join(data['profiles']) or '-'}")
         qemu_count = len(data["providers"]["qemu_windows"]["processes"])
@@ -360,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
         lease_capacity = (data.get("leases") or {}).get("capacity") or {}
         if lease_capacity:
             print(
-                "leases: "
+                "build leases: "
                 f"{lease_capacity.get('used_cores', 0)}/"
                 f"{lease_capacity.get('total_cores', '?')} cores used"
             )
