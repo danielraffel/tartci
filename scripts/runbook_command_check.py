@@ -224,6 +224,7 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
     """
     if "tartci" not in command:
         return [], None
+    command = command.replace("`", " ; ")  # legacy command substitution
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = "#"

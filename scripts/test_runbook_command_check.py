@@ -112,15 +112,19 @@ tartci doctor | tee out.txt || tartci doctor --nope2
 (tartci doctor) && sudo tartci bogus2
 tartci doctor > out.txt 2>&1
 tartci up 2>/dev/null
+echo `tartci bogus3`
+echo "$(tartci bogus4)"
 ```
 """
         )
         messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(4, len(messages), messages)
+        self.assertEqual(6, len(messages), messages)
         self.assertIn("unknown tartci command 'bogus'", messages[0])
         self.assertIn("unknown tartci flag '--nope' for 'up'", messages[1])
         self.assertIn("unknown tartci flag '--nope2' for 'doctor'", messages[2])
         self.assertIn("unknown tartci command 'bogus2'", messages[3])
+        self.assertIn("'bogus3'", messages[4])
+        self.assertIn("'bogus4'", messages[5])
 
     def test_malformed_shell_fails_closed(self) -> None:
         root = self.fixture("```sh\ntartci doctor --json 'unterminated\n```\n".replace("\\n", "\n"))
