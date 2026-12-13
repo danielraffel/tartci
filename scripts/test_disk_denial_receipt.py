@@ -35,6 +35,8 @@ class DiskDenialReceiptTests(unittest.TestCase):
                 "exceeded_axis": {"cores": False, "memory": False, "disk": True},
                 "disk": {
                     "reservation_path": "/Volumes/Example/VMs",
+                    "volume_path": "/Volumes/Example",
+                    "volume_name": "Example",
                     "device_id": "16777235",
                     "free_bytes": 40,
                     "reserved_bytes": 10,
@@ -57,6 +59,8 @@ class DiskDenialReceiptTests(unittest.TestCase):
             self.assertEqual(body["reserved_bytes"], 10)
             self.assertEqual(body["floor_bytes"], 25)
             self.assertEqual(body["probe_path"], "/Volumes/Example/VMs")
+            self.assertEqual(body["volume_path"], "/Volumes/Example")
+            self.assertEqual(body["volume_name"], "Example")
             self.assertEqual(body["device_id"], "16777235")
             self.assertEqual(body["requested_growth_bytes"], 24)
             self.assertEqual(body["required_after_reservations_bytes"], 49)
