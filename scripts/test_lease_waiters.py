@@ -98,6 +98,20 @@ class WaiterTestCase(unittest.TestCase):
 
 
 class RaceTests(WaiterTestCase):
+    def test_a_waiting_vm_runner_gets_the_next_non_gate_cores_before_a_build(self) -> None:
+        self.knob(True)
+        self.assertEqual(self.agent_build("agent-build", cores=4)[0], 0)
+        self.assertEqual(
+            self.wait("waiter-fleet-handbook", "vm", cores=2,
+                       lane="fleet-handbook-ci")[0], 0
+        )
+        rc, body = self.agent_build("agent-build-next", cores=2)
+        self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"))
+        self.assertEqual(body["waiter"]["lane"], "fleet-handbook-ci")
+        rc, body = self.vm("vm-fleet-handbook", "vm", cores=2,
+                           waiter="waiter-fleet-handbook")
+        self.assertEqual(rc, 0, body)
+
     def test_today_the_first_acquire_wins_whatever_its_priority(self) -> None:
         """Knob off (the default): the race observed on m5 reproduces."""
         self.assertEqual(self.agent_build()[0], 0)
@@ -336,6 +350,27 @@ class AgentBuildTests(WaiterTestCase):
         self.knob(True)
         rc, body = self.wait("waiter-agent", "40", kind="pulp-governed-build")
         self.assertEqual((rc, body["reason"]), (64, "waiter_requires_vm_kind"))
+
+    def test_status_reports_a_long_ci_runner_wait_held_by_builds(self) -> None:
+        self.knob(True)
+        self.assertEqual(self.agent_build(cores=6)[0], 0)
+        self.assertEqual(self.wait("waiter-fleet-handbook", "vm", cores=2,
+                                   lane="fleet-handbook-ci")[0], 0)
+        rows = self.waiter_rows()
+        old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=45)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        rows[0]["waiting_since"] = old
+        rows[0]["seen_at"] = dt.datetime.now(dt.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        (self.store / "waiters.json").write_text(json.dumps(rows))
+        rc, body = self.cli("status")
+        self.assertEqual(rc, 0, body)
+        wait = body["ci_runner_waits"][0]
+        self.assertEqual(wait["lane"], "fleet-handbook-ci")
+        self.assertTrue(wait["blocked_by_builds"])
+        self.assertIn("non_gate cap held by builds", wait["message"])
 
 
 class KnobOffTests(WaiterTestCase):
