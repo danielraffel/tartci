@@ -6618,8 +6618,33 @@ class TartUpgradeTests(Base):
         self.assertEqual([], calls, "host_off_pass never turns a held host on")
         self.assertIn("WARN", line)
 
+    def test_a_failed_roll_publishes_a_fleet_refusal_that_blocks_the_next_apply(self) -> None:
+        self.held_off()
+        refusals = json.loads((self.cfg.state_dir / su.FLEET_REFUSALS_NAME).read_text())
+        self.assertEqual(1, len(refusals))
+        target = refusals[0]["target"]
+        self.assertIn("HELD OFF", refusals[0]["reason"])
+        self.assertIn("fleet-wide refusal", su.fleet_refusal_reason(self.cfg, self.sys, target))
+        self.assertIs(True, (self.cfg.state_dir / "scheduled-pause.json").exists(),
+                      "the failure also pauses scheduled updates")
+        self.sys.boot_ok, self.sys.uninstall_rc = True, 0
+        self.sys.clock += (self.cfg.rate_hours + 1) * 3600
+        installs = len([a for a, _ in self.sys.calls if "install" in a and "--apply" in a])
+        self.assertEqual(su.EXIT_REFUSED, self.apply())
+        self.assertEqual(installs, len([a for a, _ in self.sys.calls
+                                        if "install" in a and "--apply" in a]))
+        su.clear_fleet_refusal(self.cfg, target)
+        self.assertIsNone(su.fleet_refusal_reason(self.cfg, self.sys, target))
+
     def test_a_held_host_refuses_every_update_until_tart_is_fixed(self) -> None:
         self.held_off()
+        # The failed roll published a fleet-wide refusal for its target; the
+        # held-host refusal under test is the one reached once an operator
+        # has cleared it and resumed scheduled updates.
+        refusals = json.loads((self.cfg.state_dir / su.FLEET_REFUSALS_NAME).read_text())
+        self.assertEqual(1, len(refusals))
+        su.clear_fleet_refusal(self.cfg, refusals[0]["target"])
+        (self.cfg.state_dir / "scheduled-pause.json").unlink()
         self.sys.boot_ok, self.sys.uninstall_rc = True, 0
         self.sys.clock += (self.cfg.rate_hours + 1) * 3600   # past the same-target guard
         installs = len([a for a, _ in self.sys.calls if "install" in a and "--apply" in a])
