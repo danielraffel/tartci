@@ -363,6 +363,21 @@ for target in "$AGENTS_DIR"/com.danielraffel.tartci.tart-runner-macos-fleet.*.pl
   [ -e "$target" ] || [ -L "$target" ] || continue
   is_expected_name "$(basename "$target")" || stale_targets+=("$target")
 done
+# Capture the complete previous managed cohort before old plists are moved aside.
+# write-receipt runs after that move, so passing this snapshot is what lets the
+# receipt distinguish an intentional profile removal from a stopped live lane.
+retired_labels_file="$plan_dir/retired-labels.json"
+"$PYTHON_BIN" - "$CONFIG" "$AGENTS_DIR" "$plan_dir" "$ROOT" "$retired_labels_file" <<'PY' || exit 3
+import json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[4]) / "scripts"))
+import macos_fleet_lanes as fleet
+data = fleet.load(Path(sys.argv[1]))
+previous = fleet.installed_managed_names(Path(sys.argv[2]))
+rendered = set(fleet.rendered_plists(data))
+labels = fleet.retired_managed_labels(data, previous - rendered)
+Path(sys.argv[5]).write_text(json.dumps(labels) + "\n")
+PY
 
 # Which launcher layout this install writes (scripts/launcher_layout.py): v2
 # only on a host that opted in. A refused opt-in file, or a v2 host whose
@@ -1252,6 +1267,7 @@ fi
   --entrypoint "$ENTRYPOINT" --entrypoint-source "$wrapper_candidate" \
   --launch-entrypoint "$launch_entrypoint" \
   --source-authority-commit "$source_authority_commit" \
+  --retired-labels-path "$retired_labels_file" \
   ${launcher_layout:+--launcher-layout "$launcher_layout"} \
   --output "$receipt_tmp" >/dev/null
 if [ -e "$RECEIPT" ] || [ -L "$RECEIPT" ]; then receipt_backup="$backup_dir/$(basename "$RECEIPT").previous"; mv "$RECEIPT" "$receipt_backup"; durable_directory "$(dirname "$RECEIPT")"; durable_directory "$backup_dir"; fi

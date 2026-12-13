@@ -1885,6 +1885,28 @@ class InstallMacosFleetTests(unittest.TestCase):
         self.assertEqual(7, result.returncode, result.stderr)
         self.assertEqual("off", (self.home / ".config/tartci/pool-state").read_text().strip())
 
+    def test_profile_removal_is_recorded_as_a_retired_generation_lane(self) -> None:
+        self.config.write_text(self.config.read_text() + textwrap.dedent("""
+            [[lane]]
+            id = "removed-gate"
+            repo = "Generous-Corp/forge"
+            runner_group_id = 11
+            golden = "pulp-build-runner:latest"
+            labels = ["self-hosted", "macOS", "ARM64", "removed-gate"]
+            workflows = ["protected macOS build"]
+            replaces_launchd_labels = []
+        """))
+        first = self.run_installer("--apply")
+        self.assertEqual(0, first.returncode, first.stderr)
+        self.config.write_text(self.config.read_text().rsplit('[[lane]]', 1)[0].rstrip() + "\n")
+        second = self.run_installer("--apply")
+        self.assertEqual(0, second.returncode, second.stderr)
+        receipt = json.loads((self.home / ".config/tartci/macos-fleet-install.json").read_text())
+        self.assertIn(
+            "com.danielraffel.tartci.tart-runner-macos-fleet.m1.removed-gate",
+            receipt["retired_launchd_labels"],
+        )
+
     def test_pool_restart_revalidates_same_generation_before_readmission(self) -> None:
         installed = self.run_installer("--apply")
         self.assertEqual(installed.returncode, 0, installed.stderr)
