@@ -3424,8 +3424,11 @@ class SurfaceTests(Base):
     def test_doctor_and_config_verdicts_show_skew(self) -> None:
         import fleet_doctor
         import macos_fleet_lanes as fleet
+        # An hour behind: under the 24 h deferred alarm, so the skew is shown
+        # without being a problem.
+        oldest = su._iso(time.time() - 3600)
         su._write_json(self.cfg.state_dir / "skew.json", {
-            "state": "behind", "behind": 3, "oldest_undeployed": "2026-09-23T06:51:41Z",
+            "state": "behind", "behind": 3, "oldest_undeployed": oldest,
             "stale": False, "measured_at": su._iso(time.time())})
         self.assertEqual(fleet_doctor.check_self_update(su.summary(self.home)).code,
                          "self_update_current")
@@ -3436,7 +3439,7 @@ class SurfaceTests(Base):
                          "self_update_problem")
         text = fleet.render_config_verdicts(fleet.config_verdicts(
             self.home / "absent.toml", ROOT))
-        self.assertIn("tartci: 3 commits behind main (oldest undeployed: 2026-09-23T06:51:41Z)", text)
+        self.assertIn(f"tartci: 3 commits behind main (oldest undeployed: {oldest})", text)
         self.assertIn("LAST ATTEMPT FAILED", text)
 
     def test_watchdog_warns_on_self_update_problem(self) -> None:
