@@ -377,7 +377,7 @@ cmd_status() {
 }
 
 cmd_stranded_work() {
-  tartci_toml_exec_or_python3 "$HERE/scripts/stranded_work.py" "$@"
+  tartci_toml_exec "$HERE/scripts/stranded_work.py" "$@"
 }
 
 # `tartci host mode [auto|home|away]`: this host's participation mode, read by
