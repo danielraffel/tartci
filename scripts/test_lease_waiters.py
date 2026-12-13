@@ -70,9 +70,10 @@ class WaiterTestCase(unittest.TestCase):
             self.fail(f"{args}: rc={proc.returncode} stdout={proc.stdout} stderr={proc.stderr}")
         return proc.returncode, body
 
-    def agent_build(self, lease_id: str = "agent-build", cores: int = 6) -> tuple[int, dict]:
+    def agent_build(self, lease_id: str = "agent-build", cores: int = 6,
+                    priority: str = "build") -> tuple[int, dict]:
         return self.cli("acquire", "--id", lease_id, "--cores", str(cores),
-                        "--priority", "build", "--kind", "pulp-governed-build",
+                        "--priority", priority, "--kind", "pulp-governed-build",
                         "--pid", str(os.getpid()))
 
     def vm(self, lease_id: str, priority: str, cores: int = 6, waiter: str = "",
@@ -350,6 +351,52 @@ class AgentBuildTests(WaiterTestCase):
         self.knob(True)
         rc, body = self.wait("waiter-agent", "40", kind="pulp-governed-build")
         self.assertEqual((rc, body["reason"]), (64, "waiter_requires_vm_kind"))
+
+    def test_numeric_priorities_classify_like_their_named_class(self) -> None:
+        # A numeric --priority is stored as its own text ("40", "60"); the
+        # ranking and the status digest must still see a build and a VM runner.
+        for build_priority, vm_priority in (("build", "vm"), ("40", "vm"), ("build", "60"),
+                                            ("40", "60"), ("50", "70")):
+            with self.subTest(build=build_priority, vm=vm_priority):
+                self.setUp()
+                self.knob(True)
+                self.assertEqual(self.agent_build("agent-build", cores=4,
+                                                  priority=build_priority)[0], 0)
+                self.assertEqual(self.wait("waiter-fh", vm_priority, cores=2, lane="fh-ci")[0], 0)
+                rc, body = self.agent_build("agent-build-next", cores=2, priority=build_priority)
+                self.assertEqual((rc, body.get("reason")), (75, "deferred_to_waiter"))
+                self.assertEqual(body["waiter"]["lane"], "fh-ci")
+                self.tearDown()
+
+    def test_a_numeric_build_does_not_defer_to_a_lower_priority_waiter(self) -> None:
+        # Control: ranking is unchanged for a waiter that does not outrank the build.
+        self.knob(True)
+        self.assertEqual(self.agent_build("agent-build", cores=4, priority="40")[0], 0)
+        self.assertEqual(self.wait("waiter-low", "30", cores=2, lane="low-ci")[0], 0)
+        self.assertEqual(self.agent_build("agent-build-next", cores=2, priority="40")[0], 0)
+
+    def test_status_counts_numeric_priority_builds_and_waiters(self) -> None:
+        self.knob(True)
+        self.assertEqual(self.agent_build(cores=6, priority="40")[0], 0)
+        self.assertEqual(self.wait("waiter-fh", "60", cores=2, lane="fh-ci")[0], 0)
+        rows = self.waiter_rows()
+        now = dt.datetime.now(dt.timezone.utc)
+        rows[0]["waiting_since"] = (now - dt.timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows[0]["seen_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.store / "waiters.json").write_text(json.dumps(rows))
+        rc, body = self.cli("status")
+        self.assertEqual(rc, 0, body)
+        wait = body["ci_runner_waits"][0]
+        self.assertEqual(wait["lane"], "fh-ci")
+        self.assertTrue(wait["blocked_by_builds"])
+
+    def test_normalize_priority_class(self) -> None:
+        import leases
+        for text, number, want in (("build", 40, "build"), ("40", 40, "build"),
+                                   ("59", 59, "build"), ("60", 60, "vm"), ("85", 85, "runner"),
+                                   ("100", 100, "gate"), ("5", 5, "background"),
+                                   ("", 60, "vm"), ("junk", None, "junk")):
+            self.assertEqual(leases.normalize_priority_class(text, number), want, (text, number))
 
     def test_status_reports_a_long_ci_runner_wait_held_by_builds(self) -> None:
         self.knob(True)

@@ -534,6 +534,26 @@ def parse_priority(value: str | int | None) -> tuple[int, str]:
         ) from exc
 
 
+def normalize_priority_class(priority_class: Any, priority: Any = None) -> str:
+    """The named class of a stored priority, whether it was given by name or number.
+
+    parse_priority keeps a numeric request as its own text ("40"), so a
+    comparison against a class name must first map the number to the highest
+    named class at or below it.
+    """
+    text = str(priority_class or "").strip()
+    if text in PRIORITY_CLASSES:
+        return text
+    for candidate in (text, priority):
+        try:
+            value = int(candidate)
+        except (TypeError, ValueError):
+            continue
+        named = [name for name, floor in PRIORITY_CLASSES.items() if floor <= value]
+        return max(named, key=lambda name: PRIORITY_CLASSES[name]) if named else "background"
+    return text
+
+
 @contextlib.contextmanager
 def locked_store(store_dir: pathlib.Path) -> Iterator[None]:
     store_dir.mkdir(parents=True, exist_ok=True)
@@ -1554,8 +1574,10 @@ def blocking_waiter(
             continue
         if not is_vm_kind(waiter.get("command_kind")):
             continue
-        waiter_class = str(waiter.get("priority_class") or "")
-        ranks_vm_ahead_of_build = priority_class == "build" and waiter_class == "vm"
+        waiter_class = normalize_priority_class(waiter.get("priority_class"), waiter.get("priority"))
+        ranks_vm_ahead_of_build = (
+            normalize_priority_class(priority_class, priority) == "build" and waiter_class == "vm"
+        )
         if not is_vm_kind(kind) and not ranks_vm_ahead_of_build:
             continue
         if starved_self and fair_share.other_repo(waiter.get("repo"), repo):
@@ -1604,7 +1626,9 @@ def rank_check(
     fair_share_hold: str = "",
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Called under the store lock. Prunes expired waiters; returns the blocker."""
-    if not waiters_enabled(cfg) or (not is_vm_kind(kind) and priority_class != "build"):
+    if not waiters_enabled(cfg) or (
+        not is_vm_kind(kind) and normalize_priority_class(priority_class, priority) != "build"
+    ):
         return None, []
     waiters, problems = load_waiters(store_dir)
     live, expired = live_waiters(waiters, int(cfg["waiter_fresh_secs"]))
@@ -1816,12 +1840,12 @@ def status_digest(args: argparse.Namespace | None = None) -> dict[str, Any]:
             build_cores = sum(
                 record_int(row, "lease_size_cores")
                 for row in active
-                if str(row.get("priority_class") or "") == "build"
+                if normalize_priority_class(row.get("priority_class"), row.get("priority")) == "build"
                 and not is_floor(row)
             )
             long_ci_waits = []
             for row in ordered_waiters:
-                if str(row.get("priority_class") or "") != "vm":
+                if normalize_priority_class(row.get("priority_class"), row.get("priority")) != "vm":
                     continue
                 started = parse_ts(row.get("waiting_since"))
                 if started is None:
