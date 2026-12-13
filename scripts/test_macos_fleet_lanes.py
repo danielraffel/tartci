@@ -425,6 +425,34 @@ class MacosFleetLaneTests(unittest.TestCase):
         self.assertFalse(any(old_slot2 in name for name in rendered), sorted(rendered))
         self.assertTrue(any("studio.vellum-gate-pr" in name for name in rendered))
 
+    def test_removed_managed_lane_is_retired_but_rendered_and_unmanaged_are_not(self) -> None:
+        data = fleet.load(HOST_CONFIGS["m5"])
+        rendered = fleet.rendered_plists(data)
+        rendered_name = next(iter(rendered))
+        removed = "com.danielraffel.tartci.tart-runner-macos-fleet.m5.pulp-release.plist"
+        self.assertNotIn(removed, rendered)
+        retired = fleet.retired_managed_labels(data, {
+            removed, rendered_name, "com.example.unmanaged.plist",
+        })
+        self.assertIn(removed.removesuffix(".plist"), retired)
+        self.assertNotIn(rendered_name.removesuffix(".plist"), retired)
+        self.assertNotIn("com.example.unmanaged", retired)
+
+    def test_legacy_replacement_labels_are_kept_and_accepted_by_the_receipt(self) -> None:
+        legacy = "com.danielraffel.pulp.tart-runner"
+        data = fleet.load(HOST_CONFIGS["m5"])
+        data["lane"][0]["replaces_launchd_labels"] = [legacy, "com.example.unmanaged"]
+        retired = fleet.retired_managed_labels(data, {"com.example.other.plist"})
+        self.assertIn(legacy, retired)
+        self.assertNotIn("com.example.unmanaged", retired)
+        self.assertNotIn("com.example.other", retired)
+        # verify_receipt must accept a pre-change receipt listing a legacy label.
+        self.assertTrue(fleet.is_retirable_label(legacy))
+        self.assertFalse(fleet.is_retirable_label("com.example.unmanaged"))
+        # Pre-change receipts keep lane order, which need not be sorted.
+        source = Path(fleet.__file__).read_text()
+        self.assertNotIn("recorded_retired != sorted(set(recorded_retired))", source)
+
     def test_vm_slot_lending_is_a_policed_boolean_on_the_m5_canary(self) -> None:
         self.assertIs(fleet.load(HOST_CONFIGS["m5"])["leases"]["vm_slot_lending"], True)
         vellum = next(lane for lane in fleet.load(HOST_CONFIGS["m5"])["lane"]
