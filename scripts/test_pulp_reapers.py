@@ -368,6 +368,20 @@ class Materialize(Isolated):
                 repo.primary, checkout, common, subprocess.run))
         self.assertTrue(lock.exists())
 
+    def test_marker_pointing_outside_worktrees_dir_is_not_trusted(self):
+        repo = PulpRepo(self.tmp)
+        checkout, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(checkout, detail)
+        common = pr._common_dir(repo.primary, subprocess.run)
+        lock = pathlib.Path(common) / "index.lock"
+        lock.write_text("")
+        os.utime(lock, (time.time() - pr.GIT_TIMEOUT_S - 1,) * 2)
+        (checkout / ".git").write_text(f"gitdir: {common}\n")
+        with unittest.mock.patch.object(pr, "_git_lock_holders", return_value=(True, True)):
+            self.assertFalse(pr._remove_stale_git_locks(
+                repo.primary, checkout, common, subprocess.run))
+        self.assertTrue(lock.exists())
+
     def test_lock_probe_sees_non_git_processes(self):
         seen = []
         def fake(argv, **kw):

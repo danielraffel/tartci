@@ -379,6 +379,15 @@ def _remove_stale_git_locks(repo: pathlib.Path, checkout: pathlib.Path,
     git_dir = _private_git_dir(checkout)
     if git_dir is None or not git_dir.is_dir():
         return False
+    # The marker must name this checkout's own linked-worktree metadata.
+    if git_dir.parent != pathlib.Path(common) / "worktrees":
+        return False
+    try:
+        back = (git_dir / "gitdir").read_text().strip()
+    except OSError:
+        return False
+    if os.path.realpath(back) != os.path.realpath(checkout / ".git"):
+        return False
     locks = [git_dir / "index.lock", git_dir / "info" / "sparse-checkout.lock"]
     removed = False
     now = time.time()
