@@ -268,9 +268,7 @@ def episode_alert(path: Path, *, active: bool, resolved: bool, since: str | None
         failed = []
         for n in numbers:
             if close is None and not _scratch_home():
-                _ghapp(["api", "-X", "POST", f"repos/{ISSUE_REPO}/issues/{n}/comments",
-                        "-f", "body=Condition cleared; this incident is being closed.",
-                        "--jq", ".id"], _update_checkout())
+                _comment_issue(n, "Condition cleared; this incident is being closed.")
             if closer(n)[0] != 0:
                 failed.append(n)
         return failed
@@ -333,8 +331,7 @@ def alert(sdir: Path, pool_file: Path, host: str, now: float | None = None,
             return close(number)
         comment = (f"Condition cleared on {host}. The self-update left the pool OFF, "
                    "and the pool is serving again.")
-        rc, detail = _ghapp(["api", "-X", "POST", f"repos/{ISSUE_REPO}/issues/{number}/comments",
-                             "-f", f"body={comment}", "--jq", ".id"], _update_checkout())
+        rc, detail = _comment_issue(number, comment)
         if rc != 0:
             return rc, detail  # keep the issue open; the close is retried next pass
         return (close or _close_issue)(number)
@@ -406,6 +403,13 @@ def _patch_issue_body(number: str, body: str) -> tuple[int, str]:
         return 1, "refused: issue writes from a scratch TARTCI_HOME (a test run) never reach GitHub"
     return _ghapp(["api", "-X", "PATCH", f"repos/{ISSUE_REPO}/issues/{number}",
                    "-f", f"body={body}", "--jq", ".number"], _update_checkout())
+
+
+def _comment_issue(number: str, body: str) -> tuple[int, str]:
+    if _scratch_home():
+        return 1, "refused: issue writes from a scratch TARTCI_HOME (a test run) never reach GitHub"
+    return _ghapp(["api", "-X", "POST", f"repos/{ISSUE_REPO}/issues/{number}/comments",
+                   "-f", f"body={body}", "--jq", ".id"], _update_checkout())
 
 
 def _close_issue(number: str) -> tuple[int, str]:

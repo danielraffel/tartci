@@ -175,7 +175,7 @@ class AlertTests(Fixture):
     def test_a_failed_clear_comment_keeps_the_issue_open(self) -> None:
         self.left_off()
         closed = []
-        with mock.patch.object(host_off, "_ghapp", lambda args, cwd: (1, "nope")), \
+        with mock.patch.object(host_off, "_comment_issue", lambda n, b: (1, "nope")), \
                 mock.patch.object(host_off, "_close_issue", lambda n: closed.append(n) or (0, "")), \
                 mock.patch.object(host_off, "_open_issue", lambda t, b: (0, "5")):
             host_off.alert(self.sdir, self.pool, "studio", LEFT_AT + 20 * 60)
@@ -239,6 +239,7 @@ class SurfaceTests(Fixture):
             return 0, "state: on"
         (self.sdir / "recovery.json").unlink()
         with mock.patch.object(wd, "_pool_on", side_effect=recovered), \
+                mock.patch.object(host_off, "_comment_issue", return_value=(0, "1")), \
                 mock.patch.object(host_off, "_close_issue", return_value=(0, "closed")) as close:
             line = wd.host_off_pass(now=time.time())
         self.assertIn("pool on succeeded", line)
@@ -265,8 +266,29 @@ class ScratchHomeGuardTests(unittest.TestCase):
             with mock.patch.dict(os.environ, env):
                 rc, text = host_off._open_issue("t", "b")
                 close_rc, _ = host_off._close_issue("5")
-            self.assertEqual((rc, close_rc), (1, 1))
+                comment_rc, _ = host_off._comment_issue("5", "b")
+            self.assertEqual((rc, close_rc, comment_rc), (1, 1, 1))
             self.assertIn("scratch TARTCI_HOME", text)
+            self.assertFalse(calls.exists())
+
+    def test_an_unstubbed_alert_never_comments_or_closes(self) -> None:
+        # The whole recovery path, with nothing stubbed, must stay local.
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = Path(tmp) / "ghapp-calls"
+            stub = Path(tmp) / "bin" / "ghapp"
+            stub.parent.mkdir()
+            stub.write_text(f"#!/bin/sh\necho \"$*\" >> {calls}\necho 99\n")
+            stub.chmod(0o755)
+            env = {"TARTCI_HOME": str(Path(tmp) / ".tartci"),
+                   "PATH": f"{stub.parent}:{os.environ.get('PATH', '')}"}
+            sdir = Path(tmp) / "state"
+            sdir.mkdir()
+            (sdir / "host-off-alert.json").write_text(
+                json.dumps({"since": "2026-01-01T00:00:00Z", "issue": "5", "stale_issues": ["6"]}))
+            pool = Path(tmp) / "pool"
+            pool.write_text("on\n")
+            with mock.patch.dict(os.environ, env):
+                host_off.alert(sdir, pool, "studio", time.time())
             self.assertFalse(calls.exists())
 
     def test_a_real_home_is_not_scratch(self) -> None:
