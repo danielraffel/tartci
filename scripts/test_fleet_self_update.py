@@ -1888,6 +1888,70 @@ class PeerTurnReplayTests(Base):
         (state / "scheduled-pause.json").write_text(json.dumps({"at": "x", "reason": "held"}))
         self.assertEqual({"paused"}, words())
 
+    def _pause_cli(self, *args: str) -> tuple[int, str]:
+        settings = self.home / "settings.toml"
+        settings.write_text("")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = su.main(["--home", str(self.home), "--settings", str(settings), *args])
+        return rc, out.getvalue()
+
+    def _pause_record(self) -> dict:
+        return json.loads((su.load_config(self.home, self.home / "settings.toml").state_dir
+                           / "scheduled-pause.json").read_text())
+
+    def _expiry_seconds(self, rec: dict) -> int:
+        t = su._ts
+        return int(t(rec["expires_at"]) - t(rec["paused_at"]))
+
+    def test_pause_cli_default_custom_and_max_durations_persist_expires_at(self) -> None:
+        rc, out = self._pause_cli("--pause", "bad rollout")
+        self.assertEqual(0, rc)
+        rec = self._pause_record()
+        self.assertEqual(su.DEFAULT_PAUSE_SECONDS, self._expiry_seconds(rec))
+        self.assertEqual("bad rollout", rec["reason"])
+        self.assertIn(rec["expires_at"], out)
+        self.assertEqual(0, self._pause_cli("--pause", "x", "--for", "90m")[0])
+        self.assertEqual(90 * 60, self._expiry_seconds(self._pause_record()))
+        self.assertEqual(0, self._pause_cli("--pause", "x", "--for", "24h")[0])
+        self.assertEqual(su.MAX_PAUSE_SECONDS, self._expiry_seconds(self._pause_record()))
+        self.assertEqual(0, self._pause_cli("--pause", "x", "--for", "1d")[0])
+        self.assertEqual(su.MAX_PAUSE_SECONDS, self._expiry_seconds(self._pause_record()))
+
+    def test_pause_cli_rejects_invalid_durations_and_writes_nothing(self) -> None:
+        marker = su.load_config(self.home, self.home / "settings.toml").state_dir / "scheduled-pause.json"
+        for bad in ("0h", "0s", "25h", "2d", "1w", "abc", "-1h", "", "1.5h", "90"):
+            with self.subTest(duration=bad), self.assertRaises(SystemExit) as ctx:
+                self._pause_cli("--pause", "x", "--for", bad)
+            self.assertEqual(2, ctx.exception.code)
+            self.assertFalse(marker.exists())
+        with self.assertRaises(SystemExit):
+            self._pause_cli("--pause", "   ")
+        self.assertFalse(marker.exists())
+
+    def test_pause_cli_expiry_is_what_the_peer_marker_and_active_pause_read(self) -> None:
+        import subprocess  # noqa: PLC0415
+        env = {"HOME": str(self.home), "TARTCI_HOME": str(self.home / ".tartci"),
+               "PATH": "/usr/bin:/bin"}
+
+        def peer_words() -> set[str]:
+            out = subprocess.run(["/bin/bash", "-c", su._PEER_MARKER], env=env,
+                                 capture_output=True, text=True, check=True).stdout
+            return set(out.partition(su.PAUSED_SEPARATOR)[2].split())
+        self.assertEqual(0, self._pause_cli("--pause", "held", "--for", "1h")[0])
+        state = su.load_config(self.home, self.home / "settings.toml").state_dir
+        self.assertEqual({"paused"}, peer_words())
+        self.assertIsNotNone(su.active_pause(state, time.time()))
+        # Past the persisted expires_at the pause no longer holds, on this host or a peer.
+        self.assertIsNone(su.active_pause(state, time.time() + 3601))
+        rec = self._pause_record()
+        rec["expires_at"] = su._iso(time.time() - 5)
+        su._write_json(state / "scheduled-pause.json", rec)
+        self.assertEqual(set(), peer_words())
+        self.assertIsNone(su.active_pause(state, time.time()))
+        self.assertEqual(0, self._pause_cli("--resume")[0])
+        self.assertFalse((state / "scheduled-pause.json").exists())
+
     def test_a_peer_mid_update_still_holds_the_turn_even_paused(self) -> None:
         # Control: a live update marker wins over the drain's age and the pause.
         self.sys.peers["m5"] = {"state": "draining", "participating": False}
