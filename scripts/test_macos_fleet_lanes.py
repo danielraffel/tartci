@@ -3162,6 +3162,13 @@ class MacosFleetLaneTests(unittest.TestCase):
             "disk_probe_allow_volumes": ["/"],
         }])
 
+    def test_disk_denial_details_ignore_a_non_object_receipt(self) -> None:
+        blocked = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        with tempfile.TemporaryDirectory() as raw:
+            for body in ("[]", '"x"', "7", "null"):
+                (Path(raw) / "r1.disk-admission.json").write_text(body)
+                self.assertEqual(fleet.disk_denial_details(raw, "r1", blocked), {})
+
     def test_lane_cache_root_through_a_symlink_is_refused(self) -> None:
         # A lane root reached through a link would mount the link's target,
         # e.g. the host-wide root every PR gate VM writes.

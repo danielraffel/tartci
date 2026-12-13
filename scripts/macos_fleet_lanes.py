@@ -2928,11 +2928,13 @@ def disk_denial_details(receipt_dir: str, runner: str,
         return {}
     try:
         receipt = json.loads((Path(receipt_dir) / f"{runner}.disk-admission.json").read_text())
+        if not isinstance(receipt, dict):
+            return {}
         observed = dt.datetime.fromisoformat(
             str(receipt.get("observed_at", "")).replace("Z", "+00:00"))
     except (OSError, ValueError, TypeError):
         return {}
-    if (not isinstance(receipt, dict) or receipt.get("status") != "denied"
+    if (receipt.get("status") != "denied"
             or observed.tzinfo is None or observed < blocked_at):
         return {}
     return {
