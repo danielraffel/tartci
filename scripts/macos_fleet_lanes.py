@@ -2014,6 +2014,32 @@ def replacements(data: dict) -> list[str]:
     return [label for lane in data["lane"] for label in lane.get("replaces_launchd_labels", [])]
 
 
+def is_retirable_label(label: str) -> bool:
+    """A label a receipt may record as retired: a managed family or a legacy replacement."""
+    return bool(REPLACED_AGENT.fullmatch(label)) or any(
+        fnmatch.fnmatchcase(f"{label}.plist", pattern) for pattern in MANAGED_PLIST_GLOBS)
+
+
+def retired_managed_labels(data: dict, previous_names: Iterable[str] = ()) -> list[str]:
+    """Return managed labels intentionally absent from the new rendered profile.
+
+    ``previous_names`` is captured before the installer moves old plists aside.
+    Profile-declared replacements remain explicit, while the generation diff
+    covers ordinary lane removals. Both sources are filtered to the managed
+    plist families and to labels the new profile does not render.
+    """
+    rendered = set(rendered_plists(data))
+    explicit = set(replacements(data))
+    generation = {name.removesuffix(".plist") for name in previous_names}
+    return sorted(
+        label for label in explicit | generation
+        if f"{label}.plist" not in rendered
+        and (label in explicit and is_retirable_label(label)
+             or any(fnmatch.fnmatchcase(f"{label}.plist", pattern)
+                    for pattern in MANAGED_PLIST_GLOBS))
+    )
+
+
 def persistent_plist_records(data: dict, agents_dir: Path) -> dict[str, dict]:
     records: dict[str, dict] = {}
     for label in data["host"].get("persistent_runner_labels", []):
@@ -2250,6 +2276,7 @@ def write_receipt(
     launch_entrypoint: Path,
     source_authority_commit: str,
     launcher_layout: str = "v1",
+    retired_labels_path: Path | None = None,
 ) -> None:
     data = load(config)
     support_root = support_root.resolve()
@@ -2332,6 +2359,12 @@ def write_receipt(
         source_commit=support["source_commit"],
         manifest_sha256=manifest_sha256,
     )
+    previous_names: list[str] = []
+    if retired_labels_path is not None:
+        value = json.loads(retired_labels_path.read_text())
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            fail("retired LaunchAgent label input must be a JSON list of strings")
+        previous_names = value
     receipt = {
         "schema": 4 if persistent_records else 3,
         "profile": data.get("name", config.stem),
@@ -2340,7 +2373,7 @@ def write_receipt(
         "agents_dir": str(agents_dir.resolve()),
         "plists": digests,
         "persistent_plists": persistent_records,
-        "retired_launchd_labels": replacements(data),
+        "retired_launchd_labels": retired_managed_labels(data, previous_names),
         "launch_helper": helper_record,
         "support": {
             "root": str(support_root),
@@ -2565,10 +2598,22 @@ def verify_receipt(
         source_commit=verified_support["source_commit"],
         manifest_sha256=hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
     )
-    expected_retired = replacements(data)
-    if receipt.get("retired_launchd_labels") != expected_retired:
-        fail("install receipt retired-label set does not match the profile")
-    for label in expected_retired:
+    recorded_retired = receipt.get("retired_launchd_labels")
+    if (not isinstance(recorded_retired, list)
+            or not all(isinstance(label, str) for label in recorded_retired)
+            or len(set(recorded_retired)) != len(recorded_retired)):
+        fail("install receipt retired-label set is malformed")
+    rendered_names = set(expected)
+    for label in recorded_retired:
+        if f"{label}.plist" in rendered_names or not is_retirable_label(label):
+            fail("install receipt retired-label set contains a rendered or unmanaged label")
+    expected_explicit = {
+        label for label in replacements(data)
+        if f"{label}.plist" not in rendered_names and is_retirable_label(label)
+    }
+    if not expected_explicit.issubset(recorded_retired):
+        fail("install receipt retired-label set omits a declared replacement")
+    for label in recorded_retired:
         if (agents_dir / f"{label}.plist").exists():
             fail(f"declared legacy LaunchAgent became installable again: {label}")
     return receipt
@@ -4858,6 +4903,8 @@ def main(argv: list[str] | None = None) -> int:
     receipt.add_argument("--launch-entrypoint", required=True, type=Path)
     receipt.add_argument("--source-authority-commit", required=True)
     receipt.add_argument("--launcher-layout", choices=("v1", "v2"), default="v1")
+    receipt.add_argument("--retired-labels-path", type=Path, default=None,
+                         help=argparse.SUPPRESS)
     verify = sub.add_parser("verify-installed")
     verify.add_argument("receipt", type=Path)
     verify.add_argument("--config", required=True, type=Path)
@@ -5036,6 +5083,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.launch_entrypoint,
                 args.source_authority_commit,
                 args.launcher_layout,
+                args.retired_labels_path,
             )
             print(args.output)
             return 0

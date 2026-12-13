@@ -2905,6 +2905,27 @@ class DrainWaitVisibilityTests(Base):
         self.assertEqual(su.mid_job_lanes(plan_text(FORGE)), [FORGE])
         self.assertEqual(su.mid_job_lanes("pool off --plan: nothing\nverdict: ok"), [])
 
+    def test_pool_off_linux_phase_is_idle_for_wait_idle(self) -> None:
+        row = ("com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci: "
+               "UNKNOWN (unrecognised heartbeat phase 'pool-off')")
+        self.sys.offplan = [12, 0]
+        self.sys.offplan_text = [plan_text(row), "plan"]
+        self.assertUpdated(self.apply())
+        waits = [s["detail"] for s in self.steps() if s["step"] == "wait-idle"]
+        self.assertEqual(waits, ["no owned lane mid-job"])
+
+    def test_unknown_phase_times_out_and_recovers_pool(self) -> None:
+        row = ("com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci: "
+               "UNKNOWN (unrecognised heartbeat phase 'future-phase')")
+        self.sys.offplan = [12]
+        self.sys.offplan_text = plan_text(row)
+        self.cfg.wait_idle_unknown_phase_seconds = 90
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.pool_state, "on")
+        receipt = json.loads(next((self.cfg.state_dir / "attempts").glob("*.json")).read_text())
+        details = [s["detail"] for s in receipt["steps"] if s["step"] == "wait-idle"]
+        self.assertIn("wait_idle_unknown_phase:future-phase", details)
+
 
 class ShipyardWriterLeaseTests(Base):
     """The install writes ~/.local/bin only under `shipyard writer-domain-exec`."""

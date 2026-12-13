@@ -3368,6 +3368,13 @@ fleet`), and check GitHub's job history against it with
   `[tartci] <host> self-update drain timed out after <N> min waiting on a lane`
   (`self_update_drain_timeout`). It names the lane and closes on the next
   drain that completes.
+  If a plan repeats `wait-idle: still waiting` with an `UNKNOWN` heartbeat
+  phase, pause scheduled attempts with `tartci fleet-macos self-update
+  --pause "wait-idle investigation"`, send the active self-update agent
+  `SIGTERM` (the documented abort path), inspect the receipt's
+  `wait_idle_unknown_phase:<phase>` entry, then run `tartci pool on`. Unknown phases are bounded
+  (20 minutes by default, configurable as `wait_idle_unknown_phase_seconds`),
+  so they never hold the fleet indefinitely.
 - **A failure never leaves the host off if `pool on` can work.** Every
   failure path ends with `pool on` (three attempts, 15/45/90 s apart). If it
   still refuses (for example a receipt it rejects after a macOS update), the
@@ -3421,6 +3428,16 @@ fleet`), and check GitHub's job history against it with
   6 h. After 3 consecutive failed or rolled-back attempts automatic attempts
   stop until `self-update --clear-halt`. Refusal receipts older than 7 days are
   pruned.
+- **Recovering a halted host after a lane retirement.** A profile update that
+  removes a managed lane records that removal in the new install receipt, so
+  `pool on` can distinguish an intentional retirement from a stopped live lane.
+  After this fix is deployed, clear the recorded halt with
+  `tartci fleet-macos self-update --clear-halt`; the next self-update can then
+  retry the host. To retire a lane, remove its `[[lane]]` or `[[linux_lane]]`
+  block from the profile and install through the normal self-update path. Do
+  not hand-delete a LaunchAgent or add an unrelated label: the installer
+  computes the managed generation diff and bounds the receipt to managed plist
+  families.
 - **Applying a settings change now: `--reinstall-current`.** A change to
   `self-update.toml` (removing `[fleet_source]`, say) reaches the installed
   generation only with the next install, and on a current host self-update
