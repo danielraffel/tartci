@@ -6345,7 +6345,7 @@ class AnchorCanaryAndRefusalReadTests(Base):
     def test_peer_with_no_refusal_file_is_clear(self) -> None:
         with mock.patch.object(su, "published_hosts", return_value=["m1"]), \
                 mock.patch.object(su, "published_peers", return_value={"m1": "m1"}), \
-                mock.patch.object(self.sys, "run", return_value=su.Result(0, "")):
+                mock.patch.object(self.sys, "run", return_value=su.Result(0, "absent\n")):
             self.assertIsNone(su.fleet_refusal_reason(self.cfg, self.sys, self.TARGET))
 
     def test_peer_refusal_for_the_target_is_reported(self) -> None:
