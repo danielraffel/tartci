@@ -2557,7 +2557,7 @@ def verify_receipt(
     )
     recorded_retired = receipt.get("retired_launchd_labels")
     if (not isinstance(recorded_retired, list)
-            or recorded_retired != sorted(set(recorded_retired))
+            or len(set(recorded_retired)) != len(recorded_retired)
             or not all(isinstance(label, str) for label in recorded_retired)):
         fail("install receipt retired-label set is malformed")
     rendered_names = set(expected)

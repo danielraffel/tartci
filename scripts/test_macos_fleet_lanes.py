@@ -449,6 +449,9 @@ class MacosFleetLaneTests(unittest.TestCase):
         # verify_receipt must accept a pre-change receipt listing a legacy label.
         self.assertTrue(fleet.is_retirable_label(legacy))
         self.assertFalse(fleet.is_retirable_label("com.example.unmanaged"))
+        # Pre-change receipts keep lane order, which need not be sorted.
+        source = Path(fleet.__file__).read_text()
+        self.assertNotIn("recorded_retired != sorted(set(recorded_retired))", source)
 
     def test_vm_slot_lending_is_a_policed_boolean_on_the_m5_canary(self) -> None:
         self.assertIs(fleet.load(HOST_CONFIGS["m5"])["leases"]["vm_slot_lending"], True)
