@@ -349,12 +349,20 @@ def _private_git_dir(checkout: pathlib.Path) -> pathlib.Path | None:
     return (checkout / path).resolve() if not path.is_absolute() else path.resolve()
 
 
-def _git_lock_holders(path: pathlib.Path, runner: Runner) -> tuple[bool, bool]:
-    """Return (no holders, observation complete) for a git lock or checkout."""
+def _git_lock_holders(path: pathlib.Path, runner: Runner,
+                      deadline: float | None = None) -> tuple[bool, bool]:
+    """Return (no holders, observation complete) for a git lock or checkout.
+
+    Every process is enumerated (no command-name filter), so a non-git helper
+    holding the lock or using the checkout as its cwd is seen too.
+    """
     try:
-        proc = runner(["/usr/sbin/lsof", "-w", "-n", "-P", "-t", "-c", "git",
+        proc = runner(["/usr/sbin/lsof", "-w", "-n", "-P", "-t",
                        "--", str(path)], capture_output=True, text=True,
-                      timeout=FS_TIMEOUT_S, check=False)
+                      timeout=_bounded_timeout(FS_TIMEOUT_S, deadline),
+                      check=False)
+    except TimeoutError:
+        raise
     except (OSError, subprocess.SubprocessError):
         return False, False
     if proc.returncode not in (0, 1) or proc.stderr.strip():
@@ -363,9 +371,10 @@ def _git_lock_holders(path: pathlib.Path, runner: Runner) -> tuple[bool, bool]:
 
 
 def _remove_stale_git_locks(repo: pathlib.Path, checkout: pathlib.Path,
-                            common: str, runner: Runner) -> bool:
+                            common: str, runner: Runner,
+                            deadline: float | None = None) -> bool:
     """Remove old locks only after proving they belong to our private worktree."""
-    if _common_dir(checkout, runner) != common:
+    if _common_dir(checkout, runner, deadline=deadline) != common:
         return False
     git_dir = _private_git_dir(checkout)
     if git_dir is None or not git_dir.is_dir():
@@ -380,10 +389,10 @@ def _remove_stale_git_locks(repo: pathlib.Path, checkout: pathlib.Path,
             continue
         if age <= GIT_TIMEOUT_S:
             continue
-        clear, complete = _git_lock_holders(lock, runner)
+        clear, complete = _git_lock_holders(lock, runner, deadline)
         if not complete or not clear:
             continue
-        clear, complete = _git_lock_holders(checkout, runner)
+        clear, complete = _git_lock_holders(checkout, runner, deadline)
         if not complete or not clear:
             continue
         try:
@@ -401,19 +410,10 @@ def _git_checkout_step(repo: pathlib.Path, checkout: pathlib.Path, common: str,
     proc = _git(checkout, *args, runner=runner, deadline=deadline)
     if proc.returncode == 0 or "File exists" not in proc.stderr:
         return proc
-    if _remove_stale_git_locks(repo, checkout, common, runner):
+    # Only a verified stale lock with a complete, empty holder observation is
+    # removed; otherwise the checkout is preserved and the original error returned.
+    if _remove_stale_git_locks(repo, checkout, common, runner, deadline):
         return _git(checkout, *args, runner=runner, deadline=deadline)
-    if _common_dir(checkout, runner) == common:
-        held, complete = _git_lock_holders(checkout, runner)
-        if not complete or not held:
-            return proc
-        removed = _git(repo, "worktree", "remove", "--force", str(checkout),
-                       runner=runner, deadline=deadline)
-        if removed.returncode == 0:
-            added = _git(repo, "worktree", "add", "--detach", "--no-checkout",
-                         str(checkout), sha, runner=runner, deadline=deadline)
-            if added.returncode == 0:
-                return _git(checkout, *args, runner=runner, deadline=deadline)
     return proc
 
 

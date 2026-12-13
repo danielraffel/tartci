@@ -368,6 +368,46 @@ class Materialize(Isolated):
                 repo.primary, checkout, common, subprocess.run))
         self.assertTrue(lock.exists())
 
+    def test_lock_probe_sees_non_git_processes(self):
+        seen = []
+        def fake(argv, **kw):
+            seen.append((argv, kw["timeout"]))
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        pr._git_lock_holders(self.tmp, fake)
+        self.assertNotIn("-c", seen[0][0])
+
+    def test_lock_probe_timeout_is_clamped_to_deadline(self):
+        seen = []
+        def fake(argv, **kw):
+            seen.append(kw["timeout"])
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        pr._git_lock_holders(self.tmp, fake, time.monotonic() + 2)
+        self.assertLessEqual(seen[0], 2)
+        with self.assertRaises(TimeoutError):
+            pr._git_lock_holders(self.tmp, fake, time.monotonic() - 1)
+
+    def test_fresh_lock_error_never_removes_checkout(self):
+        repo = PulpRepo(self.tmp)
+        checkout, detail, _ = pr.materialize(repo.primary, self.state / "pulp-reapers")
+        self.assertIsNotNone(checkout, detail)
+        lock = pr._private_git_dir(checkout) / "info" / "sparse-checkout.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        real = subprocess.run
+        calls = []
+        def fake(argv, **kw):
+            calls.append(argv)
+            if "sparse-checkout" in argv:
+                return subprocess.CompletedProcess(argv, 128, "", "File exists")
+            return real(argv, **kw)
+        proc = pr._git_checkout_step(
+            repo.primary, checkout, pr._common_dir(repo.primary, subprocess.run),
+            ("sparse-checkout", "set", "x"), fake, None, "HEAD")
+        self.assertEqual(proc.returncode, 128)
+        self.assertTrue(lock.exists())
+        self.assertTrue(checkout.exists())
+        self.assertFalse(any("remove" in a for a in calls))
+
     @testing_support.requires_tomllib
     def test_origin_without_tools_ci_is_refused_and_nothing_runs(self):
         repo = PulpRepo(self.tmp, with_ci=False)
