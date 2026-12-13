@@ -836,7 +836,11 @@ def seed_pull_command(peer: str, peer_cache_root: str, ssh: str = "ssh") -> list
     script = (
         "set -eu; export LC_ALL=C; "
         f"cd {shared}; "
-        f"cat {promotions}/*.keys 2>/dev/null | sort -u | "
+        f"for receipt in {promotions}/*.keys; do "
+        "[ -f \"$receipt\" ] || continue; "
+        "case \"${receipt##*/}\" in seed-*.keys) continue;; esac; "
+        "cat \"$receipt\"; "
+        "done | sort -u | "
         "while IFS= read -r k; do "
         # Spelled out, not a range: a locale may let [a-z] match uppercase,
         # and APFS would then resolve AB/... to the ab/... file.
@@ -845,6 +849,21 @@ def seed_pull_command(peer: str, peer_cache_root: str, ssh: str = "ssh") -> list
         '[ -f "$f" ] && [ ! -L "$f" ] && printf \'%s\\n\' "$f"; '
         # No AppleDouble ._ members for extended attributes.
         "done | COPYFILE_DISABLE=1 tar --no-mac-metadata -cf - -T - -s '#^#remote/#'"
+    )
+    return [ssh, "-n", "-o", "BatchMode=yes", peer, script]
+
+
+def seed_receipts_command(peer: str, peer_cache_root: str, ssh: str = "ssh") -> list[str]:
+    """List the source promotion receipts without accepting a free-form command."""
+    root = check_peer_cache_root(peer_cache_root)
+    promotions = _remote_path(root, "ccache-layer-state", "promotions")
+    script = (
+        "set -eu; export LC_ALL=C; "
+        f"for receipt in {promotions}/*.keys; do "
+        "[ -f \"$receipt\" ] || continue; "
+        "case \"${receipt##*/}\" in seed-*.keys) continue;; esac; "
+        "printf '%s\\n' \"${receipt##*/}\"; "
+        "done"
     )
     return [ssh, "-n", "-o", "BatchMode=yes", peer, script]
 
@@ -862,7 +881,7 @@ def _store_has_entries(shared: Path) -> bool:
 def seed(layout: Layout, peer: str, local_identity: Path, peer_identity: Path,
          max_bytes: int, timeout: float, max_size: int,
          peer_cache_root: str = DEFAULT_PEER_CACHE_ROOT, force_warm: bool = False,
-         ssh: str = "ssh") -> dict[str, int]:
+         ssh: str = "ssh", dry_run: bool = False) -> dict[str, int]:
     """Warm this host's ``shared/`` from a trusted peer's promoted keys.
 
     Every run writes exactly one ``ccache_seed`` audit event: ``seeded``, or
@@ -881,6 +900,12 @@ def seed(layout: Layout, peer: str, local_identity: Path, peer_identity: Path,
         mismatched = [key for key in IDENTITY_FIELDS if local[key] != remote[key]]
         if mismatched:
             raise SeedError(f"identity_mismatch: {mismatched}")
+        receipt_output = subprocess.run(seed_receipts_command(peer, peer_cache_root, ssh),
+                                        capture_output=True, text=True, timeout=timeout,
+                                        check=True).stdout
+        receipts = [line.strip() for line in receipt_output.splitlines() if line.strip()]
+        if any(not re.fullmatch(r"[A-Za-z0-9_.-]+\.keys", receipt) for receipt in receipts):
+            raise SeedError("invalid source promotion receipt")
         with flock(layout.locks / "seed.lock", blocking=False) as held:
             if not held:
                 raise SeedError("busy: another seed is running")
@@ -888,8 +913,11 @@ def seed(layout: Layout, peer: str, local_identity: Path, peer_identity: Path,
                 # A pending trusted layer would lose its manifests to the
                 # seeded ones, which are stamped later.
                 raise SeedError("green_pending: a trusted layer is waiting to promote")
-            if _store_has_entries(layout.shared) and not force_warm:
-                raise SeedError("store_not_empty: pass --force-warm to seed a warm store")
+            if dry_run:
+                audit(layout, "ccache_seed", peer=peer, verdict="planned",
+                      source_promotion_receipts=receipts, identity=local,
+                      force_warm=force_warm)
+                return {"planned": 1, "source_promotion_receipts": len(receipts)}
             name = (f"seed-{peer}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
                     f"-{uuid.uuid4().hex[:6]}")
             received = receive(layout, name, os.getpid(), command, max_bytes, timeout)
@@ -916,7 +944,7 @@ def seed(layout: Layout, peer: str, local_identity: Path, peer_identity: Path,
     audit(layout, "ccache_seed", peer=peer, verdict="seeded", layer=name,
           received=received["received"], received_rejected=received["rejected"],
           bytes_received=received["bytes"], identity=local, force_warm=force_warm,
-          trimmed=trimmed, **result)
+          source_promotion_receipts=receipts, trimmed=trimmed, **result)
     return {"received": received["received"], **result}
 
 
@@ -1074,6 +1102,8 @@ def main(argv: list[str] | None = None) -> int:
     seed_cmd.add_argument("--force-warm", action="store_true",
                           help="seed even though the local store already has entries")
     seed_cmd.add_argument("--ssh", default=os.environ.get("TARTCI_CCACHE_SEED_SSH", "ssh"))
+    seed_cmd.add_argument("--dry-run", action="store_true",
+                          help="validate identities and source receipts without copying")
 
     identity_cmd = sub.add_parser("identity")
     identity_cmd.add_argument("--golden", required=True)
@@ -1105,7 +1135,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "seed":
             print(json.dumps(seed(layout, args.peer, args.local_identity, args.peer_identity,
                                   args.max_bytes, args.timeout, args.max_size,
-                                  args.peer_cache_root, args.force_warm, args.ssh),
+                                  args.peer_cache_root, args.force_warm, args.ssh, args.dry_run),
                              sort_keys=True))
         elif args.command == "identity":
             print(json.dumps(identity(args.golden, args.compiler, args.tart), sort_keys=True))

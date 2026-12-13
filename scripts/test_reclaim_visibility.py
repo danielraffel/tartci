@@ -9,6 +9,7 @@ healthy host.
 from __future__ import annotations
 
 import testing_support  # noqa: E402
+import io
 import json
 import os
 import pathlib
@@ -23,6 +24,7 @@ sys.path.insert(0, str(HERE))
 
 import fleet_doctor as fd  # noqa: E402
 import reclaim_status as rs  # noqa: E402
+import disk_reclaim as dr  # noqa: E402
 
 HOME = pathlib.Path("/Users/someone")
 
@@ -130,6 +132,25 @@ class LastPass(unittest.TestCase):
         self.write(exit_code=2)
         finding = fd.check_reclaim(rs.status(self.dir))
         self.assertEqual((finding.state, finding.code), (fd.PROBLEM, "reclaim_failed"))
+
+    def test_consecutive_pulp_reaper_failures_are_visible(self):
+        self.write(pulp_reapers={"enabled": True, "reclaimed_bytes": 0,
+                                 "consecutive_failures": 3,
+                                 "last_error": "git sparse-checkout failed: File exists"})
+        value = rs.status(self.dir)
+        line = rs.describe(value)
+        self.assertIn("pulp reapers: FAILING (3 passes", line)
+        self.assertIn("last error: git sparse-checkout failed: File exists", line)
+
+    def test_record_pass_increments_the_failure_streak(self):
+        args = type("Args", (), {"state_dir": str(self.dir)})()
+        for _ in range(2):
+            dr.record_pass(args, {"started_ts": time.time(), "mode": "fix",
+                                  "pulp_reapers": {"enabled": True,
+                                                    "error": "git lock"},
+                                  "report": {}}, 0, stream=io.StringIO())
+        value = rs.status(self.dir)
+        self.assertEqual(value["pulp_consecutive_failures"], 2)
 
     def test_exit_3_names_the_full_volume_instead_of_a_failed_pass(self):
         # m3, 2026-09-29: "LAST PASS FAILED; exit 3" while the pass had run

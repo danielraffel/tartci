@@ -1,4 +1,4 @@
-"""scripts/prepush.sh must run the commands the lint and python-39-tests CI jobs run.
+"""scripts/prepush.sh must run the commands the lint, python-39-tests and python-floor CI jobs run.
 
 Parses .github/workflows/ci.yml textually (no PyYAML: the 3.9 job has none).
 Every `run:` step of those jobs is either a command prepush.sh must contain,
@@ -9,14 +9,17 @@ Runs under Python 3.9.
 """
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "ci.yml")
 PREPUSH = os.path.join(ROOT, "scripts", "prepush.sh")
 
-MIRRORED_JOBS = ("lint", "python-39-tests")
+MIRRORED_JOBS = ("lint", "python-39-tests", "python-floor")
 
 # Step names that prepare the hosted runner and have nothing to run locally.
 SETUP_STEPS = {
@@ -98,7 +101,7 @@ class PrepushMatchesCiTest(unittest.TestCase):
         for job in MIRRORED_JOBS:
             self.assertTrue(job_steps(self.ci, job), job)
 
-    def test_every_ci_command_is_invoked_by_prepush(self):
+    def assert_ci_commands_are_invoked(self, workflow, lines):
         invocations = {
             "Run repo lint (shellcheck + bash -n + py_compile + TOML parse)":
                 ['stage lint "repo lint" ./scripts/lint.sh'],
@@ -113,43 +116,62 @@ class PrepushMatchesCiTest(unittest.TestCase):
                 ['launch lint "shell tests" shell_tests',
                  "for test_script in tests/test_*.sh; do",
                  'bash "$test_script" ||'],
+            "Compile every tracked Python file under Python 3.11":
+                ['stage python-floor "py_compile under 3.11" py_floor',
+                 'git ls-files -z \'*.py\' | xargs -0 "$py311" -m py_compile'],
         }
+        discover = "python3 -m unittest discover -s scripts -p 'test_*.py'"
+        ci_commands = {
+            "Run repo lint (shellcheck + bash -n + py_compile + TOML parse)":
+                ["./scripts/lint.sh"],
+            "Run unit tests": [discover],
+            "Run the unit tests under Python 3.9 (the hosts' /usr/bin/python3)": [discover],
+            "Run shell tests": [
+                "for test_script in tests/test_*.sh; do",
+                'bash "$test_script" || { rc=$?; echo "::error::$test_script exited $rc"; exit 1; }',
+                "done",
+            ],
+            "Compile every tracked Python file under Python 3.11": [
+                "python --version", "git ls-files -z '*.py' | xargs -0 python -m py_compile",
+            ],
+        }
+        required = re.search(r"^  ci-required:\n(?:(?!^  \S).)*?^    needs: \[([^\]]+)\]",
+                             workflow, re.M | re.S)
+        self.assertIsNotNone(required, "ci-required must list its jobs in needs")
+        self.assertEqual({job.strip() for job in required[1].split(",")}, set(MIRRORED_JOBS))
         seen = set()
         for job in MIRRORED_JOBS:
-            for name, run in job_steps(self.ci, job):
+            for name, run in job_steps(workflow, job):
                 if name in SETUP_STEPS:
                     continue
-                self.assertIn(name, invocations, "unclassified CI step %r" % name)
+                label = "CI job %r step %r" % (job, name)
+                self.assertIn(name, invocations, label + ": unclassified CI step")
+                self.assertEqual(commands(run), ci_commands[name], label + ": CI command changed")
                 seen.add(name)
                 for needle in invocations[name]:
                     self.assertTrue(
-                        any(l.startswith(needle) for l in self.lines),
-                        "CI job %r step %r: prepush.sh has no executable line "
-                        "starting %r" % (job, name, needle),
+                        any(line.startswith(needle) for line in lines),
+                        label + ": prepush.sh has no executable line starting %r" % needle,
                     )
-                # The CI command itself, so editing ci.yml flags the mapping.
-                for cmd in commands(run):
-                    if cmd.startswith("python3 -m unittest"):
-                        self.assertIn(
-                            "-m unittest discover -s scripts -p 'test_*.py'", cmd)
-        self.assertEqual(seen, set(invocations) - set(), "a mapped CI step vanished")
+        self.assertEqual(seen, set(invocations), "a mapped CI step vanished")
+
+    def test_every_ci_command_is_invoked_by_prepush(self):
+        self.assert_ci_commands_are_invoked(self.ci, self.lines)
+
+    def test_omitted_ci_stage_is_rejected(self):
+        missing_stage = [line for line in self.lines if not line.startswith("stage python-floor ")]
+        with self.assertRaisesRegex(AssertionError, "python-floor.*no executable line"):
+            self.assert_ci_commands_are_invoked(self.ci, missing_stage)
+
+    def test_changed_ci_flag_is_rejected(self):
+        workflow = self.ci.replace("-s scripts -p", "-s wrong-directory -p", 1)
+        with self.assertRaisesRegex(AssertionError, "CI command changed"):
+            self.assert_ci_commands_are_invoked(workflow, self.lines)
 
     def test_python39_gate_puts_39_first_on_path(self):
         # CI puts 3.9 first on PATH so subprocesses calling python3 get it.
         self.assertTrue(any(l.startswith("launch_py39() { PATH=") and "$logdir/bin39:$PATH" in l and '"$PY39" -m unittest' in l
                             for l in self.lines))
-
-    def test_no_unclassified_ci_step(self):
-        known = {"Run repo lint (shellcheck + bash -n + py_compile + TOML parse)",
-                 "Run unit tests", "Run shell tests",
-                 "Run the unit tests under Python 3.9 (the hosts' /usr/bin/python3)"}
-        for job in MIRRORED_JOBS:
-            for name, _ in job_steps(self.ci, job):
-                self.assertIn(
-                    name, known | SETUP_STEPS,
-                    "new CI step %r in job %r: mirror it in scripts/prepush.sh, "
-                    "then add it to this test" % (name, job),
-                )
 
     def test_python39_stage_checks_version_and_no_tomllib(self):
         self.assertIn('PY39="${TARTCI_PREPUSH_PY39:-/usr/bin/python3}"', self.prepush)
@@ -166,10 +188,29 @@ class PrepushMatchesCiTest(unittest.TestCase):
         self.assertIn("set -euo pipefail", self.prepush)
         self.assertIn("exit 1", self.prepush)
 
+
+class FailingStageNextActionTest(unittest.TestCase):
+    def test_failing_stage_prints_next_action(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            os.makedirs(os.path.join(scratch, "scripts"))
+            shutil.copy2(PREPUSH, os.path.join(scratch, "scripts", "prepush.sh"))
+            lint = os.path.join(scratch, "scripts", "lint.sh")
+            with open(lint, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\nexit 17\n")
+            os.chmod(lint, 0o755)
+            result = subprocess.run(
+                ["bash", "scripts/prepush.sh"], cwd=scratch, capture_output=True,
+                text=True, timeout=60,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("next_action: fix [lint] repo lint and rerun ./scripts/prepush.sh",
+                      result.stderr)
+
 # The failure classes that put agent PRs red in CI, and what in fast mode
 # catches each. Each gate named here must be wired into the default run, and
 # the module that implements it must exist.
 FAST_CLASSES = {
+    "a missing or drifting pre-push stage": "test_prepush_matches_ci",
     "a negative-test needle shorter than 4 characters": "test_leak_needles",
     "a tomllib-guarded test missing from the 3.9 skip allowlist": "test_system_python_tests_run",
     "a hardcoded /Users path failing the public-path lint": "test_public_path_lint",
