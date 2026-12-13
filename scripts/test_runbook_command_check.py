@@ -174,6 +174,41 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
         self.assertEqual(1, len(messages), messages)
         self.assertIn("unknown tartci command 'bogus'", messages[0])
 
+    def test_nested_subcommand_flags_belong_to_that_subcommand(self) -> None:
+        root = self.fixture(
+            "```sh\n"
+            "tartci pos --parent-opt\n"
+            "tartci pos --child-only\n"
+            "tartci pos --child-only good\n"
+            "tartci pos good --child-only\n"
+            "tartci pos good --parent-opt\n"
+            "tartci pos other --child-only\n"
+            "tartci pos other --other-opt\n"
+            "```\n"
+        )
+        (root / "tartci").write_text(
+            DISPATCHER.replace("  *) exit 2", "  pos) shift; python3 \"$HERE/scripts/pos.py\" \"$@\" ;;\n  *) exit 2")
+        )
+        (root / "scripts" / "pos.py").write_text(
+            "p.add_argument('--parent-opt')\n"
+            "sub = p.add_subparsers()\n"
+            "g = sub.add_parser('good')\n"
+            "g.add_argument('--child-only')\n"
+            "for name in ('other',):\n"
+            "    o = sub.add_parser(name)\n"
+            "    o.add_argument('--other-opt')\n"
+        )
+        messages = [str(f) for f in runbook_command_check.validate(root)]
+        self.assertEqual(
+            [
+                "unknown tartci flag '--child-only' for 'pos'",
+                "unknown tartci flag '--child-only' for 'pos'",
+                "unknown tartci flag '--child-only' for 'pos'",
+            ],
+            [m.split(": ", 1)[1] for m in messages],
+            messages,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

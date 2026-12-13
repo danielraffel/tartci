@@ -115,7 +115,61 @@ def _argparse_subcommands(script: str) -> set[str]:
     return values
 
 
-def _command_specs(root: Path, source: str) -> dict[str, tuple[set[str], set[str]]]:
+def _argparse_flag_owners(script: str) -> tuple[dict[str, set[str]], set[str]]:
+    """Split an argparse script's `--flags` by the parser that registers them.
+
+    Returns (flags per `add_parser` subcommand, flags registered on any other
+    parser).  A flag a subcommand registers is valid only after that
+    subcommand is named, never on its parent or on a sibling.
+    """
+    owned: dict[str, set[str]] = {}
+    parent: set[str] = set()
+    try:
+        tree = ast.parse(script)
+    except SyntaxError:
+        return owned, parent
+    loops: dict[str, list[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            loops[node.target.id] = _string_values(node.iter)
+
+    def parser_names(call: ast.AST) -> list[str]:
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "add_parser" and call.args):
+            return []
+        arg = call.args[0]
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            return [arg.value]
+        if isinstance(arg, ast.Name):
+            return loops.get(arg.id, [])
+        return []
+
+    variables: dict[str, list[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            names = parser_names(node.value)
+            if names:
+                variables.setdefault(node.targets[0].id, []).extend(names)
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "add_argument"):
+            continue
+        flags = {
+            arg.value.split("=", 1)[0] for arg in call.args
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--")
+        }
+        target = call.func.value
+        owners = parser_names(target)
+        if not owners and isinstance(target, ast.Name):
+            owners = variables.get(target.id, [])
+        if owners:
+            for owner in owners:
+                owned.setdefault(owner, set()).update(flags)
+        else:
+            parent.update(flags)
+    return owned, parent
+
+
+def _command_specs(root: Path, source: str) -> dict[str, tuple[set[str], set[str], dict[str, set[str]]]]:
     """Return, per dispatcher command, its own option spellings and subcommands.
 
     A command owns its dispatcher arm, the shell function it calls (and the
@@ -123,7 +177,7 @@ def _command_specs(root: Path, source: str) -> dict[str, tuple[set[str], set[str
     and nested subcommands from other commands are never visible to it.
     """
     functions = _shell_functions(source)
-    specs: dict[str, tuple[set[str], set[str]]] = {}
+    specs: dict[str, tuple[set[str], set[str], dict[str, set[str]]]] = {}
     for name, arm in _dispatcher_arms(source).items():
         texts = [arm]
         seen_functions: set[str] = set()
@@ -157,16 +211,26 @@ def _command_specs(root: Path, source: str) -> dict[str, tuple[set[str], set[str
                         if re.fullmatch(r"[a-z][a-z0-9-]*", value):
                             subcommands.add(value)
         flags: set[str] = set()
+        script_bodies = {_read_script(root, ref) for ref in seen_scripts}
         for text in texts:
-            flags.update(re.findall(_FLAG, text))
+            if text not in script_bodies:
+                flags.update(re.findall(_FLAG, text))
+        sub_flags: dict[str, set[str]] = {}
         for ref in seen_scripts:
-            subcommands.update(_argparse_subcommands(_read_script(root, ref)))
+            script = _read_script(root, ref)
+            subcommands.update(_argparse_subcommands(script))
+            owned, parent_flags = _argparse_flag_owners(script)
+            for sub, owned_flags in owned.items():
+                sub_flags.setdefault(sub, set()).update(owned_flags)
+            # A flag only a subcommand registers is not a parent option.
+            registered = set().union(*owned.values()) if owned else set()
+            flags.update(set(re.findall(_FLAG, script)) - (registered - parent_flags))
         # Usage text the command itself carries: `tartci <name> <a|b>`.
         usage = r"\btartci\s+" + re.escape(name) + r"\s+<?([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)"
         for text in texts:
             for match in re.finditer(usage, text):
                 subcommands.update(match.group(1).split("|"))
-        specs[name] = (flags, subcommands)
+        specs[name] = (flags, subcommands, sub_flags)
     return specs
 
 
@@ -296,7 +360,7 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
 _GLOBAL_OPTIONS = frozenset({"-h", "--help", "-V", "--version"})
 
 
-def _check_command(args: list[str], specs: dict[str, tuple[set[str], set[str]]]) -> list[str]:
+def _check_command(args: list[str], specs: dict[str, tuple[set[str], set[str], dict[str, set[str]]]]) -> list[str]:
     if not args:
         return []
     top = args[0]
@@ -308,14 +372,19 @@ def _check_command(args: list[str], specs: dict[str, tuple[set[str], set[str]]])
         return [f"unknown tartci option {top!r}"]
     if top not in specs:
         return [f"unknown tartci command {top!r}"]
-    flags, nested = specs[top]
+    flags, nested, sub_flags = specs[top]
     errors: list[str] = []
     # Everything after `--` is passed through to another tool, not parsed here.
     own = args[1:args.index("--")] if "--" in args[1:] else args[1:]
+    # A subcommand's own options are valid only once it is named.
+    chosen = next((token for token in own if token in nested), "")
+    allowed = flags
     for token in own:
+        if token == chosen:
+            allowed = flags | sub_flags.get(chosen, set())
         if token.startswith("--"):
             name = token.split("=", 1)[0]
-            if name != "--" and name not in flags:
+            if name != "--" and name not in allowed:
                 errors.append(f"unknown tartci flag {name!r} for {top!r}")
     if nested:
         first = next((token for token in own if not token.startswith("-")), "")
