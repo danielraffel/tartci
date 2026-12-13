@@ -330,12 +330,28 @@ and `providers/tart-linux/runner.sh` refuses to start unless all of it holds
 | `TARTCI_SOFTNET_BIN`, `TARTCI_SOFTNET_SHA256` | `/usr/local/libexec/tartci-softnet/softnet`, Softnet 0.23.0's hash | must be the first `softnet` on PATH, root-owned, setuid, writable only by root, in root-owned directories, outside Homebrew, and that exact release; checked at start. When the Tart/Softnet pin moves (2.42.0 / 0.26.0), re-copy it and move the hash in the same change |
 | `TARTCI_LINUX_HOST_KEY_SOURCE` | `virtio` | after boot and before any ssh, the clone regenerates its SSH host keys and the supervisor reads the new public key with `tart exec` (the guest agent, not the network) into a per-VM known_hosts; every ssh requires it (`StrictHostKeyChecking=yes`, `UpdateHostKeys=no`), so no other guest answering for the address receives the JIT config, and no two clones share a key. `provision.sh` also gives each golden its own keys at bake |
 | `TARTCI_LINUX_GUEST_HARDEN` | `1` | `guest-harden.sh` locks the password, turns sshd password and keyboard-interactive login off and reloads sshd (a failed reload fails); then the host proves with an `ssh -v` no-method attempt that the running sshd offers `publickey` only |
-| `TARTCI_LINUX_GOLDEN_CHECKS` | `fleet-ci` | `golden-checks.sh`: jq, gh, git, sudo, Python 3.11+, Ubuntu 24.04 aarch64, runner at `TARTCI_LINUX_MIN_RUNNER_VERSION`, no credentials, and only the supervisor's key across every `AuthorizedKeysFile` sshd reads (`sshd -T`) |
+| `TARTCI_LINUX_GOLDEN_CHECKS` | `fleet-ci` | `golden-checks.sh`: jq, gh, git, curl, ssh-keygen, sudo, Python 3.11+, Ubuntu 24.04 aarch64, runner at `TARTCI_LINUX_MIN_RUNNER_VERSION`, no credentials, and only the supervisor's key across every `AuthorizedKeysFile` sshd reads (`sshd -T`) |
 | `TARTCI_LINUX_MAX_JOB_SECS` | the profile's `max_job_seconds` | the job is killed and the VM discarded this long after assignment (monitor exit 125) |
 | `TARTCI_LINUX_MAX_LOG_MB` | `16` | the listener's output, which the job can write, is kept to 16 MB on the host (the rest is drained and dropped), and only its last 256 KB is copied into the lane log |
 | `TARTCI_VM_LEASE_PRIORITY` | `vm` | the lease stays in the host's non-gate budget |
 
 The isolated lane runs `ssh` with `-F /dev/null`, no agent and no forwarding.
+
+**JIT attestation (optional, per lane).** A lane's `jit_attest_key` (an
+absolute path to an ssh ed25519 private key in a `~/.config` directory, mode
+0600, owned by the supervisor's user; renders `TARTCI_JIT_ATTEST_KEY`) makes
+the supervisor sign, after every proof and check passed and the JIT runner was
+minted, a statement of the repo, lane, GitHub runner id, runner name, labels,
+golden and an expiry (`ssh-keygen -Y sign -n tartci-jit-attest-v1`,
+`providers/tart-linux/jit-attest.lib.sh`). It is written to the guest's
+`/etc/tartci/jit-attestation` and `.sig` before the runner starts; a failure to
+sign or write it discards the VM. A workflow verifies it before checkout with
+the public key and compares the runner id with the one the jobs API reports
+for the job (`actions: read`). A persistent runner registered with the lane's
+labels and a lookalike name has a different runner id and cannot sign one.
+This guards against a misrouted honest runner; a runner host that executes
+steps dishonestly is outside what any in-job check can prove. A bad key stops
+the supervisor at start.
 A failed proof or check discards the VM before any runner is registered.
 `runner.sh --smoke` (isolated lanes only) boots one VM, runs every proof and
 check, and discards it without registering a runner. Each knob left unset keeps the Pulp Linux lane's

@@ -165,9 +165,9 @@ LINUX_LANE_KEYS = {
     "id", "enabled", "repo", "workflow", "labels", "golden", "runner_group_id",
     "vm_cores", "supervisors", "max_job_seconds",
     "min_runner_version", "golden_checks", "queued_alarm_seconds",
-    "runner_idle_timeout_seconds", "host_non_gate_cores",
+    "runner_idle_timeout_seconds", "host_non_gate_cores", "jit_attest_key",
 }
-LINUX_LANE_REQUIRED = LINUX_LANE_KEYS - {"runner_idle_timeout_seconds"}
+LINUX_LANE_REQUIRED = LINUX_LANE_KEYS - {"runner_idle_timeout_seconds", "jit_attest_key"}
 LINUX_LANE_BASE_LABELS = ["self-hosted", "Linux", "ARM64"]
 LINUX_LANE_GOLDEN_CHECKS = ("fleet-ci",)
 # 1 or 2 VMs of at most 2 cores: the lane lives in the host's non-gate budget.
@@ -1738,6 +1738,15 @@ def validate_linux_lanes(data: dict) -> None:
         if "runner_idle_timeout_seconds" in lane and not _int_in(
                 lane["runner_idle_timeout_seconds"], 60, 900):
             fail(f"linux_lane {lane_id}: runner_idle_timeout_seconds must be from 60 through 900")
+        # The key that signs each minted runner's id (jit-attest.lib.sh). It
+        # lives in a ~/.config directory; the supervisor checks its owner and mode.
+        if "jit_attest_key" in lane:
+            key = lane["jit_attest_key"]
+            parts = key.split("/") if isinstance(key, str) else []
+            if (not isinstance(key, str) or not key.startswith("/") or "/.config/" not in key
+                    or ".." in parts or not parts[-1]):
+                fail(f"linux_lane {lane_id}: jit_attest_key must be an absolute path "
+                     "to a file in a ~/.config directory")
 
 
 def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,
@@ -1794,6 +1803,8 @@ def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,
         "TARTCI_SOFTNET_BIN": f"{LINUX_LANE_SOFTNET_DIR}/softnet",
         "TARTCI_SOFTNET_SHA256": LINUX_LANE_SOFTNET_SHA256,
     }
+    if "jit_attest_key" in lane:
+        env["TARTCI_JIT_ATTEST_KEY"] = lane["jit_attest_key"]
     pinned_python = os.environ.get("TARTCI_RENDER_PYTHON")
     if pinned_python:
         env["TARTCI_PYTHON"] = pinned_python
