@@ -7306,7 +7306,7 @@ def recurring_refusal(state_dir: Path) -> dict | None:
         if value.get("mode") != "apply":
             continue
         status = value.get("status")
-        if status in ("updated", "current", "ok", "success"):
+        if status in ("updated", "current", "ok", "success", "succeeded"):
             break
         error = str(value.get("error") or "")
         if status not in ("refused", "failed", "rolled_back") or not error:

@@ -85,6 +85,13 @@ class RecurringTests(unittest.TestCase):
         self.attempt("refused", POOL_OFF)
         self.assertIsNone(su.recurring_refusal(self.state))
 
+    def test_a_succeeded_apply_ends_the_window(self) -> None:
+        for _ in range(3):
+            self.attempt("refused", POOL_OFF)
+        self.attempt("succeeded")
+        self.attempt("refused", POOL_OFF)
+        self.assertIsNone(su.recurring_refusal(self.state))
+
     def test_plans_do_not_count(self) -> None:
         for _ in range(3):
             self.attempt("refused", POOL_OFF, mode="plan")
