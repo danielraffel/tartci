@@ -201,6 +201,9 @@ PEER_UNREADABLE_NAME = "peer-unreadable.json"
 # already current, had stopped surveying. A declared peer that CAN be read is
 # read normally, so a stale declaration never hides a peer that is back.
 PEER_AWAY_NAME = "peers-away.json"
+FLEET_REFUSALS_NAME = "fleet-refusals.json"
+LANE_CLASS_CANARIES_NAME = "lane-class-canaries.json"
+ANCHOR_HOSTS = frozenset({"studio", "m5studio"})
 # With gate demand queued, starvation is one hour past the point a dark peer
 # stops holding the turn: a single dark host must not make every other host
 # raise an issue two hours before the queue heals itself.
@@ -216,6 +219,8 @@ PEER_DRAIN_STALE_SECONDS = ACTIVE_MARKER_TTL
 # pool state has been unchanged this long (see read_peer).
 PEER_DRAIN_GRACE_SECONDS = 15 * 60
 MAX_CONSECUTIVE_FAILURES = 3
+DEFAULT_PAUSE_SECONDS = 6 * 3600
+MAX_PAUSE_SECONDS = 24 * 3600
 REFUSAL_RECEIPT_TTL = 7 * 86400
 CHECK_CANDIDATES = 5
 SIGNING_PROBE_TIMEOUT = 60
@@ -820,6 +825,17 @@ def _toml(path: Path) -> dict:
 
 def _iso(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pause_seconds(text: str) -> int:
+    match = re.fullmatch(r"([0-9]+)([smhd])", text.strip().lower())
+    if not match:
+        raise ValueError("duration must be an integer followed by s, m, h, or d")
+    amount, unit = int(match.group(1)), match.group(2)
+    seconds = amount * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    if seconds <= 0 or seconds > MAX_PAUSE_SECONDS:
+        raise ValueError("duration must be greater than zero and at most 24h")
+    return seconds
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -1440,6 +1456,172 @@ def published_hosts(cfg: Config, sys_: System) -> list[str]:
     return list(published_peers(cfg, sys_))
 
 
+def _lane_classes(profile: Path) -> set[str]:
+    """Return the lane classes a profile enables, for anchor canary gating."""
+    if tomllib is None:
+        return set()
+    # macos_fleet_lanes needs tomllib at import time, so it loads only once
+    # this interpreter is known to have it.
+    import macos_fleet_lanes
+
+    data = tomllib.loads(profile.read_text())
+    classes: set[str] = set()
+    for lane in data.get("lane", []):
+        if not isinstance(lane, dict):
+            continue
+        declared = lane.get("v2_gate_classes")
+        if isinstance(declared, list):
+            classes.update(str(value) for value in declared)
+        elif lane.get("assignment_mode") == "event-class-v2":
+            classes.update(macos_fleet_lanes.v2_gate_classes(str(lane.get("id", "")), None))
+        for tier in lane.get("tier", []) if isinstance(lane.get("tier"), list) else []:
+            if isinstance(tier, dict) and isinstance(tier.get("label"), str):
+                classes.add(tier["label"])
+    return classes
+
+
+class PublicationUnreadable(Exception):
+    """A published list exists or may exist but could not be read or parsed."""
+
+
+def _read_publication(cfg: Config, sys_: System, host: str, name: str) -> list[dict]:
+    """A peer's published list. An absent file is []; anything else that goes
+    wrong (no usable SSH target, ssh failure, bad JSON) raises
+    PublicationUnreadable so callers can fail closed."""
+    target = published_peers(cfg, sys_).get(host)
+    ssh = peer_ssh(target) if target else None
+    if not ssh:
+        raise PublicationUnreadable(f"{host}: no usable SSH destination")
+    path = f"${{TARTCI_HOME:-$HOME/.tartci}}/state/self-update/{name}"
+    result = sys_.run([*ssh, f'if [ -e "{path}" ]; then echo present; cat "{path}"; '
+                             'else echo absent; fi'], timeout=60)
+    if result.rc != 0:
+        raise PublicationUnreadable(f"{host}: {name} unreadable (rc {result.rc})")
+    marker, _, body = result.out.partition("\n")
+    if marker.strip() == "absent":
+        return []
+    if marker.strip() != "present":
+        raise PublicationUnreadable(f"{host}: {name} read gave no presence marker")
+    try:
+        value = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise PublicationUnreadable(f"{host}: {name} is not valid JSON") from exc
+    if not isinstance(value, list):
+        raise PublicationUnreadable(f"{host}: {name} is not a list")
+    return value
+
+
+def _read_publication_file(path: Path) -> list[dict]:
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PublicationUnreadable(f"{path.name} unreadable: {exc}") from exc
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise PublicationUnreadable(f"{path.name} is not valid JSON") from exc
+    if not isinstance(value, list):
+        raise PublicationUnreadable(f"{path.name} is not a list")
+    return value
+
+
+def _target_is_descendant(cfg: Config, sys_: System, refused: str, target: str) -> bool:
+    if refused == target:
+        return True
+    result = sys_.run(["git", "-C", str(cfg.checkout), "merge-base", "--is-ancestor", refused, target])
+    if result.rc not in (0, 1):  # 1 is "not an ancestor"; anything else is "cannot tell"
+        raise PublicationUnreadable(f"cannot relate refused {refused[:12]} to {target[:12]} (git rc {result.rc})")
+    return result.rc == 0
+
+
+def fleet_refusal_reason(cfg: Config, sys_: System, target: str) -> str | None:
+    # Fail closed: a refusal list that cannot be read may hold the refusal.
+    try:
+        rows = _read_publication_file(cfg.state_dir / FLEET_REFUSALS_NAME)
+        me = self_host_id(cfg)
+        for host in published_hosts(cfg, sys_):
+            if host == me:
+                continue  # this host's list was read directly above, never over SSH
+            rows.extend(_read_publication(cfg, sys_, host, FLEET_REFUSALS_NAME))
+    except (PublicationUnreadable, Refused) as exc:
+        return f"fleet refusal state unreadable ({exc}); refusing until it can be read"
+    for row in rows:
+        try:
+            hit = isinstance(row, dict) and row.get("target") and _target_is_descendant(
+                cfg, sys_, str(row["target"]), target)
+        except PublicationUnreadable as exc:
+            return f"fleet refusal state unreadable ({exc}); refusing until it can be read"
+        if hit:
+            return (f"fleet-wide refusal: {row['target'][:12]} broke host "
+                    f"{row.get('host', 'unknown')} ({row.get('reason', 'unknown failure')}); "
+                    "operator must clear the refusal before retrying")
+    return None
+
+
+def publish_fleet_refusal(cfg: Config, target: str, reason: str, now: float) -> None:
+    path = cfg.state_dir / FLEET_REFUSALS_NAME
+    try:
+        rows = _read_publication_file(path)
+    except PublicationUnreadable:
+        # Never overwrite a refusal list that cannot be read: it may hold
+        # refusals, and the unreadable file keeps this host failing closed.
+        return
+    try:
+        host = (_toml(cfg.installed_profile).get("host") or {}).get("id", "unknown")
+    except (OSError, ValueError, TypeError):
+        host = "unknown"
+    rows = [row for row in rows if not (isinstance(row, dict) and row.get("target") == target)]
+    rows.append({"target": target, "host": host, "reason": reason[:500], "at": _iso(now)})
+    _write_json(path, rows)
+
+
+def clear_fleet_refusal(cfg: Config, target: str) -> None:
+    path = cfg.state_dir / FLEET_REFUSALS_NAME
+    try:
+        rows = _read_publication_file(path)
+    except PublicationUnreadable:
+        return  # never rewrite a list that cannot be read
+    if isinstance(rows, list):
+        _write_json(path, [row for row in rows if not (isinstance(row, dict) and row.get("target") == target)])
+
+
+def anchor_canary_reason(cfg: Config, sys_: System, me: str, target: str,
+                         profile: Path, *, override: bool = False) -> str | None:
+    if me not in ANCHOR_HOSTS or override:
+        return None
+    new_classes = _lane_classes(profile) - _lane_classes(cfg.installed_profile)
+    if not new_classes:
+        return None
+    for host in published_hosts(cfg, sys_):
+        if host == me or host in ANCHOR_HOSTS:
+            continue  # only a non-anchor host's install counts as a canary
+        try:
+            canaries = _read_publication(cfg, sys_, host, LANE_CLASS_CANARIES_NAME)
+        except PublicationUnreadable:
+            continue
+        for row in canaries:
+            classes = row.get("classes") if isinstance(row, dict) else None
+            if not isinstance(classes, list) or not all(isinstance(c, str) for c in classes):
+                continue  # malformed row: not a usable canary
+            if row.get("target") == target and new_classes <= set(classes):
+                return None
+    return (f"anchor host {me} refuses untried lane class(es): {', '.join(sorted(new_classes))}; "
+            "the same class must install successfully on a non-anchor host first "
+            "or an operator must pass --anchor-override")
+
+
+def publish_lane_class_canary(cfg: Config, target: str, profile: Path, now: float) -> None:
+    path = cfg.state_dir / LANE_CLASS_CANARIES_NAME
+    try:
+        rows = _read_publication_file(path)
+    except PublicationUnreadable:
+        rows = []  # canaries only ever widen what an anchor may do; a lost list refuses more
+    rows.append({"target": target, "classes": sorted(_lane_classes(profile)), "at": _iso(now)})
+    _write_json(path, rows[-20:])
+
+
 def self_host_id(cfg: Config) -> str:
     host = _toml(cfg.installed_profile).get("host") or {}
     if not isinstance(host.get("id"), str):
@@ -1466,14 +1648,26 @@ _PEER_HALTED = (
     "    try: v = json.load(open(p))\n"
     "    except Exception: return None\n"
     "    return v if isinstance(v, dict) else None\n"
-    "c = t((r(s + \"/halt-cleared.json\") or {}).get(\"at\")); n = 0\n"
+    "c = t((r(s + \"/halt-cleared.json\") or {}).get(\"at\")); streaks = {}; latest = None\n"
     "for p in sorted(glob.glob(s + \"/attempts/*.json\")):\n"
     "    v = r(p)\n"
     f"    if not v or v.get(\"mode\") != \"apply\" or v.get(\"status\") not in {json.dumps(list(TERMINAL_STATUSES))}:\n"
     "        continue\n"
     "    if t(v.get(\"started_at\")) < c: continue\n"
-    "    n = 0 if v.get(\"status\") == \"succeeded\" else n + 1\n"
-    f"print(\"halted\" if n >= {MAX_CONSECUTIVE_FAILURES} else \"\")\n")
+    "    target = v.get(\"target\") or \"<legacy>\"; latest = target\n"
+    "    streaks[target] = 0 if v.get(\"status\") == \"succeeded\" else streaks.get(target, 0) + 1\n"
+    f"print(\"halted\" if latest is not None and streaks.get(latest, 0) >= {MAX_CONSECUTIVE_FAILURES} else \"\")\n")
+_PEER_PAUSED = (
+    "import json, os, datetime as d, time\n"
+    "p = (os.environ.get(\"TARTCI_HOME\") or os.path.expanduser(\"~/.tartci\")) + \"/state/self-update/scheduled-pause.json\"\n"
+    "try: v = json.load(open(p))\n"
+    "except Exception: v = None\n"
+    "def t(x):\n"
+    "    try: return d.datetime.strptime(str(x), \"%Y-%m-%dT%H:%M:%SZ\").replace(tzinfo=d.timezone.utc).timestamp()\n"
+    "    except ValueError: return 0.0\n"
+    "if isinstance(v, dict) and v.get(\"reason\"):\n"
+    f"    at = t(v.get(\"paused_at\") or v.get(\"at\")); expires = t(v.get(\"expires_at\")) or (at + {MAX_PAUSE_SECONDS} if at else float(\"inf\"))\n"
+    "    if time.time() < expires: print(\"paused\")\n")
 _PEER_MARKER = ('date +%s; cat "${TARTCI_HOME:-$HOME/.tartci}/state/self-update/active.json" '
                 '2>/dev/null || true; echo; echo "' + WAITING_SEPARATOR + '"; '
                 'cat "${TARTCI_HOME:-$HOME/.tartci}/state/self-update/waiting.json" 2>/dev/null || true; '
@@ -1482,8 +1676,8 @@ _PEER_MARKER = ('date +%s; cat "${TARTCI_HOME:-$HOME/.tartci}/state/self-update/
                 + '" 2>/dev/null || true; echo; echo "' + POOL_SINCE_SEPARATOR + '"; '
                 'stat -f %m "${TARTCI_POOL_STATE_FILE:-$HOME/.config/tartci/pool-state}" '
                 '2>/dev/null || true; echo; echo "' + PAUSED_SEPARATOR + '"; '
-                'test -s "${TARTCI_HOME:-$HOME/.tartci}/state/self-update/scheduled-pause.json" '
-                '&& echo paused || true; /usr/bin/python3 -c \'' + _PEER_HALTED + '\' 2>/dev/null || true')
+                "/usr/bin/python3 -c '" + _PEER_PAUSED + "' 2>/dev/null || true; "
+                "/usr/bin/python3 -c '" + _PEER_HALTED + "' 2>/dev/null || true")
 
 
 def _ssh_failure_kind(result: Result) -> str:
@@ -3911,27 +4105,65 @@ def recent_attempt(cfg: Config, target: str, now: float,
 
 
 def halt_reason(state_dir: Path) -> str | None:
-    """Stop automatic attempts after consecutive failures until a human clears it."""
+    """Stop automatic attempts after same-target failures until a human clears it."""
     cleared = _ts((_read_json(state_dir / "halt-cleared.json") or {}).get("at"))
-    streak = 0
+    streaks: dict[str, int] = {}
+    latest_target = None
     for _, value in _attempts(state_dir):
         if value.get("mode") != "apply" or value.get("status") not in TERMINAL_STATUSES:
             continue
         if _ts(value.get("started_at")) < cleared:
             continue
-        streak = 0 if value.get("status") == "succeeded" else streak + 1
-    if streak >= MAX_CONSECUTIVE_FAILURES:
+        target = value.get("target") or "<legacy>"
+        latest_target = target
+        streaks[target] = (0 if value.get("status") == "succeeded"
+                           else streaks.get(target, 0) + 1)
+    streak = streaks.get(latest_target, 0)
+    if latest_target is not None and streak >= MAX_CONSECUTIVE_FAILURES:
         return (f"self-update HALTED after {streak} consecutive failed attempts; read the "
                 "receipts, fix the cause, then tartci fleet-macos self-update --clear-halt")
     return None
 
 
-def scheduled_pause(state_dir: Path) -> str | None:
+def _pause_value(state_dir: Path) -> dict | None:
     value = _read_json(state_dir / "scheduled-pause.json")
     if not isinstance(value, dict) or not value.get("reason"):
         return None
-    return (f"self-update PAUSED by operator at {value.get('at')}: {value['reason']} "
-            "(resume with tartci fleet-macos self-update --resume)")
+    return value
+
+
+def _pause_expiry(value: dict) -> float:
+    paused_at = _ts(value.get("paused_at") or value.get("at"))
+    expires_at = _ts(value.get("expires_at"))
+    if expires_at:
+        return expires_at
+    if paused_at:
+        return paused_at + MAX_PAUSE_SECONDS
+    return float("inf")
+
+
+def scheduled_pause(state_dir: Path, now: float | None = None) -> str | None:
+    value = _pause_value(state_dir)
+    if value is None:
+        return None
+    now = time.time() if now is None else now
+    paused_at = value.get("paused_at") or value.get("at")
+    if now >= _pause_expiry(value):
+        return (f"self-update EXPIRED-PAUSE (since {paused_at}, reason: {value['reason']})")
+    expiry = _pause_expiry(value)
+    expires = _iso(expiry) if expiry != float("inf") else "unknown"
+    return (f"self-update PAUSED by operator at {paused_at}: {value['reason']} "
+            f"(expires {expires}; resume with tartci fleet-macos self-update --resume)")
+
+
+def active_pause(state_dir: Path, now: float | None = None) -> str | None:
+    value = _pause_value(state_dir)
+    if value is None:
+        return None
+    now = time.time() if now is None else now
+    if now >= _pause_expiry(value):
+        return None
+    return scheduled_pause(state_dir, now)
 
 
 def record_pause_control(state_dir: Path, action: str, reason: str | None = None) -> None:
@@ -3941,6 +4173,13 @@ def record_pause_control(state_dir: Path, action: str, reason: str | None = None
         stream.write(json.dumps({"action": action, "at": _iso(time.time()),
                                  **({"reason": reason} if reason else {})},
                                 sort_keys=True) + "\n")
+
+
+def automatic_pause(state_dir: Path, reason: str, now: float) -> None:
+    """Pause scheduled updates after a host-affecting failure until resumed."""
+    _write_json(state_dir / "scheduled-pause.json",
+                {"at": _iso(now), "reason": f"automatic safety pause: {reason[:500]}"})
+    record_pause_control(state_dir, "auto-pause", reason[:500])
 
 
 def prune_refusals(state_dir: Path, now: float) -> None:
@@ -4378,7 +4617,7 @@ def kick_waiting_peers(cfg: Config, sys_: System, me: str, receipt: Receipt) -> 
 
 def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                   explicit: bool = False, scheduled: bool = False,
-                  reinstall: bool = False) -> int:
+                  reinstall: bool = False, anchor_override: bool = False) -> int:
     now = sys_.now()
     prune_refusals(cfg.state_dir, now)
     # The last measured skew, for the behind-main alert on the paths that
@@ -4527,6 +4766,11 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
             "soaking": " (undeployed commits are still soaking)",
             "unverified": " (no soaked commit has green checks)"}.get(skew["state"], ""))
         return EXIT_NOTHING
+    if apply:
+        refusal = fleet_refusal_reason(cfg, sys_, target)
+        if refusal:
+            print(f"self-update: REFUSED: {refusal}", file=sys.stderr)
+            return EXIT_REFUSED
     receipt = Receipt(cfg, sys_, target, "apply" if apply else "plan")
     receipt.value.update(requested_target=skew.get("requested_target"),
                          selected_target=skew.get("selected_target"),
@@ -4556,7 +4800,7 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         # could wait forever for a fresh report.  Plans remain read-only.
         survey = survey_peers(cfg, sys_, me, record=apply)
         if apply:
-            paused = scheduled_pause(cfg.state_dir)
+            paused = active_pause(cfg.state_dir, now)
             if paused:
                 raise Refused(paused)
             halted = halt_reason(cfg.state_dir)
@@ -4614,6 +4858,10 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         _checkout(cfg, sys_, target)
         receipt.step("checkout", f"{cfg.checkout} detached at {target}")
         profile = checked_in_profile(cfg)
+        canary_refusal = anchor_canary_reason(cfg, sys_, me, target, profile,
+                                              override=anchor_override)
+        if canary_refusal:
+            raise Refused(canary_refusal)
         for name, args in (
                 ("support-manifest", ["support-manifest", "write", "--root", ".",
                                       "--output", ".tartci-support-manifest.json"]),
@@ -4920,6 +5168,7 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         rc = run.execute()
         if rc == EXIT_OK and receipt.value.get("status") == "succeeded":
             publish_fleet_source_verified(cfg, sys_, selected_source)
+            publish_lane_class_canary(cfg, target, profile, sys_.now())
             try:
                 kick_waiting_peers(cfg, sys_, me, receipt)
             except Exception as exc:  # noqa: BLE001 - best effort; the turn already succeeded
@@ -6530,6 +6779,9 @@ class Run:
                              now=self.sys.now(), during_stall=bool(confirmed_stall))
         self.receipt.step(status, message, ok=False)
         self.receipt.finish(status, message)
+        if self.receipt.value["host_off"] or "ROLLBACK FAILED" in message or "HOST LEFT OFF" in message:
+            automatic_pause(self.cfg.state_dir, message, self.sys.now())
+            publish_fleet_refusal(self.cfg, self.target, message, self.sys.now())
         if self.receipt.value["host_off"]:
             # Do not wait for the watchdog's 15-minute threshold: a roll that
             # leaves a gate host OFF needs an issue immediately, with the
@@ -6961,7 +7213,7 @@ def status_lines(state_dir: Path, sys_: System | None = None) -> list[str]:
     tart = tart_status_line(state_dir)
     if tart:
         lines.append(tart)
-    scheduled = scheduled_pause(state_dir)
+    scheduled = scheduled_pause(state_dir, sys_.now() if sys_ else None)
     if scheduled:
         lines.append(scheduled)
     halted = halt_reason(state_dir)
@@ -7508,8 +7760,15 @@ def main(argv: list[str] | None = None) -> int:
                       "the installer says, guard present) without changing anything")
     mode.add_argument("--clear-halt", action="store_true",
                       help="resume automatic attempts after consecutive failures")
+    mode.add_argument("--clear-refusal", metavar="TARGET",
+                      help="clear a published fleet-wide refusal for TARGET")
+    parser.add_argument("--anchor-override", action="store_true",
+                        help="operator override for an anchor's untried lane class")
     mode.add_argument("--pause", metavar="REASON",
                       help="pause scheduled self-updates with an operator reason")
+    parser.add_argument("--for", dest="pause_for", default=f"{DEFAULT_PAUSE_SECONDS // 3600}h",
+                        metavar="DURATION",
+                        help="with --pause, how long to pause (default 6h, maximum 24h)")
     mode.add_argument("--resume", action="store_true",
                       help="resume scheduled self-updates")
     mode.add_argument("--peers", action="store_true",
@@ -7576,12 +7835,22 @@ def main(argv: list[str] | None = None) -> int:
             pass
         print("self-update: halt cleared; automatic attempts resume")
         return 0
+    if args.clear_refusal:
+        clear_fleet_refusal(cfg, args.clear_refusal)
+        print(f"self-update: fleet refusal cleared for {args.clear_refusal}")
+        return 0
     if args.pause is not None:
         reason = args.pause.strip()
         if not reason:
             parser.error("--pause requires a non-empty reason")
+        try:
+            pause_seconds = _pause_seconds(args.pause_for)
+        except ValueError as exc:
+            parser.error(f"--for {exc}")
+        paused_at = sys_.now()
         _write_json(cfg.state_dir / "scheduled-pause.json",
-                    {"at": _iso(sys_.now()), "reason": reason})
+                    {"at": _iso(paused_at), "paused_at": _iso(paused_at),
+                     "expires_at": _iso(paused_at + pause_seconds), "reason": reason})
         record_pause_control(cfg.state_dir, "pause", reason)
         try:
             import lead_relay
@@ -7589,7 +7858,7 @@ def main(argv: list[str] | None = None) -> int:
                             "operator_pause", f"Self-update paused by operator: {reason}")
         except Exception:
             pass
-        print(f"self-update: scheduled attempts paused: {reason}")
+        print(f"self-update: scheduled attempts paused until {_iso(paused_at + pause_seconds)}: {reason}")
         return 0
     if args.resume:
         (cfg.state_dir / "scheduled-pause.json").unlink(missing_ok=True)
@@ -7645,7 +7914,7 @@ def main(argv: list[str] | None = None) -> int:
     target_ref = args.target or "origin/main"
     return plan_or_apply(cfg, sys_, apply=args.apply, target_ref=target_ref,
                          explicit=args.target is not None, scheduled=args.scheduled,
-                         reinstall=args.reinstall_current)
+                         reinstall=args.reinstall_current, anchor_override=args.anchor_override)
 
 
 if __name__ == "__main__":

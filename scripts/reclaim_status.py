@@ -91,6 +91,8 @@ def status(state_dir: pathlib.Path | None = None, *, now: float | None = None,
         pulp_reapers_enabled=bool(pulp.get("enabled")),
         pulp_reclaimed_bytes=pulp.get("reclaimed_bytes", 0),
         pulp_error=pulp.get("error"),
+        pulp_consecutive_failures=pulp.get("consecutive_failures", 0),
+        pulp_last_error=pulp.get("last_error") or pulp.get("error"),
         vitals_refresh=(pulp.get("host_vitals_sensor") or {})
         if isinstance(pulp.get("host_vitals_sensor"), dict) else {},
         fail_below_gb=receipt.get("fail_below_gb"),
@@ -125,8 +127,14 @@ def describe(value: dict[str, Any]) -> str:
     if state == "unreadable":
         return f"reclaim: receipt UNREADABLE ({value.get('error')})"
     hours = value["age_seconds"] / 3600
-    pulp = (f", pulp reapers {value['pulp_reclaimed_bytes'] / GIB:.1f} GiB"
-            if value.get("pulp_reapers_enabled") else ", pulp reapers off")
+    if value.get("pulp_reapers_enabled") and value.get("pulp_consecutive_failures", 0):
+        error = value.get("pulp_last_error") or "unknown error"
+        pulp = (f", pulp reapers: FAILING ({value['pulp_consecutive_failures']} passes, "
+                f"last error: {error})")
+    elif value.get("pulp_reapers_enabled"):
+        pulp = f", pulp reapers {value['pulp_reclaimed_bytes'] / GIB:.1f} GiB"
+    else:
+        pulp = ", pulp reapers off"
     warnings = degraded(value)
     body = (f"last pass {hours:.1f}h ago, exit {value.get('exit_code')}, "
             f"reclaimed {(value.get('reclaimed_bytes') or 0) / GIB:.1f} GiB{pulp}")
@@ -170,7 +178,11 @@ def degraded(value: dict[str, Any]) -> list[str]:
     """
     out = []
     error = value.get("pulp_error")
-    if value.get("pulp_reapers_enabled") and error:
+    failures = value.get("pulp_consecutive_failures", 0)
+    if value.get("pulp_reapers_enabled") and failures:
+        out.append(f"pulp reapers: FAILING ({failures} passes, last error: "
+                   f"{value.get('pulp_last_error') or error or 'unknown error'})")
+    elif value.get("pulp_reapers_enabled") and error:
         if "worktrees_root" in str(error) and "is not a directory" in str(error):
             out.append(f"pulp reapers: NOT RUNNING (worktrees_root missing: {error})")
         else:

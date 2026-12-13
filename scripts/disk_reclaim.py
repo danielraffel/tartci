@@ -1078,6 +1078,8 @@ def pass_summary(receipt: dict[str, Any], code: int | None) -> dict[str, Any]:
             "enabled": bool(pulp.get("enabled")),
             "reason": pulp.get("reason"),
             "error": pulp.get("error"),
+            "consecutive_failures": pulp.get("consecutive_failures", 0),
+            "last_error": pulp.get("last_error"),
             "pressure": pulp.get("pressure"),
             "scripts": pulp.get("scripts"),
             "host_vitals_sensor": pulp.get("host_vitals_sensor"),
@@ -1239,6 +1241,19 @@ def record_pass(args: argparse.Namespace, receipt: dict[str, Any],
     a failed one, and the missing receipt is itself what status reports.
     """
     stream = sys.stderr if stream is None else stream
+    pulp = receipt.get("pulp_reapers")
+    if isinstance(pulp, dict) and pulp.get("enabled"):
+        failed = bool(pulp.get("error")) or not pulp.get("runs")
+        previous = 0
+        try:
+            previous_receipt = json.loads((state_dir(args) / RECEIPT_NAME).read_text())
+            previous_pulp = previous_receipt.get("pulp_reapers") or {}
+            previous = int(previous_pulp.get("consecutive_failures", 0))
+        except (OSError, ValueError, TypeError):
+            pass
+        pulp["consecutive_failures"] = previous + 1 if failed else 0
+        pulp["last_error"] = (pulp.get("error") or pulp.get("reason")
+                               or "reapers did not run") if failed else None
     summary = pass_summary(receipt, code)
     event = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(summary["finished_ts"])),

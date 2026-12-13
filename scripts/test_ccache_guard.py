@@ -482,7 +482,7 @@ class RunnerWiringTests(unittest.TestCase):
         proc = subprocess.run([str(ROOT / "tartci"), "ccache", "nope"],
                               capture_output=True, text=True)
         self.assertEqual(proc.returncode, 2)
-        self.assertIn("tartci ccache <scan|quarantine|reset>", proc.stdout)
+        self.assertIn("tartci ccache <scan|quarantine|reset|seed>", proc.stdout)
 
 
 def _real_tools() -> tuple[str | None, str | None]:
