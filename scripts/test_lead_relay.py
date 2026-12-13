@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
+import time
 import unittest
 import sys
 from pathlib import Path
@@ -22,6 +24,64 @@ class LeadRelayTests(unittest.TestCase):
     def send(self, argv, text):
         self.calls.append((list(argv), text))
         return 0, "sent"
+
+    def race(self, workers: int, target) -> list:
+        gate = threading.Barrier(workers)
+        results: list = []
+
+        def run() -> None:
+            gate.wait()
+            results.append(target())
+
+        threads = [threading.Thread(target=run) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        return results
+
+    def slow_send(self, argv, text):
+        time.sleep(0.2)  # long enough that every racer has read the receipt first
+        return self.send(argv, text)
+
+    def test_concurrent_pages_send_once(self) -> None:
+        env = {"TARTCI_LEAD_RELAY_COMMAND": "/usr/local/bin/lead-relay"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            results = self.race(6, lambda: lead_relay.page(
+                self.state, "m5", "store_stall", "halt", now=100, send=self.slow_send))
+        self.assertEqual(len(results), 6)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(sum(bool(r["sent"]) for r in results), 1)
+        self.assertEqual({r.get("skipped") for r in results if not r["sent"]}, {"daily limit"})
+
+    def test_concurrent_pages_after_an_expired_receipt_send_once(self) -> None:
+        env = {"TARTCI_LEAD_RELAY_COMMAND": "/usr/local/bin/lead-relay"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            lead_relay.page(self.state, "m5", "store_stall", "old", now=100, send=self.send)
+            self.calls.clear()
+            later = 100 + lead_relay.REPEAT_SECONDS + 1
+            self.race(6, lambda: lead_relay.page(
+                self.state, "m5", "store_stall", "again", now=later, send=self.slow_send))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_concurrent_clears_send_once(self) -> None:
+        env = {"TARTCI_LEAD_RELAY_COMMAND": "/usr/local/bin/lead-relay"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            lead_relay.page(self.state, "m5", "store_stall", "halt", now=100, send=self.send)
+            self.calls.clear()
+            self.race(6, lambda: lead_relay.clear(
+                self.state, "m5", "store_stall", "cleared", send=self.slow_send))
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(self.state.exists())
+
+    def test_distinct_hosts_do_not_block_each_other(self) -> None:
+        # Control: the lock is per receipt, so independent receipts both send.
+        env = {"TARTCI_LEAD_RELAY_COMMAND": "/usr/local/bin/lead-relay"}
+        other = Path(self.tmp.name) / "other.json"
+        with mock.patch.dict(os.environ, env, clear=True):
+            lead_relay.page(self.state, "m5", "store_stall", "a", now=100, send=self.send)
+            lead_relay.page(other, "m1", "store_stall", "b", now=100, send=self.send)
+        self.assertEqual(len(self.calls), 2)
 
     def test_default_off(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):

@@ -2,6 +2,9 @@
 """Send human-required tartci alarms to the host's configured lead relay."""
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import json
 import os
 import shlex
 import subprocess
@@ -24,11 +27,33 @@ def command() -> list[str] | None:
     return parts or None
 
 
+@contextlib.contextmanager
+def _locked(state: Path):
+    """Serialize every page/clear transition of one receipt across processes."""
+    state.parent.mkdir(parents=True, exist_ok=True)
+    with open(state.with_name(state.name + ".lock"), "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _write(state: Path, receipt: dict) -> None:
+    tmp = state.with_name(state.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(receipt) + "\n")
+    os.replace(tmp, state)
+
+
 def page(state: Path, host: str, alarm_class: str, text: str, *, now: float | None = None,
          send: Callable[[Sequence[str], str], tuple[int, str]] | None = None) -> dict:
     """Page once per host/class, then at most once every 24 hours while open."""
-    import json
+    with _locked(state):
+        return _page_locked(state, host, alarm_class, text, now=now, send=send)
 
+
+def _page_locked(state: Path, host: str, alarm_class: str, text: str, *, now: float | None,
+                 send: Callable[[Sequence[str], str], tuple[int, str]] | None) -> dict:
     now = time.time() if now is None else now
     key = f"{host}:{alarm_class}"
     try:
@@ -50,21 +75,23 @@ def page(state: Path, host: str, alarm_class: str, text: str, *, now: float | No
     receipt = {"key": key, "failed_at": now, "text": text[:500]}
     if saved.get("key") == key and isinstance(saved.get("sent_at"), (int, float)):
         receipt["sent_at"] = saved["sent_at"]
-    tmp = state.with_name(state.name + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(receipt) + "\n")
-    os.replace(tmp, state)
+    _write(state, receipt)
     rc, detail = runner(argv, text)
     if rc != 0:
         return {"sent": False, "skipped": "send failed", "detail": detail[:200]}
-    state.write_text(json.dumps({"key": key, "sent_at": now, "text": text[:500]}) + "\n")
+    _write(state, {"key": key, "sent_at": now, "text": text[:500]})
     return {"sent": True, "detail": detail[:200]}
 
 
 def clear(state: Path, host: str, alarm_class: str, text: str, *,
           send: Callable[[Sequence[str], str], tuple[int, str]] | None = None) -> dict:
     """Tell the lead that an open alarm cleared and remove its relay receipt."""
-    import json
+    with _locked(state):
+        return _clear_locked(state, host, alarm_class, text, send=send)
 
+
+def _clear_locked(state: Path, host: str, alarm_class: str, text: str, *,
+                  send: Callable[[Sequence[str], str], tuple[int, str]] | None) -> dict:
     try:
         saved = json.loads(state.read_text())
     except (OSError, ValueError):
