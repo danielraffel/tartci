@@ -292,6 +292,103 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
             "```\n", script)
         self.assertEqual(["unknown tartci flag '--child-only' for 'pos'"] * 3, self.messages(root))
 
+    def test_short_options_are_validated(self) -> None:
+        script = (
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('-v', '--verbose', action='store_true')\n"
+            "p.add_argument('-q', action='store_true')\n"
+            "p.add_argument('-n', '--num')\n"
+            "sub = p.add_subparsers()\n"
+            "g = sub.add_parser('good')\n"
+            "g.add_argument('-c', '--child')\n"
+        )
+        root = self.pos_fixture(
+            "```sh\n"
+            "tartci pos -x\n"
+            "tartci pos -v -q -h\n"  # controls: known, boolean, help
+            "tartci pos -vq\n"  # control: a cluster of known booleans
+            "tartci pos -vx\n"  # a bad member of a cluster
+            "tartci pos -n5\n"  # control: an attached value
+            "tartci pos -n 5 good -c\n"  # control: value consumed, child option after the subcommand
+            "tartci pos -c good\n"  # a child option before its subcommand
+            "tartci pos good -x\n"
+            "tartci pos good -v\n"  # a parent option after the subcommand
+            "tartci doctor -z\n"  # a shell-dispatched command
+            "tartci doctor -h\n"
+            "```\n", script)
+        self.assertEqual(
+            ["unknown tartci flag '-x' for 'pos'",
+             "unknown tartci flag '-x' for 'pos'",
+             "unknown tartci flag '-c' for 'pos'",
+             "unknown tartci flag '-x' for 'pos'",
+             "unknown tartci flag '-v' for 'pos'",
+             "unknown tartci flag '-z' for 'doctor'"], self.messages(root))
+
+    def test_add_subparsers_without_a_discoverable_parser_fails_closed(self) -> None:
+        for script in ("sub = p.add_subparsers()\n",
+                       "sub = p.add_subparsers()\nsub.add_parser(make())\n",
+                       "def build(s):\n    s.add_parser('hidden')\nsub = p.add_subparsers()\nbuild(sub)\n"):
+            with self.subTest(script=script):
+                root = self.pos_fixture("```sh\ntartci pos bogus\n```\n",
+                                        "p = argparse.ArgumentParser()\n" + script)
+                messages = self.messages(root)
+                self.assertEqual(1, len(messages), messages)
+                self.assertIn("cannot validate subcommand 'bogus'", messages[0])
+
+    def test_non_string_choices_do_not_leave_the_command_unchecked(self) -> None:
+        for choices in ("[1]", "['a', 2]", "(None,)"):
+            with self.subTest(choices=choices):
+                root = self.pos_fixture(
+                    "```sh\ntartci pos bogus\n```\n",
+                    f"p = argparse.ArgumentParser()\np.add_argument('action', choices={choices})\n")
+                self.assertIn("cannot validate subcommand 'bogus'", self.messages(root)[0])
+        # Control: all-string choices are a static word list.
+        root = self.pos_fixture(
+            "```sh\ntartci pos good\ntartci pos bogus\n```\n",
+            "p = argparse.ArgumentParser()\np.add_argument('action', choices=['good'])\n")
+        self.assertEqual(["unknown tartci subcommand 'bogus' for 'pos'"], self.messages(root))
+
+    def test_unrelated_loops_do_not_register_subcommands(self) -> None:
+        script = (
+            "p = argparse.ArgumentParser()\n"
+            "sub = p.add_subparsers()\n"
+            "sub.add_parser('good')\n"
+            "for label in ('evil', 'worse'):\n    print(label)\n"
+            "for label in ('good-loop',):\n    other.add_parser(label)\n"
+        )
+        root = self.pos_fixture("```sh\ntartci pos good\ntartci pos evil\ntartci pos good-loop\n```\n", script)
+        self.assertEqual(["unknown tartci subcommand 'evil' for 'pos'",
+                          "unknown tartci subcommand 'good-loop' for 'pos'"], self.messages(root))
+
+    def test_nested_parsers_keep_their_hierarchy(self) -> None:
+        script = (
+            "p = argparse.ArgumentParser()\n"
+            "sub = p.add_subparsers()\n"
+            "grp = sub.add_parser('grp')\n"
+            "grp.add_argument('--grp-only')\n"
+            "inner = grp.add_subparsers()\n"
+            "leaf = inner.add_parser('leaf')\n"
+            "leaf.add_argument('--leaf-only')\n"
+        )
+        root = self.pos_fixture(
+            "```sh\n"
+            "tartci pos grp leaf --leaf-only\n"  # control
+            "tartci pos grp --grp-only leaf\n"  # control
+            "tartci pos leaf\n"  # a grandchild named at the root
+            "tartci pos grp bogus\n"  # an invalid child positional
+            "tartci pos grp --leaf-only\n"  # a grandchild option before its subcommand
+            "tartci pos grp leaf --grp-only\n"  # a child option after its subcommand
+            "```\n", script)
+        self.assertEqual(["unknown tartci subcommand 'leaf' for 'pos'",
+                          "unknown tartci subcommand 'bogus' for 'pos'",
+                          "unknown tartci flag '--leaf-only' for 'pos'",
+                          "unknown tartci flag '--grp-only' for 'pos'"], self.messages(root))
+
+    def test_a_parser_script_that_does_not_parse_fails_closed(self) -> None:
+        root = self.pos_fixture("```sh\ntartci pos bogus\n```\n",
+                                "p = argparse.ArgumentParser(\np.add_argument('action', choices=['good'])\n")
+        self.assertIn("cannot validate subcommand 'bogus'", self.messages(root)[0])
+
     def test_nested_subcommand_flags_belong_to_that_subcommand(self) -> None:
         root = self.fixture(
             "```sh\n"
@@ -322,6 +419,7 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
             [
                 "unknown tartci flag '--child-only' for 'pos'",
                 "unknown tartci flag '--child-only' for 'pos'",
+                "unknown tartci flag '--parent-opt' for 'pos'",  # a parent option after the subcommand
                 "unknown tartci flag '--child-only' for 'pos'",
             ],
             [m.split(": ", 1)[1] for m in messages],

@@ -16,7 +16,7 @@ import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 
 EXECUTABLE_FENCES = {"bash", "console", "sh", "shell", "shellsession", "zsh"}
@@ -38,6 +38,7 @@ class Finding:
 
 _ARM = r"^\s{2}(-{0,2}[A-Za-z][A-Za-z0-9-]*(?:\|-{0,2}[A-Za-z][A-Za-z0-9-]*)*)\)\s(?P<rest>[^\n]*)"
 _FLAG = r"(?<![A-Za-z0-9_])--[a-z][a-z0-9-]*"
+_SHORT = r"(?<![A-Za-z0-9_-])-[A-Za-z](?![A-Za-z0-9_-])"
 _SCRIPT_REF = r"(?:scripts|providers)/[A-Za-z0-9_./-]+\.(?:py|sh)"
 
 
@@ -118,216 +119,243 @@ def _loop_values(loops: list[ast.For], name: str) -> list[str] | None:
     return None
 
 
-def _argparse_subcommands(script: str) -> set[str]:
-    """Subcommands an owned Python script registers with argparse.
+_NO_VALUE_ACTIONS = {"store_true", "store_false", "store_const", "append_const", "count", "help", "version"}
+_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
-    Only `add_parser(name)` and the `choices` of a *positional* `add_argument`
-    count.  An option's `choices` constrain that option's value, never the
-    command word, so they must not whitelist a positional.
+
+class _Node:
+    """One argparse parser: its options, its subcommands and its positional words.
+
+    `children` are subcommand parsers keyed by name; `words` are positional
+    `choices` that name a command word without a parser of their own.
+    `dynamic` means subcommands or positional choices exist that cannot be
+    listed statically, so any positional word is unverifiable.
     """
-    values: set[str] = set()
-    try:
-        tree = ast.parse(script)
-    except SyntaxError:
-        return values
-    name_re = re.compile(r"[a-z][a-z0-9-]*")
-    enclosing = _enclosing_loops(tree)
-    for call in ast.walk(tree):
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
-            continue
-        strings = [
-            arg.value for arg in call.args
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
-        ]
-        if call.func.attr == "add_parser" and strings and name_re.fullmatch(strings[0]):
-            values.add(strings[0])
-        elif call.func.attr == "add_parser" and call.args and isinstance(call.args[0], ast.Name):
-            values.update(v for v in _loop_values(enclosing.get(id(call), []), call.args[0].id) or []
-                          if name_re.fullmatch(v))
-        elif call.func.attr == "add_argument" and strings and not any(s.startswith("-") for s in strings):
-            for keyword in call.keywords:
-                if keyword.arg == "choices":
-                    values.update(v for v in _string_values(keyword.value) if name_re.fullmatch(v))
-    if "add_parser(" in script:
-        for line in re.findall(r"^\s*for\b[^\n]* in \(.*$", script, re.M):
-            values.update(re.findall(r"[\"']([a-z][a-z0-9-]*)[\"']", line))
+
+    def __init__(self) -> None:
+        self.options: dict[str, set[str]] = {}
+        self.children: dict[str, "_Node"] = {}
+        self.words: set[str] = set()
+        self.subparsers = False
+        self.dynamic = False
+        self.unresolved: dict[str, set[str]] = {}  # options of a parser nobody could identify
+
+    def merge(self, other: "_Node") -> None:
+        for flag, kinds in other.options.items():
+            self.options.setdefault(flag, set()).update(kinds)
+        for flag, kinds in other.unresolved.items():
+            self.unresolved.setdefault(flag, set()).update(kinds)
+        for name, child in other.children.items():
+            self.children.setdefault(name, _Node()).merge(child)
+        self.words |= other.words
+        self.subparsers |= other.subparsers
+        self.dynamic |= other.dynamic
+
+
+class _Handle:
+    """The result of `add_subparsers()`: the parsers whose subcommands it creates."""
+
+    def __init__(self, nodes: list[_Node]) -> None:
+        self.nodes = nodes
+
+
+def _option_kind(call: ast.Call) -> str:
+    """How many tokens an option may take: none, one, or an open (or unknown) count."""
+    kind = "one"
+    for keyword in call.keywords:
+        value = keyword.value.value if isinstance(keyword.value, ast.Constant) else _UNRESOLVED
+        if keyword.arg == "action":
+            kind = "none" if value in _NO_VALUE_ACTIONS else ("one" if value in ("store", "append") else "multi")
+        if keyword.arg == "nargs":
+            if value == 0:
+                kind = "none"
+            elif value != 1:
+                kind = "multi"  # '+', '*', '?', REMAINDER, N > 1 or a non-literal
+    return kind
+
+
+def _static_choices(node: ast.AST) -> list[str] | None:
+    """The string choices of a literal list, or None when any member is not a string."""
+    if not isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return None
+    values = []
+    for item in node.elts:
+        if not (isinstance(item, ast.Constant) and isinstance(item.value, str)):
+            return None
+        values.append(item.value)
     return values
 
 
-_ROOT = "<root>"
 _UNRESOLVED = "<unresolved>"
-_ANY_SUBCOMMAND = "*"
-_NO_VALUE_ACTIONS = {"store_true", "store_false", "store_const", "append_const", "count", "help", "version"}
 
 
-def _argparse_calls(script: str):
-    """Statements of an argparse script, in source order, as (kind, node) pairs."""
+def _parse_argparse(script: str) -> _Node:
+    """Model the argparse parsers a Python script builds, in source order.
+
+    Each `add_argument` and `add_parser` is resolved against the parser bound
+    to its receiver at that point, so a reused variable, a loop over literal
+    names, a group and a chained call keep their own owner and the hierarchy
+    of nested subparsers is preserved.  Anything that cannot be resolved
+    statically is recorded as such (`dynamic`, `unresolved`), never guessed:
+    a script that does not parse is dynamic.
+    """
+    root = _Node()
     try:
         tree = ast.parse(script)
     except SyntaxError:
-        return None, {}
+        root.dynamic = True
+        return root
     loops = _enclosing_loops(tree)
-    events = []
+    events: list[tuple[int, int, str, ast.AST]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             events.append((node.lineno, node.col_offset, "assign", node))
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
               and node.func.attr == "add_argument"):
             events.append((node.lineno, node.col_offset, "arg", node))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr in ("add_parser", "add_subparsers")):
+            events.append((node.lineno, node.col_offset, "call", node))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             events.append((node.lineno, node.col_offset, "def", node))
             events.append((node.end_lineno or node.lineno, 10**6, "enddef", node))
     events.sort(key=lambda event: event[:3])
-    return events, loops
+    binding: dict[str, Any] = {}
+    unresolved_nodes: list[_Node] = [root]  # where an unidentified parser's facts are recorded
+    created_root = False
 
-
-def _argparse_flag_owners(script: str) -> tuple[dict[str, set[str]], set[str], set[str]]:
-    """Split an argparse script's `--flags` by the parser that registers them.
-
-    Returns (flags per `add_parser` subcommand, flags registered on the root
-    parser, flags whose parser could not be identified).  Each `add_argument`
-    is resolved against the parser variable bound at that point in the source,
-    so a reused variable, a loop over names and a group all keep their own
-    owner.  A flag a subcommand registers is valid only after that subcommand
-    is named, never on its parent or on a sibling; a flag whose owner cannot
-    be resolved is valid only after some subcommand, never before one.
-    """
-    owned: dict[str, set[str]] = {}
-    parent: set[str] = set()
-    unresolved: set[str] = set()
-    events, loops = _argparse_calls(script)
-    if events is None:
-        return owned, parent, unresolved
-    binding: dict[str, set[str]] = {}
-
-    def resolve(node: ast.AST) -> set[str]:
+    def resolve(node: ast.AST) -> Any:
+        """A list of parsers, a _Handle, or None when the owner cannot be identified."""
+        nonlocal created_root
         if isinstance(node, ast.Name):
-            return set(binding.get(node.id, {_UNRESOLVED}))
-        if isinstance(node, ast.Call):
-            func = node.func
-            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-            if name == "ArgumentParser":
-                return {_ROOT}
-            if name in ("add_argument_group", "add_mutually_exclusive_group") and isinstance(func, ast.Attribute):
-                return resolve(func.value)
-            if name == "add_parser" and node.args:
-                arg = node.args[0]
-                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    return {arg.value}
-                if isinstance(arg, ast.Name):
-                    values = _loop_values(loops.get(id(node), []), arg.id)
-                    if values:
-                        return set(values)
-        return {_UNRESOLVED}
+            return binding.get(node.id)
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute | ast.Name)):
+            return None
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else func.id
+        if name == "ArgumentParser":
+            created_root = True
+            return [root]
+        receiver = resolve(func.value) if isinstance(func, ast.Attribute) else None
+        if name in ("add_argument_group", "add_mutually_exclusive_group"):
+            return receiver
+        if name == "add_subparsers":
+            if not isinstance(receiver, list):
+                return None
+            for parser in receiver:
+                parser.subparsers = True
+            return _Handle(receiver)
+        if name == "add_parser" and isinstance(receiver, _Handle):
+            names = _parser_names(node, loops)
+            if names is None:
+                for parser in receiver.nodes:
+                    parser.dynamic = True
+                return None
+            made = []
+            for parser in receiver.nodes:
+                for child_name in names:
+                    made.append(parser.children.setdefault(child_name, _Node()))
+            return made
+        return None
 
-    scopes: list[dict[str, set[str]]] = []
+    scopes: list[dict[str, Any]] = []
     for _line, _col, kind, node in events:
         if kind == "def":
-            # A parser handed in as a parameter has no visible owner.
             scopes.append(dict(binding))
             args = node.args
             for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
                 if arg is not None:
-                    binding[arg.arg] = {_UNRESOLVED}
-            continue
-        if kind == "enddef":
+                    binding[arg.arg] = None  # a parser passed in has no visible owner
+        elif kind == "enddef":
             binding = scopes.pop() if scopes else binding
-            continue
-        if kind == "assign":
+        elif kind == "assign":
             binding[node.targets[0].id] = resolve(node.value)
-            continue
-        flags = {
-            arg.value.split("=", 1)[0] for arg in node.args
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--")
-        }
-        for owner in resolve(node.func.value):
-            if owner == _ROOT:
-                parent.update(flags)
-            elif owner == _UNRESOLVED:
-                unresolved.update(flags)
+        elif kind == "call":
+            resolve(node)  # a bare `sub.add_parser(name)` still registers its parser
+        else:
+            owners = resolve(node.func.value)
+            _register(node, owners if isinstance(owners, list) else None, root)
+    # add_subparsers() whose parsers were never discovered statically.
+    pending = [root]
+    while pending:
+        parser = pending.pop()
+        if parser.subparsers and not parser.children and not parser.words:
+            parser.dynamic = True
+        pending.extend(parser.children.values())
+    if "add_parser" not in script:
+        # No subcommands exist, so an unidentified parser is the root.
+        for flag, kinds in root.unresolved.items():
+            root.options.setdefault(flag, set()).update(kinds)
+        root.unresolved = {}
+    return root
+
+
+def _parser_names(call: ast.Call, loops: dict[int, list[ast.For]]) -> list[str] | None:
+    """Names an `add_parser` call registers (with aliases), or None when not static."""
+    if not call.args:
+        return None
+    arg = call.args[0]
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        names = [arg.value]
+    elif isinstance(arg, ast.Name):
+        names = _loop_values(loops.get(id(call), []), arg.id)
+        if names is None:
+            return None
+    else:
+        return None
+    for keyword in call.keywords:
+        if keyword.arg == "aliases":
+            aliases = _static_choices(keyword.value)
+            if aliases is None:
+                return None
+            names = names + aliases
+    return [name for name in names if _NAME.fullmatch(name)] if all(_NAME.fullmatch(n) for n in names) else None
+
+
+def _register(call: ast.Call, owners: list[_Node] | None, root: _Node) -> None:
+    """Record one `add_argument` on the parsers that own it."""
+    strings = [arg.value for arg in call.args
+               if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
+    options = [value.split("=", 1)[0] for value in strings if value.startswith("-")]
+    positional = bool(call.args) and not options
+    if positional:
+        choices = next((kw.value for kw in call.keywords if kw.arg == "choices"), None)
+        if choices is None:
+            return
+        words = _static_choices(choices)
+        for parser in owners if owners is not None else [root]:
+            if words is None:
+                parser.dynamic = True
             else:
-                owned.setdefault(owner, set()).update(flags)
-    if "add_parser(" not in script:
-        # No subcommands exist, so every parser in the script is the root.
-        parent |= unresolved
-        unresolved = set()
-    return owned, parent, unresolved
+                parser.words.update(words)
+        return
+    kind = _option_kind(call)
+    for flag in options:
+        if owners is None:
+            root.unresolved.setdefault(flag, set()).add(kind)
+        else:
+            for parser in owners:
+                parser.options.setdefault(flag, set()).add(kind)
 
 
-def _argparse_arity(script: str) -> dict[str, set[str]]:
-    """Per `--flag`, how many tokens argparse lets it take: none, one, or an open count."""
-    arity: dict[str, set[str]] = {}
-    try:
-        tree = ast.parse(script)
-    except SyntaxError:
-        return arity
-    for call in ast.walk(tree):
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                and call.func.attr == "add_argument"):
-            continue
-        kind = "one"
-        for keyword in call.keywords:
-            value = keyword.value.value if isinstance(keyword.value, ast.Constant) else _UNRESOLVED
-            if keyword.arg == "action":
-                kind = "none" if value in _NO_VALUE_ACTIONS else ("one" if value in ("store", "append") else "multi")
-            if keyword.arg == "nargs":
-                if value == 0:
-                    kind = "none"
-                elif value != 1:
-                    kind = "multi"  # '+', '*', '?', REMAINDER, N > 1 or a non-literal
-        for arg in call.args:
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
-                arity.setdefault(arg.value.split("=", 1)[0], set()).add(kind)
-    return arity
-
-
-def _has_dynamic_subcommands(script: str) -> bool:
-    """True when a script creates subcommands or positional choices at run time."""
-    try:
-        tree = ast.parse(script)
-    except SyntaxError:
-        return "add_parser(" in script or "add_subparsers(" in script
-    enclosing = _enclosing_loops(tree)
-
-    def static_name(arg: ast.AST, call: ast.AST) -> bool:
-        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-            return True
-        return isinstance(arg, ast.Name) and _loop_values(enclosing.get(id(call), []), arg.id) is not None
-
-    for call in ast.walk(tree):
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)):
-            continue
-        if call.func.attr == "add_parser":
-            if call.args and static_name(call.args[0], call):
-                continue
-            return True
-        if call.func.attr == "add_argument" and not any(
-                isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("-")
-                for a in call.args):
-            for keyword in call.keywords:
-                if keyword.arg == "choices" and not (
-                        isinstance(keyword.value, (ast.List, ast.Tuple, ast.Set))
-                        and all(isinstance(i, ast.Constant) for i in keyword.value.elts)):
-                    return True
-    return False
+def _argparse_registered(node: _Node) -> set[str]:
+    flags = set(node.options) | set(node.unresolved)
+    for child in node.children.values():
+        flags |= _argparse_registered(child)
+    return flags
 
 
 class _Spec(NamedTuple):
-    flags: set[str]
-    nested: set[str]
-    sub_flags: dict[str, set[str]]
-    boolean: set[str]  # options known to take no value
-    valued: set[str]   # options known to take exactly one value
-    multi: set[str]    # options that may take several values
-    dynamic: bool      # subcommands are created at run time and cannot be listed
+    flags: set[str]    # options mentioned in the command's shell and script text
+    tree: _Node        # parsers of the command's Python scripts, plus shell subcommands
 
 
 def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
-    """Return, per dispatcher command, its own option spellings and subcommands.
+    """Return, per dispatcher command, its own option spellings and parser tree.
 
     A command owns its dispatcher arm, the shell function it calls (and the
     functions that one calls), and the scripts any of those reference.  Options
-    and nested subcommands from other commands are never visible to it.
+    and subcommands from other commands are never visible to it.
     """
     functions = _shell_functions(source)
     specs: dict[str, _Spec] = {}
@@ -337,7 +365,7 @@ def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
         seen_scripts: set[str] = set()
         pending = [arm]
         own_function = f"cmd_{name.replace('-', '_')}"
-        subcommands: set[str] = set()
+        shell_words: set[str] = set()
         queue = [own_function] + re.findall(r"\b(cmd_[a-z0-9_]+)\b", _forwarded(arm))
         while queue or pending:
             if pending:
@@ -362,40 +390,32 @@ def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
                     for value in case.group(1).split("|"):
                         value = value.strip().strip('"')
                         if re.fullmatch(r"[a-z][a-z0-9-]*", value):
-                            subcommands.add(value)
+                            shell_words.add(value)
         flags: set[str] = set()
         script_bodies = {_read_script(root, ref) for ref in seen_scripts}
         for text in texts:
             if text not in script_bodies:
                 flags.update(re.findall(_FLAG, text))
-        sub_flags: dict[str, set[str]] = {}
-        arity: dict[str, set[str]] = {}
-        dynamic = False
-        for ref in seen_scripts:
+                flags.update(re.findall(_SHORT, text))
+        tree = _Node()
+        for ref in sorted(seen_scripts):
             script = _read_script(root, ref)
-            subcommands.update(_argparse_subcommands(script))
-            dynamic = dynamic or _has_dynamic_subcommands(script)
-            owned, parent_flags, unresolved = _argparse_flag_owners(script)
-            for sub, owned_flags in owned.items():
-                sub_flags.setdefault(sub, set()).update(owned_flags)
-            if unresolved:
-                sub_flags.setdefault(_ANY_SUBCOMMAND, set()).update(unresolved)
-            # A flag only a subcommand (or an unidentified parser) registers is not a parent option.
-            registered = set().union(*owned.values(), unresolved) if owned or unresolved else set()
-            flags.update(set(re.findall(_FLAG, script)) - (registered - parent_flags))
-            for flag, kinds in _argparse_arity(script).items():
-                arity.setdefault(flag, set()).update(kinds)
+            parsed = _parse_argparse(script) if ref.endswith(".py") else _Node()
+            registered = _argparse_registered(parsed)
+            flags.update((set(re.findall(_FLAG, script)) | set(re.findall(_SHORT, script))) - registered)
+            tree.merge(parsed)
         # Usage text the command itself carries: `tartci <name> <a|b>`.
         usage = r"\btartci\s+" + re.escape(name) + r"\s+<?([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)"
         for text in texts:
             for match in re.finditer(usage, text):
-                subcommands.update(match.group(1).split("|"))
-        specs[name] = _Spec(
-            flags, subcommands, sub_flags,
-            {flag for flag, kinds in arity.items() if kinds == {"none"}},
-            {flag for flag, kinds in arity.items() if kinds == {"one"}},
-            {flag for flag, kinds in arity.items() if "multi" in kinds},
-            dynamic)
+                shell_words.update(match.group(1).split("|"))
+        for word in shell_words:
+            if word not in tree.children:
+                # A subcommand only the shell names: the script behind it parses
+                # its options with the parser above, so they apply after it too.
+                opaque = tree.children[word] = _Node()
+                opaque.options = {flag: set(kinds) for flag, kinds in tree.options.items()}
+        specs[name] = _Spec(flags, tree)
     return specs
 
 
@@ -525,26 +545,46 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
 _GLOBAL_OPTIONS = frozenset({"-h", "--help", "-V", "--version"})
 
 
-def _positionals(own: list[str], spec: _Spec, *, strict: bool) -> list[tuple[int, str]]:
+_IMPLICIT = frozenset({"-h", "--help"})
+_NEGATIVE_NUMBER = re.compile(r"-\d+(?:\.\d+)?")
+
+
+def _kinds(node: _Node, flag: str) -> set[str] | None:
+    return node.options.get(flag) or node.unresolved.get(flag)
+
+
+def _positionals(tokens: list[str], node: _Node, *, strict: bool) -> list[tuple[int, str]]:
     """The non-option tokens of a command, as (index, token), skipping option values.
 
     An option written `--name=value` carries its value.  A known boolean option
     takes none and a known one-value option takes the next token.  An option
     whose arity is unknown, or that may take several values, is read two ways:
     leniently it takes one token, strictly it takes the next token (unknown) or
-    every following non-option token (several values).
+    every following non-option token (several values).  A short-option cluster
+    or an attached value (`-abc`, `-n5`) takes no further token.
     """
     found: list[tuple[int, str]] = []
     skip = 0
-    for index, token in enumerate(own):
-        if token.startswith("-") and token != "-":
+    for index, token in enumerate(tokens):
+        if token.startswith("-") and token != "-" and not _NEGATIVE_NUMBER.fullmatch(token):
             skip = 0
-            if "=" in token or token in spec.boolean:
+            if "=" in token or (not token.startswith("--") and len(token) > 2):
+                last = "-" + token[-1]
+                kinds = _kinds(node, last)
+                if "=" in token or kinds is None or kinds == {"none"}:
+                    continue
+                if kinds == {"one"}:
+                    skip = 1
+                elif strict:
+                    skip = len(tokens) if "multi" in kinds else 1
                 continue
-            if token in spec.valued:
+            kinds = _kinds(node, token)
+            if kinds == {"none"} or token in _IMPLICIT:
+                continue
+            if kinds == {"one"}:
                 skip = 1
-            elif token in spec.multi:
-                skip = len(own) if strict else 1
+            elif kinds is not None and "multi" in kinds:
+                skip = len(tokens) if strict else 1
             else:
                 skip = 1 if strict else 0
             continue
@@ -553,6 +593,35 @@ def _positionals(own: list[str], spec: _Spec, *, strict: bool) -> list[tuple[int
             continue
         found.append((index, token))
     return found
+
+
+def _bad_options(tokens: list[str], node: _Node, spec: _Spec, *, after_subcommand: bool,
+                 unresolved: dict[str, set[str]]) -> list[str]:
+    """Unknown long and short options among `tokens`, which belong to `node`."""
+    known = set(spec.flags) | set(node.options) | _IMPLICIT
+    if after_subcommand:
+        known |= set(unresolved)
+    bad: list[str] = []
+    for token in tokens:
+        if token == "--" or not token.startswith("-") or token == "-" or _NEGATIVE_NUMBER.fullmatch(token):
+            continue
+        if token.startswith("--"):
+            name = token.split("=", 1)[0]
+            if name not in known:
+                bad.append(name)
+            continue
+        # Short option: a cluster of flags, optionally ending in an attached value.
+        for position, char in enumerate(token[1:], 1):
+            flag = f"-{char}"
+            if flag not in known:
+                bad.append(flag)
+                break
+            kinds = _kinds(node, flag) or (unresolved.get(flag) if after_subcommand else None)
+            if kinds is not None and kinds != {"none"}:
+                break  # the rest of the token is this option's value
+            if kinds is None and position < len(token) - 1:
+                break  # arity unknown: the rest may be an attached value
+    return bad
 
 
 def _check_command(args: list[str], specs: dict[str, _Spec]) -> list[str]:
@@ -568,36 +637,39 @@ def _check_command(args: list[str], specs: dict[str, _Spec]) -> list[str]:
     if top not in specs:
         return [f"unknown tartci command {top!r}"]
     spec = specs[top]
-    flags, nested, sub_flags = spec.flags, spec.nested, spec.sub_flags
     errors: list[str] = []
     # Everything after `--` is passed through to another tool, not parsed here.
-    own = args[1:args.index("--")] if "--" in args[1:] else args[1:]
-    # A subcommand's own options are valid only once it is named, and it is
-    # named by a positional token: never by the value of an option.  Where an
-    # option's arity is unknown, the subcommand counts only when it is the same
-    # token whether or not that option takes a value.
-    lenient = _positionals(own, spec, strict=False)
-    strict = _positionals(own, spec, strict=True)
-    chosen_at = next(
-        (index for index, token in lenient if token in nested and (index, token) in strict), -1)
-    chosen = own[chosen_at] if chosen_at >= 0 else ""
-    allowed = flags
-    for index, token in enumerate(own):
-        if index == chosen_at:
-            allowed = flags | sub_flags.get(chosen, set()) | sub_flags.get(_ANY_SUBCOMMAND, set())
-        if token.startswith("--"):
-            name = token.split("=", 1)[0]
-            if name != "--" and name not in allowed:
-                errors.append(f"unknown tartci flag {name!r} for {top!r}")
-    if spec.dynamic and lenient:
-        errors.append(
-            f"cannot validate subcommand {lenient[0][1]!r} for {top!r}: its parser creates "
-            "subcommands or positional choices at run time")
-    elif nested:
+    tokens = args[1:args.index("--")] if "--" in args[1:] else args[1:]
+    node = spec.tree
+    unresolved = spec.tree.unresolved
+    depth = 0
+    while True:
+        # A subcommand is named by a positional token, never by an option's
+        # value; where an option's arity is unknown it counts only when it is
+        # the same token whether or not that option takes a value.
+        lenient = _positionals(tokens, node, strict=False)
+        strict = _positionals(tokens, node, strict=True)
+        words = node.words | set(node.children)
         first = lenient[0][1] if lenient else ""
-        if first and re.fullmatch(r"[A-Za-z][A-Za-z0-9_./:-]*", first) and first not in nested and not re.match(r"^[A-Z_][A-Z0-9_/-]*$", first):
+        chosen = next((i for i, t in lenient if t in node.children and (i, t) in strict), -1)
+        if chosen >= 0:
+            errors += [f"unknown tartci flag {flag!r} for {top!r}" for flag in _bad_options(
+                tokens[:chosen], node, spec, after_subcommand=depth > 0, unresolved=unresolved)]
+            node = node.children[tokens[chosen]]
+            tokens = tokens[chosen + 1:]
+            depth += 1
+            continue
+        errors += [f"unknown tartci flag {flag!r} for {top!r}" for flag in _bad_options(
+            tokens, node, spec, after_subcommand=depth > 0 or first in words,
+            unresolved=unresolved)]
+        if node.dynamic and first:
+            errors.append(
+                f"cannot validate subcommand {first!r} for {top!r}: its parser creates "
+                "subcommands or positional choices at run time")
+        elif words and first and first not in words and re.fullmatch(r"[A-Za-z][A-Za-z0-9_./:-]*", first) \
+                and not re.match(r"^[A-Z_][A-Z0-9_/-]*$", first):
             errors.append(f"unknown tartci subcommand {first!r} for {top!r}")
-    return errors
+        return errors
 
 
 def _path_candidates(text: str):
