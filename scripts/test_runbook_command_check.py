@@ -88,6 +88,7 @@ tartci doctor --only-up
 tartci doctor warm
 tartci one --one-only
 tartci one --only-up
+tartci one --one-only -- --passthrough
 tartci setup --doc-only
 tartci one --leaky-top-level
 tartci one warm

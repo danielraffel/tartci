@@ -205,13 +205,15 @@ def _check_command(args: list[str], specs: dict[str, tuple[set[str], set[str]]])
         return [f"unknown tartci command {top!r}"]
     flags, nested = specs[top]
     errors: list[str] = []
-    for token in args[1:]:
+    # Everything after `--` is passed through to another tool, not parsed here.
+    own = args[1:args.index("--")] if "--" in args[1:] else args[1:]
+    for token in own:
         if token.startswith("--"):
             name = token.split("=", 1)[0]
             if name != "--" and name not in flags:
                 errors.append(f"unknown tartci flag {name!r} for {top!r}")
     if nested:
-        first = next((token for token in args[1:] if not token.startswith("-")), "")
+        first = next((token for token in own if not token.startswith("-")), "")
         if first and re.fullmatch(r"[A-Za-z][A-Za-z0-9_./:-]*", first) and first not in nested and not re.match(r"^[A-Z_][A-Z0-9_/-]*$", first):
             errors.append(f"unknown tartci subcommand {first!r} for {top!r}")
     return errors
