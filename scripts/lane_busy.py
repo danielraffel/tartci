@@ -67,6 +67,9 @@ import time
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import heartbeat_phases  # noqa: E402 - the Linux lane's phase vocabulary
+
 BUSY = "busy"
 IDLE = "idle"
 ABSENT = "absent"
@@ -299,6 +302,14 @@ def heartbeat_state(env: dict, pids: "set[int]", now: float) -> "tuple[str, str]
         return BUSY, f"supervisor heartbeat phase {phase} ({int(age)}s ago, vm {value.get('vm') or '-'})"
     if phase in IDLE_PHASES:
         return IDLE, f"supervisor heartbeat phase {phase}"
+    # The isolated Linux lane writes its own phases (providers/tart-linux),
+    # classified in heartbeat_phases. Without this, its `pool-off` heartbeat,
+    # written once a drain parks it, made every later `pool off` refuse.
+    linux = heartbeat_phases.classify(phase)
+    if linux in (heartbeat_phases.IDLE, heartbeat_phases.TERMINAL):
+        return IDLE, f"supervisor heartbeat phase {phase}"
+    if linux == heartbeat_phases.BUSY:
+        return BUSY, f"supervisor heartbeat phase {phase} ({int(age)}s ago)"
     return UNKNOWN, f"unrecognised heartbeat phase {phase!r}"
 
 
