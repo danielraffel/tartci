@@ -1978,7 +1978,21 @@ def store_stall_pass(now: float | None = None, **kwargs) -> str | None:
     probe is still hanging gets no new one. Never raises."""
     try:
         import store_stall  # noqa: PLC0415 - sibling module
-        return store_stall.watchdog_pass(now=now, **kwargs)
+        line = store_stall.watchdog_pass(now=now, **kwargs)
+        try:
+            import lead_relay
+            home = Path(os.environ.get("TARTCI_HOME", os.path.expanduser("~/.tartci")))
+            value = store_stall.cached(home)
+            host = os.environ.get("TARTCI_HOST_ID") or os.uname().nodename.split(".")[0]
+            relay_state = home / "state" / "store-stall-lead-relay.json"
+            if value.get("state") == "stalled":
+                lead_relay.page(relay_state, host, "store_write_stall", value.get("detail", ""), now=now)
+            elif value.get("state") == "ok":
+                lead_relay.clear(relay_state, host, "store_write_stall",
+                                  f"Store/write stall cleared on {host}.")
+        except Exception:
+            pass
+        return line
     except Exception as exc:  # noqa: BLE001 - the heal pass must go on
         return (f"{_iso(utcnow())} launchd-watchdog: WARN store-stall check FAILED "
                 f"({type(exc).__name__}: {exc}); a stalled store would not be reported")
