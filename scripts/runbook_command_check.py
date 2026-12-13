@@ -229,7 +229,7 @@ def _parse_argparse(script: str) -> _Node:
         nonlocal created_root
         if isinstance(node, ast.Name):
             return binding.get(node.id)
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute | ast.Name)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, (ast.Attribute, ast.Name))):
             return None
         func = node.func
         name = func.attr if isinstance(func, ast.Attribute) else func.id
@@ -241,6 +241,11 @@ def _parse_argparse(script: str) -> _Node:
             return receiver
         if name == "add_subparsers":
             if not isinstance(receiver, list):
+                # A helper can receive a parser that is not visible to this
+                # source-order model.  Do not let its unknown subcommands
+                # become an empty, permissive parser.
+                root.subparsers = True
+                root.dynamic = True
                 return None
             for parser in receiver:
                 parser.subparsers = True
@@ -400,7 +405,14 @@ def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
         tree = _Node()
         for ref in sorted(seen_scripts):
             script = _read_script(root, ref)
-            parsed = _parse_argparse(script) if ref.endswith(".py") else _Node()
+            if not (root / ref).is_file():
+                # A missing parser script is not an empty parser.  Its
+                # command surface is unknown, so positional words must fail
+                # closed instead of being accepted as documented commands.
+                parsed = _Node()
+                parsed.dynamic = True
+            else:
+                parsed = _parse_argparse(script) if ref.endswith(".py") else _Node()
             registered = _argparse_registered(parsed)
             flags.update((set(re.findall(_FLAG, script)) | set(re.findall(_SHORT, script))) - registered)
             tree.merge(parsed)

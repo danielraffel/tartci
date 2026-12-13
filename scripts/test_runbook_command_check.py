@@ -335,6 +335,17 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
                 self.assertEqual(1, len(messages), messages)
                 self.assertIn("cannot validate subcommand 'bogus'", messages[0])
 
+    def test_add_subparsers_on_an_unresolved_receiver_fails_closed(self) -> None:
+        root = self.pos_fixture(
+            "```sh\ntartci pos bogus\n```\n",
+            "def build(parser):\n"
+            "    parser.add_subparsers()\n"
+            "p = argparse.ArgumentParser()\n",
+        )
+        messages = self.messages(root)
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("cannot validate subcommand 'bogus'", messages[0])
+
     def test_non_string_choices_do_not_leave_the_command_unchecked(self) -> None:
         for choices in ("[1]", "['a', 2]", "(None,)"):
             with self.subTest(choices=choices):
@@ -388,6 +399,22 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
         root = self.pos_fixture("```sh\ntartci pos bogus\n```\n",
                                 "p = argparse.ArgumentParser(\np.add_argument('action', choices=['good'])\n")
         self.assertIn("cannot validate subcommand 'bogus'", self.messages(root)[0])
+
+    def test_missing_parser_script_fails_closed(self) -> None:
+        root = self.fixture("```sh\ntartci pos bogus\n```\n")
+        (root / "tartci").write_text(
+            DISPATCHER.replace(
+                "  *) exit 2",
+                "  pos) shift; python3 \"$HERE/scripts/missing.py\" \"$@\" ;;\n  *) exit 2",
+            )
+        )
+        messages = self.messages(root)
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("cannot validate subcommand 'bogus'", messages[0])
+
+    def test_parser_scanner_uses_python_39_compatible_ast_types(self) -> None:
+        root = self.pos_fixture("```sh\ntartci pos\n```\n", "p = argparse.ArgumentParser()\n")
+        self.assertEqual([], self.messages(root))
 
     def test_nested_subcommand_flags_belong_to_that_subcommand(self) -> None:
         root = self.fixture(
