@@ -72,7 +72,7 @@ class WaiterTestCase(unittest.TestCase):
 
     def agent_build(self, lease_id: str = "agent-build", cores: int = 6) -> tuple[int, dict]:
         return self.cli("acquire", "--id", lease_id, "--cores", str(cores),
-                        "--priority", "40", "--kind", "pulp-governed-build",
+                        "--priority", "build", "--kind", "pulp-governed-build",
                         "--pid", str(os.getpid()))
 
     def vm(self, lease_id: str, priority: str, cores: int = 6, waiter: str = "",

@@ -1502,7 +1502,7 @@ def blocking_waiter(
     queue head (`fair_share_hold`: merge-group or short-job demand) skips the
     fair-share check; priority ranking is unchanged.
     """
-    if fair_share.enabled(cfg) and not fair_share_hold:
+    if fair_share.enabled(cfg) and not fair_share_hold and is_vm_kind(kind):
         blocker = fair_share_blocker(
             cfg, waiters, before, after, repo=repo, since=since,
             self_waiter_id=self_waiter_id, vm_slot_cap=vm_slot_cap,

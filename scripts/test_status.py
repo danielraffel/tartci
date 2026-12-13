@@ -265,11 +265,12 @@ class StatusOutputTests(unittest.TestCase):
             status.pool_disk_attribution(disk, root, runner=fake_du, cache=cache, now=900.0)
             self.assertEqual(len(calls), 2)
 
-    def _quiet_main(self, argv):
+    def _quiet_main(self, argv, lease_data=None):
         buffer = io.StringIO()
         with mock.patch.object(status, "tart_vms", return_value={}), \
                 mock.patch.object(status, "qemu_processes", return_value=[]), \
-                mock.patch.object(status, "lease_status", return_value={}), \
+                mock.patch.object(status, "lease_status",
+                                  return_value=lease_data or {}), \
                 mock.patch.object(status, "profile_names", return_value=[]), \
                 redirect_stdout(buffer):
             code = status.main(argv)
@@ -288,6 +289,17 @@ class StatusOutputTests(unittest.TestCase):
         self.assertEqual(sorted(data["janitors"]), ["reap", "reclaim"])
         self.assertEqual(data["disk"]["roots"],
                          [str(pathlib.Path(tmp).resolve())])
+
+    def test_long_ci_runner_wait_prints_its_message(self):
+        message = "fleet-handbook-ci: waiting 45m, non_gate cap held by builds"
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"TARTCI_RECLAIM_ROOTS": tmp}), \
+                    mock.patch.object(status, "janitor_agent",
+                                      return_value={"installed": False,
+                                                    "loaded": None}):
+                _, text = self._quiet_main(
+                    [], {"ci_runner_waits": [{"message": message}]})
+        self.assertIn(message, text)
 
     def test_unknown_free_prints_unknown_never_ok(self):
         with tempfile.TemporaryDirectory() as tmp:

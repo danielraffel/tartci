@@ -454,7 +454,8 @@ def ranked_ahead(
             if str(w.get("id")) not in (f"waiter-{row.get('lane')}", f"waiter-{me.get('lane')}")
         ]
         if others_waiting and leases.blocking_waiter(
-            cfg, others_waiting, simulated, after, priority, f"waiter-{row.get('lane')}"
+            cfg, others_waiting, simulated, after, "tart-macos-vm", priority, "vm",
+            f"waiter-{row.get('lane')}"
         ) is not None:
             continue
         simulated.append({"lease_size_cores": cores, "lease_size_mem_mb": mem,
