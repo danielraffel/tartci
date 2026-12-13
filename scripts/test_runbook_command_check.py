@@ -133,6 +133,11 @@ echo "$(tartci bogus5 "$(tartci doctor)")"
         messages = [str(f) for f in runbook_command_check.validate(root)]
         self.assertEqual(1, len(messages), messages)
         self.assertIn("malformed shell command", messages[0])
+        for body in ("tartci doctor $(printf x", "tartci doctor `printf x"):
+            root = self.fixture(f"```sh\n{body}\n```\n")
+            messages = [str(f) for f in runbook_command_check.validate(root)]
+            self.assertEqual(1, len(messages), messages)
+            self.assertIn("malformed shell command", messages[0])
 
     def test_option_choices_do_not_whitelist_subcommands(self) -> None:
         root = self.fixture("```sh\ntartci pos good\ntartci pos evil\ntartci pos evil2\n```\n".replace("\\n", "\n"))

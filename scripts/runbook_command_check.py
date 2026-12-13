@@ -216,6 +216,8 @@ _SEPARATORS = {";", ";;", "&", "&&", "|", "||", "|&", "(", ")", "{", "}"}
 
 def _substitution_bodies(command: str) -> list[str]:
     """Outermost `$(...)` (balanced) and backtick bodies; callers recurse."""
+    if command.count("`") % 2:
+        raise ValueError("unterminated backtick substitution")
     bodies = re.findall(r"`([^`]*)`", command)
     index = command.find("$(")
     while index != -1:
@@ -225,6 +227,8 @@ def _substitution_bodies(command: str) -> list[str]:
             if depth == 0:
                 break
             end += 1
+        if depth != 0:
+            raise ValueError("unterminated command substitution")
         bodies.append(command[index + 2 : end])
         index = command.find("$(", end)
     return bodies
@@ -243,7 +247,11 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
     # Command substitutions (`...` and $(...)) may sit inside quotes; validate
     # each body as its own command line, innermost first.
     nested: list[list[str]] = []
-    for body in _substitution_bodies(command):
+    try:
+        bodies = _substitution_bodies(command)
+    except ValueError as exc:
+        return [], f"malformed shell command ({exc}); cannot validate tartci invocation"
+    for body in bodies:
         found, problem = _tartci_invocations(body)
         if problem:
             return [], problem
