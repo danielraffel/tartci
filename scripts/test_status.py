@@ -419,5 +419,26 @@ class DiskSpaceBoundTests(unittest.TestCase):
         self.assertGreater(result["tightest_free_bytes"], 0)
 
 
+class StrandedWorkStatusTests(unittest.TestCase):
+    def test_malformed_state_is_unreadable_not_a_crash(self):
+        import status
+        for body in ('{"checked_at": "soon"}', '{"checked_at": [1]}',
+                     '{"counts": {"unpushed-commits": "many"}}', '{"counts": 3}', '{"checked_at": 123}', '{"counts": {}}', '{"counts": {"unpushed-commits": "2"}}', '{"checked_at": "1"}', '[1]'):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                home = pathlib.Path(tmp)
+                (home / "state").mkdir()
+                (home / "state" / "stranded-work.json").write_text(body, encoding="utf-8")
+                self.assertEqual(status.stranded_work_status(home), {"state": "unreadable"})
+
+    def test_a_well_formed_state_passes_through(self):
+        import status
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            (home / "state").mkdir()
+            (home / "state" / "stranded-work.json").write_text(
+                '{"checked_at": 12.5, "counts": {"unpushed-commits": 2}}', encoding="utf-8")
+            self.assertEqual(status.stranded_work_status(home)["counts"], {"unpushed-commits": 2})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -473,3 +473,9 @@ declared = ["reclaim", "artifact-cache-refresh", "keychain-unlock", "launchd-wat
 # declared agent stays plan-only. disk-watchdog bootstrap is owner-approved for m5studio only
 # (2026-10-22): a hand install is not reconciled, and m5studio ran none for days.
 bootstrap = ["reap", "disk-watchdog", "reclaim"]
+
+[stranded_work]
+enabled = true
+roots = ["/Volumes/Atelier/Code/agent-worktrees", "/Users/danielraffel/Code"]
+lanes_roots = ["/Volumes/Atelier/Code/agent-worktrees/lanes"]
+primary_repos = ["/Volumes/Atelier/Code/pulp"]

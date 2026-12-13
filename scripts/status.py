@@ -277,6 +277,24 @@ def lease_status() -> dict[str, Any]:
         return {"error": str(exc)}
 
 
+def stranded_work_status(home: Path) -> dict[str, Any]:
+    path = home / "state" / "stranded-work.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"state": "unreadable"}
+    if not isinstance(value, dict):
+        return {"state": "unreadable"}
+    def number(v: Any) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    counts = value.get("counts")
+    if not number(value.get("checked_at")) or not isinstance(counts, dict) \
+            or not all(number(v) for v in counts.values()):
+        return {"state": "unreadable"}
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="tartci status")
     parser.add_argument("--json", action="store_true", help="emit JSON")
@@ -310,6 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         "janitors": janitors,
         "disk": disk_space(janitors["reclaim"].get("settings")),
         "reclaim_last_pass": reclaim_status.status(),
+        "stranded_work": stranded_work_status(home),
         "notes": [
             "status is host-local and does not acquire provider capacity",
             "lease status may take the host lease lock and reap dead-owner records",
@@ -364,6 +383,24 @@ def main(argv: list[str] | None = None) -> int:
                 f"last pass {(time.time() - last) / 3600:.1f}h ago"
             print(f"{description}: {state}; {when}")
         print(reclaim_status.describe(data["reclaim_last_pass"]))
+        stranded = data["stranded_work"]
+        if stranded.get("state") == "unreadable":
+            print("stranded work: UNKNOWN (sensor has not written a result)")
+        else:
+            counts = stranded.get("counts") or {}
+            total = sum(counts.get(name, 0) for name in
+                        ("unpushed-commits", "pushed-no-PR", "finished-lane-no-PR",
+                         "dirty-idle", "pr-unknown", "unknown"))
+            try:
+                age = time.time() - float(stranded.get("checked_at") or 0)
+            except (TypeError, ValueError):
+                age = float("inf")
+            if not stranded.get("configured", True):
+                print("stranded work: unconfigured (no roots in the profile)")
+            elif age > 1800:
+                print(f"stranded work: STALE (last scan {int(age // 60)}m ago)")
+            print(f"stranded work: {total} ({counts.get('unpushed-commits', 0)} unpushed, "
+                  f"{counts.get('pushed-no-PR', 0) + counts.get('finished-lane-no-PR', 0)} no PR)")
         lease_capacity = (data.get("leases") or {}).get("capacity") or {}
         if lease_capacity:
             print(
