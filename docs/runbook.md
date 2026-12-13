@@ -4099,8 +4099,12 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   non-gate work fills the host. `tartci leases` inspects/acquires/releases it.
 - **Required runner admission** — with `[leases] rank_vm_waiters = true`, a
   waiting `vm`-class runner lease is checked before a new `build`-class lease
-  takes the same non-gate cores. The runner must fit before the build and fail
-  to fit after it, so existing builds are never preempted. m5studio enables this
+  takes the same non-gate cores. A new build yields when the runner would fit
+  once the running builds end and would not fit with this build, so builds
+  that already hold the non-gate cap drain toward the runner instead of
+  handing each freed core to the next build. Existing builds are never
+  preempted, and a yielding build that asked for `--allow-floor` runs on a
+  floor lease instead of waiting. m5studio enables this
   for its Linux fleet runner. The gate reserve remains unchanged. `tartci
   status` reports a runner that has waited at least ten minutes, including when
   builds hold the non-gate cap.

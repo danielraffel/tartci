@@ -423,8 +423,13 @@ runner_group_id = 8
 # slot and never gate cores.
 # Only `ci` lands here: the exact label below is requested by fleet-handbook's
 # ci.yml and by nothing else. review-verdict stays GitHub-hosted.
-# One supervisor for the first week (agent builds share this host's 6 non-gate
-# cores from 2026-12-01); a second slot only after the stop rule holds.
+# Two supervisors since 2026-12-13. With one, the lane ran one 3.5 min job at a
+# time while 11 jobs queued (oldest 112 min): 197 jobs in 24 h, 172 lease
+# denials, all on the 6-core non-gate cap that agent builds filled. Each VM is
+# 2 cores, so both fit the non-gate budget, and rank_vm_waiters lets builds
+# drain toward a waiting runner. Stop rule: back to 1 if a Pulp gate VM lease
+# is denied for cores while both Linux VMs run, or if non-floor agent-build
+# denials on this host double day over day.
 # Enabled after the tartci#1438 owner steps for the root-owned setuid Softnet
 # copy and the bootpd lease record (marker `.absent-pre-softnet`, 2026-12-05).
 # The supervisor still refuses any VM that fails its isolation proofs or
@@ -443,7 +448,7 @@ labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
 golden = "fleet-handbook-linux-build"
 runner_group_id = 1
 vm_cores = 2
-supervisors = 1
+supervisors = 2
 # `tartci leases status` on m5s, 2026-12-01: non-gate limit 6 of 26 cores.
 host_non_gate_cores = 6
 # Above ci.yml's longest timeout-minutes (tests: 45), so GitHub's own timeout
