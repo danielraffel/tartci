@@ -453,7 +453,8 @@ def _check_command(args: list[str], arms: dict[str, str], root: Path,
     if not rest:
         return [], []
     ref, reason = _simple_script(root, arms[top])
-    oracle = _oracle_parser(root, args) if reason else None
+    oracle = (_oracle_parser(root, args)
+              if reason and "leaves the checkout" not in reason else None)
     if oracle is not None:
         errors, unverified = _check_flat(rest, _Parser(oracle, None))
         return [f"{error} for 'tartci {top}'" for error in errors], [

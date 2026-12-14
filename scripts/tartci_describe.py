@@ -44,9 +44,9 @@ def _arms(source: str) -> dict[str, str]:
     return result
 
 
-def _script(body: str) -> str | None:
-    match = re.search(r'\$HERE/(?P<path>scripts/[A-Za-z0-9_./-]+\.py)', body)
-    return match.group("path") if match else None
+def _scripts(body: str) -> list[str]:
+    paths = re.findall(r'\$HERE/(scripts/[A-Za-z0-9_./-]+\.py)', body)
+    return sorted(set(paths))
 
 
 def describe(root: Path, argv: list[str]) -> dict[str, object]:
@@ -54,11 +54,14 @@ def describe(root: Path, argv: list[str]) -> dict[str, object]:
     arms = _arms(source)
     command = next((item for item in argv if not item.startswith("-")), "help")
     body = arms.get(command, "")
-    script = _script(body)
-    if script is None:
+    scripts = _scripts(body)
+    if not scripts:
         function = re.search(rf"cmd_{re.escape(command)}\(\) \{{(?P<body>.*?)^\}}", source, re.S | re.M)
         if function:
-            script = _script(function.group("body"))
+            scripts = _scripts(function.group("body"))
+    # A command that routes subcommands to several scripts has no single
+    # parser to describe, so it is reported as unverified.
+    script = scripts[0] if len(scripts) == 1 else None
     options, commands = _parser_surface(root / script) if script else ([], [])
     return {"command": command, "argv": argv, "options": options,
             "subcommands": commands, "verified": command in arms and script is not None}

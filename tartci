@@ -1839,6 +1839,7 @@ usage() { awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "${BASH_SOURCE[0]
 # entrypoint changes state can expose their grammar without executing it.
 describe_requested=0
 for arg in "$@"; do
+  [ "$arg" = -- ] && break
   [ "$arg" = --describe ] && describe_requested=1
 done
 if [ "$describe_requested" = 1 ]; then
