@@ -840,6 +840,56 @@ class MacosFleetLaneTests(unittest.TestCase):
                 "unloaded_service", {item["code"] for item in value["problems"]}
             )
 
+    def test_a_supervisor_with_a_stale_vm_state_and_a_fresh_heartbeat_is_ready(self) -> None:
+        # A Linux supervisor holding a VM owns two state files. The VM's sorts
+        # first and is only written at job start, so a long job made the lane
+        # read heartbeat_stale while its persistent heartbeat was current.
+        start = "Mon Sep  1 00:00:00 2026"
+        now = dt.datetime.now(dt.timezone.utc)
+        stale = (now - dt.timedelta(seconds=900)).isoformat()
+        for persistent_ts, expect_ready in ((now.isoformat(), True), (stale, False)):
+            with self.subTest(persistent_fresh=expect_ready), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                agents = root / "agents"
+                agents.mkdir()
+                state_dir = root / "state"
+                state_dir.mkdir()
+                for name, ts, phase in (
+                    ("linux-ephr-101-1", stale, "job-running"),
+                    ("m5-lane", persistent_ts, "job-active"),
+                ):
+                    (state_dir / f"{name}.state.json").write_text(json.dumps({
+                        "ts": ts, "phase": phase, "supervisor_pid": "101",
+                        "supervisor_pid_started_at": start,
+                    }))
+                (agents / "lane.plist").write_bytes(plistlib.dumps({
+                    "EnvironmentVariables": {
+                        "HOME": str(root), "TARTCI_STATE_DIR": str(state_dir),
+                    },
+                }))
+                receipt = {"plists": {"lane.plist": "a"}, "retired_launchd_labels": []}
+                running = subprocess.CompletedProcess([], 0, "state = running\npid = 101\n", "")
+                domain = subprocess.CompletedProcess([], 0, "", "")
+                process_table = subprocess.CompletedProcess(
+                    [], 0,
+                    f"101 1 {start} bash {root}/.local/share/tartci-generations/current/providers/tart-linux/runner.sh --loop\n",
+                    "",
+                )
+                with mock.patch.object(fleet, "verify_receipt", return_value=receipt), \
+                     mock.patch.object(
+                         fleet.subprocess, "run",
+                         side_effect=[running, process_table, domain],
+                     ), \
+                     mock.patch.object(fleet, "verify_loaded_snapshot", return_value={}):
+                    value = fleet.fleet_readiness(
+                        Path("receipt"), Path("config"), agents, Path("support"),
+                        participating=True, pool_state="on",
+                    )
+                self.assertEqual(value["fleet_ready"], expect_ready, value["problems"])
+                if not expect_ready:
+                    self.assertEqual(
+                        {p["code"] for p in value["problems"]}, {"heartbeat_stale"})
+
     def test_receipt_backed_readiness_separates_intent_from_capacity(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

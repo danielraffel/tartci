@@ -3365,7 +3365,12 @@ def fleet_readiness(
                 state_dir = Path(
                     (plist.get("EnvironmentVariables") or {}).get("TARTCI_STATE_DIR", "")
                 )
+                # A supervisor can own more than one state file: its persistent
+                # heartbeat and, while it holds a VM, that VM's state. The
+                # freshest one is the supervisor's liveness; the first by name
+                # is arbitrary and read a long job's stale VM file as a dead lane.
                 matching_state = None
+                matching_ts = ""
                 for state_path in sorted(state_dir.glob("*.state.json")):
                     try:
                         candidate = json.loads(state_path.read_text())
@@ -3381,8 +3386,9 @@ def fleet_readiness(
                             "supervisor_pid_started_at", ""
                         )).split()) == process_starts.get(writer_pid, "")
                     ):
-                        matching_state = candidate
-                        break
+                        candidate_ts = str(candidate.get("ts", ""))
+                        if matching_state is None or candidate_ts > matching_ts:
+                            matching_state, matching_ts = candidate, candidate_ts
                 if matching_state is None:
                     # Name the process that is writing this lane's heartbeat
                     # instead, when it is not this lane's supervisor.

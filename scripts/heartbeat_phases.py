@@ -19,6 +19,8 @@ LINUX_HEARTBEAT_PHASES = {
     "scan-blind": BUSY,
     # A queued job is waiting for host admission; no job is running yet.
     "waiting-lease": BUSY,
+    # A job owns a VM; the supervisor refreshes this while the job runs.
+    "job-active": BUSY,
     # No VM exists while the pinned Actions Runner retirement backoff runs.
     "runner-version-deprecated": IDLE,
 }
