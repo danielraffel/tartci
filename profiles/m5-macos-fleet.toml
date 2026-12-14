@@ -206,11 +206,13 @@ guest_heartbeat_stale_seconds = 600
 # each GitHub call several times slower while it holds the lock, starving
 # every other lane on the host. The validator refuses both values.
 process_type = "Standard"
-# Remote overflow host: serve only Pulp PR-head jobs. The event-class-v2
-# tier label is the class label Pulp puts on the queued job, so this runner
-# cannot claim merge_group or release jobs. Rollback: restore the removed
-# tiers and release lane, re-render, and reload at an idle boundary.
-v2_gate_classes = ["pulp-build-pr-head"]
+# m5 serves Pulp PR-head and merge-group jobs. It serves no release class: the
+# release tiers and the pulp-release lane stay on m1, m3 and m5studio.
+
+[[lane.tier]]
+label = "pulp-build-merge-group"
+workflow = "Build and Test"
+runner_group_id = 1
 
 [[lane.tier]]
 label = "pulp-build-pr-head"

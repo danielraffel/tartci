@@ -66,10 +66,12 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(tier_labels(host)[:2], [MERGE_GROUP, PR_HEAD], host)
             self.assertNotIn("v2_gate_classes", pulp_gate(host), host)
 
-    def test_m5_is_also_pr_head_only(self) -> None:
-        # m5 is the second PR-class-only overflow host.
-        self.assertEqual(tier_labels("m5"), [PR_HEAD])
-        self.assertEqual(pulp_gate("m5")["v2_gate_classes"], [PR_HEAD])
+    def test_m5_serves_merge_group_and_pr_head(self) -> None:
+        # m5 serves both gate classes and no release class. Control: m1 still
+        # opts out, on the same instrument.
+        self.assertEqual(tier_labels("m5")[:2], [MERGE_GROUP, PR_HEAD])
+        self.assertNotIn("v2_gate_classes", pulp_gate("m5"))
+        self.assertEqual(pulp_gate("m1")["v2_gate_classes"], [PR_HEAD])
 
     def test_no_rendered_m1_gate_plist_names_merge_group(self) -> None:
         data = fleet.load(ROOT / "profiles" / PROFILES["m1"])
@@ -89,7 +91,7 @@ class PublishedSupplyTests(unittest.TestCase):
                 if row.get("class_label") == MERGE_GROUP}
 
     def test_the_published_supply_drops_m1_and_keeps_the_rest(self) -> None:
-        self.assertEqual(self.published(), {"studio", "m5studio"})
+        self.assertEqual(self.published(), {"studio", "m5", "m5studio"})
 
 
 class ValidatorTests(unittest.TestCase):
