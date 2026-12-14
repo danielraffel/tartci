@@ -752,7 +752,7 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     discard_current_linux_vm
     return 75
   fi
-  if ! tartci_pool_admission_open; then
+  if ! tartci_pool_admission_open_linux; then
     tartci_pool_lock_release
     note "[$i] pool $(tartci_pool_read_state) before JIT mint — discarding unassigned VM"
     discard_current_linux_vm
@@ -954,7 +954,7 @@ if [ "$LOOP" = 1 ]; then
       sleep "$POLL"
       continue
     fi
-    if ! tartci_pool_admission_open; then
+    if ! tartci_pool_admission_open_linux; then
       note "pool $(tartci_pool_read_state) — no new Linux admission; waiting ${POLL}s"
       linux_runner_breaker_cancel pool_off
       linux_heartbeat pool-off || true

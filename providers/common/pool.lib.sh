@@ -22,6 +22,11 @@
 TARTCI_POOL_PARTICIPATION_FILE="${TARTCI_POOL_PARTICIPATION_FILE:-$HOME/.config/tartci/native-build-participation}"
 TARTCI_POOL_STATE_FILE="${TARTCI_POOL_STATE_FILE:-$HOME/.config/tartci/pool-state}"
 TARTCI_POOL_PERSISTENT_HOLD_FILE="${TARTCI_POOL_PERSISTENT_HOLD_FILE:-$HOME/.config/tartci/persistent-runner-admission-hold}"
+# Written by a self-update while it waits on macOS lanes only: a fresh epoch
+# here keeps a draining host admitting Linux work (see
+# tartci_pool_admission_open_linux). Absent, unreadable or stale reads as closed.
+TARTCI_POOL_LINUX_HOLD_FILE="${TARTCI_POOL_LINUX_HOLD_FILE:-$HOME/.config/tartci/pool-update-linux-open}"
+TARTCI_POOL_LINUX_HOLD_TTL="${TARTCI_POOL_LINUX_HOLD_TTL:-300}"
 TARTCI_POOL_TRANSITION_LOCK="${TARTCI_POOL_TRANSITION_LOCK:-$HOME/.config/tartci/pool-transition.lock}"
 TARTCI_POOL_FLEET_RECEIPT="${TARTCI_POOL_FLEET_RECEIPT:-$HOME/.config/tartci/macos-fleet-install.json}"
 # The plist glob that is tartci's own by construction: the installer renders
@@ -103,6 +108,8 @@ tartci_pool_read_state() {
 tartci_pool_write_state() {
   local v="$1" f="${2:-$TARTCI_POOL_STATE_FILE}"
   case "$v" in on|draining|off) ;; *) return 2 ;; esac
+  # Any pool transition ends a self-update's Linux hold.
+  rm -f "$TARTCI_POOL_LINUX_HOLD_FILE" 2>/dev/null || true
   mkdir -p "$(dirname "$f")"
   local tmp="${f}.tmp.$$"
   printf '%s\n' "$v" > "$tmp"
@@ -148,6 +155,27 @@ tartci_pool_admission_open() {
   # leases and provider JIT admission close at the same transition boundary.
   [ "$(tartci_pool_read_participation)" = 1 ] \
     && [ "$(tartci_pool_read_state)" = on ]
+}
+
+# Linux admission. Open exactly when the pool is open, or when the pool is
+# draining for a self-update that is waiting only on macOS lanes: the update
+# refreshes the hold file every poll, so a dead update or a stale file closes it
+# again within the TTL. A Linux lane's own work never blocks on a macOS gate job
+# this way, and the update closes the hold before it stops anything.
+tartci_pool_admission_open_linux() {
+  tartci_pool_admission_open && return 0
+  [ "$(tartci_pool_read_state)" = draining ] || return 1
+  local f="$TARTCI_POOL_LINUX_HOLD_FILE" at pid now
+  [ -f "$f" ] || return 1
+  # "<epoch> <pid of the self-update that wrote it>". Digits only and no
+  # leading zero: bash arithmetic reads 089 as a bad octal and exits the shell.
+  { read -r at pid; } < "$f" 2>/dev/null || return 1
+  case "$at" in ''|*[!0-9]*|0?*) return 1 ;; esac
+  case "$pid" in ''|*[!0-9]*|0*) return 1 ;; esac
+  [ "${#at}" -le 12 ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  now="$(date +%s)"
+  [ "$at" -le "$now" ] && [ $(( now - at )) -le "$TARTCI_POOL_LINUX_HOLD_TTL" ]
 }
 
 # Enumerate the active runner LaunchAgent labels (basename minus .plist) in a

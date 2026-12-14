@@ -24,6 +24,7 @@ A git checkout of this repository is not what a host's supervisors run.
 | `self-update.toml` | self-update settings (`[launcher] auto_apply = false` requires the manual launcher ack) |
 | `native-build-participation` | `1` participating, `0` opted out (`TARTCI_POOL_PARTICIPATION_FILE`) |
 | `pool-state` | `on`, `draining` or `off` (`TARTCI_POOL_STATE_FILE`) |
+| `pool-update-linux-open` | `<epoch> <pid>` a self-update writes, for its own drain only, while its drain waits only on macOS lanes; the Linux runner admits against a draining pool while it is younger than `TARTCI_POOL_LINUX_HOLD_TTL` (300 s) and the pid is alive (`TARTCI_POOL_LINUX_HOLD_FILE`). Any pool state write removes it; safe to delete |
 | `macos-vm-cap` | live macOS guest cap, clamped to 1 to 2 (`TARTCI_MACOS_CAP_FILE`) |
 | `macos-vm-reservations/` | per-boot macOS slot reservations (`TARTCI_MACOS_RESV_DIR`) |
 

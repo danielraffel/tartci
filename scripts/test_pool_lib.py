@@ -933,6 +933,83 @@ class ProviderAdmissionContractTests(unittest.TestCase):
         self.assertLess(kickstart, state_on)
         self.assertNotIn('kickstart -k "$launchd_target"', body)
 
+    def linux_open(self, state: str, hold: str | None, *, participation: str = "0",
+                   ttl: str = "300") -> list[str]:
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "TARTCI_POOL_STATE_FILE": str(Path(td) / "state"),
+                "TARTCI_POOL_PARTICIPATION_FILE": str(Path(td) / "part"),
+                "TARTCI_POOL_LINUX_HOLD_FILE": str(Path(td) / "hold"),
+                "TARTCI_POOL_LINUX_HOLD_TTL": ttl,
+            }
+            (Path(td) / "state").write_text(state + "\n")
+            (Path(td) / "part").write_text(participation + "\n")
+            if hold is not None:
+                (Path(td) / "hold").write_text(hold + "\n")
+            # The runner's exact form: a crash here kills the supervisor.
+            proc = _bash(
+                f"source {LIB}; tartci_pool_admission_open; echo any=$?; "
+                "if ! tartci_pool_admission_open_linux; then echo linux=1; else echo linux=0; fi",
+                env,
+            )
+            return proc.stdout.split()
+
+    def alive(self) -> str:
+        return str(os.getpid())
+
+    def dead_pid(self) -> str:
+        child = subprocess.Popen(["true"])
+        child.wait()
+        return str(child.pid)
+
+    def test_linux_keeps_admitting_while_a_drain_waits_only_on_macos(self) -> None:
+        import time
+        fresh = f"{int(time.time())} {self.alive()}"
+        # Control: the pool-wide gate still refuses the same drain.
+        self.assertEqual(self.linux_open("draining", fresh), ["any=1", "linux=0"])
+
+    def test_linux_hold_never_opens_an_off_pool_or_a_stale_or_missing_hold(self) -> None:
+        import time
+        now, pid = int(time.time()), self.alive()
+        closed = ["any=1", "linux=1"]
+        self.assertEqual(self.linux_open("off", f"{now} {pid}"), closed)
+        self.assertEqual(self.linux_open("draining", f"{now - 3600} {pid}"), closed)
+        self.assertEqual(self.linux_open("draining", None), closed)
+        self.assertEqual(self.linux_open("draining", f"{now + 3600} {pid}"), closed)
+
+    def test_a_malformed_hold_reads_closed_and_never_kills_the_runner(self) -> None:
+        import time
+        now, pid = int(time.time()), self.alive()
+        closed = ["any=1", "linux=1"]
+        for bad in ("soon", f"089 {pid}", f"0{now} {pid}", f"{now}", f"{now} 0",
+                    f"{now} x", "9" * 23 + f" {pid}", f"{now} 0{pid}", ""):
+            with self.subTest(hold=bad):
+                self.assertEqual(self.linux_open("draining", bad), closed)
+
+    def test_a_hold_from_a_dead_update_reads_closed(self) -> None:
+        import time
+        self.assertEqual(self.linux_open("draining", f"{int(time.time())} {self.dead_pid()}"),
+                         ["any=1", "linux=1"])
+
+    def test_any_pool_state_write_removes_the_hold(self) -> None:
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            hold = Path(td) / "hold"
+            hold.write_text(f"{int(time.time())} {self.alive()}\n")
+            env = {"TARTCI_POOL_STATE_FILE": str(Path(td) / "state"),
+                   "TARTCI_POOL_LINUX_HOLD_FILE": str(hold)}
+            _bash(f"source {LIB}; tartci_pool_write_state draining", env)
+            self.assertFalse(hold.exists())
+
+    def test_an_open_pool_is_open_for_linux_without_a_hold(self) -> None:
+        self.assertEqual(self.linux_open("on", None, participation="1"), ["any=0", "linux=0"])
+
+    def test_only_the_linux_provider_uses_the_hold(self) -> None:
+        linux = (ROOT / "providers/tart-linux/runner.sh").read_text()
+        self.assertEqual(linux.count("tartci_pool_admission_open_linux"), 2)
+        for relative in ("providers/tart-macos/runner.sh", "providers/qemu-windows/runner.sh"):
+            self.assertNotIn("_open_linux", (ROOT / relative).read_text())
+
     def test_every_provider_gates_immediately_before_jit_mint(self) -> None:
         for relative in (
             "providers/tart-macos/runner.sh",
