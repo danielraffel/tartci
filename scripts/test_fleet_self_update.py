@@ -6090,6 +6090,23 @@ class LastServerTieBreakTests(Base):
             r for r in self.sys.published["registrations"] if r["host_id"] != "m5"]
         self.assertRefusedWithoutMutation("no other host publishes")
 
+    def test_a_missing_label_cannot_borrow_another_labels_blocker(self) -> None:
+        second = "pulp-build-merge-group"
+        self.sys.floor["findings"].append({"repo": "Generous-Corp/pulp", "label": second,
+                                            "verdict": "last_serving_host"})
+        self.sys.published["registrations"].append(
+            {"host_id": "m5", "repo": "Generous-Corp/pulp", "labels": ["pulp-build"]})
+        self.sys.peer_places["m5"] = {"aside": {"since": self.since + 3600}}
+        self.assertRefusedWithoutMutation("no other host publishes")
+
+    def test_a_malformed_active_marker_keeps_the_refusal(self) -> None:
+        self.sys.peer_places["m5"] = {"active": {"ts": "not-a-timestamp"}}
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_a_non_object_active_marker_keeps_the_refusal(self) -> None:
+        self.sys.peer_places["m5"] = {"active": ["malformed"]}
+        self.assertRefusedWithoutMutation("last server")
+
 
 class AtomicCloneTests(Base):
     def test_a_failed_clone_leaves_no_checkout(self) -> None:

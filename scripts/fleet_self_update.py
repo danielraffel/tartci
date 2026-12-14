@@ -3556,7 +3556,7 @@ PEER_STORE_HEALTH_COMMAND = capacity_floor.PEER_STORE_HEALTH_COMMAND
 
 def on_demand_supply(cfg: Config, sys_: System, me: str,
                      wanted: list[tuple[str, str | None]],
-                     blockers: set[str] | None = None) -> tuple[dict[str, list[str]], list[str]]:
+                     blockers: dict[str, set[str]] | None = None) -> tuple[dict[str, list[str]], list[str]]:
     """Which wanted labels another host can serve by minting a runner on demand.
 
     On an ephemeral JIT fleet a runner exists only while it holds a job, so
@@ -3565,8 +3565,8 @@ def on_demand_supply(cfg: Config, sys_: System, me: str,
     PUBLISHES a registration for it (main's advertised-labels.json) and that
     host's supervisors are all verified running, fleet-ready and not blocked.
     Returns ({label: [evidence]}, [why each uncovered label is uncovered]).
-    `blockers`, when given, collects the host ids that publish an uncovered
-    label but cannot mint it right now.
+    `blockers`, when given, maps each uncovered label to the host ids that
+    publish it but cannot mint it right now (an empty set means no publisher).
     """
     registrations = [r for r in published_supply(cfg, sys_).get("registrations", [])
                      if isinstance(r, dict) and isinstance(r.get("host_id"), str)
@@ -3604,6 +3604,8 @@ def on_demand_supply(cfg: Config, sys_: System, me: str,
                         if (label in (r.get("labels") or []) or r.get("class_label") == label)
                         and (repo is None or r.get("repo") == repo)})
         if not hosts:
+            if blockers is not None:
+                blockers[label] = set()
             missing.append(f"{label}: no other host publishes a registration for it")
             continue
         reasons = []
@@ -3614,8 +3616,13 @@ def on_demand_supply(cfg: Config, sys_: System, me: str,
             else:
                 reasons.append(f"{host_id} {why}")
                 if blockers is not None:
-                    blockers.add(host_id)
+                    blockers.setdefault(label, set()).add(host_id)
         if label not in covered:
+            if blockers is not None:
+                # Keep an explicit empty entry for a label with no publisher
+                # (or no mintable publisher).  The tie-break may only cover
+                # labels that have a concrete blocking peer.
+                blockers.setdefault(label, set())
             missing.append(f"{label}: " + "; ".join(reasons))
     return covered, missing
 
@@ -3659,8 +3666,15 @@ def read_peer_place(sys_: System, host_id: str, target: str) -> tuple[float | No
         active = json.loads(active_text) if active_text.strip() else None
     except json.JSONDecodeError:
         return None, f"{host_id} update marker unreadable"
-    if isinstance(active, dict) and clock - float(active.get("ts", 0)) < ACTIVE_MARKER_TTL:
-        return None, f"{host_id} is self-updating"
+    if active is not None:
+        if not isinstance(active, dict):
+            return None, f"{host_id} update marker unreadable"
+        try:
+            active_ts = float(active.get("ts", 0))
+        except (TypeError, ValueError):
+            return None, f"{host_id} update marker unreadable"
+        if clock - active_ts < ACTIVE_MARKER_TTL:
+            return None, f"{host_id} is self-updating"
     sinces = []
     for text in (published, aside):
         if not text.strip():
@@ -3676,7 +3690,7 @@ def read_peer_place(sys_: System, host_id: str, target: str) -> tuple[float | No
 
 def last_server_tie_break(cfg: Config, sys_: System, me: str,
                           wanted: list[tuple[str, str | None]],
-                          blockers: set[str]) -> str | None:
+                          blockers: dict[str, set[str]]) -> str | None:
     """The rule text when this host may take down the last server, else None.
 
     Every condition must hold: some peer is the blocker; this host has waited
@@ -3684,7 +3698,7 @@ def last_server_tie_break(cfg: Config, sys_: System, me: str,
     blocker has waited longer (equal waits go to the lower host id). Anything
     unreadable keeps the refusal.
     """
-    if not blockers:
+    if not blockers or any(not hosts for hosts in blockers.values()):
         return None
     ticket = waiting_ticket(cfg)
     if not ticket or not isinstance(ticket.get("since"), (int, float)):
@@ -3694,14 +3708,15 @@ def last_server_tie_break(cfg: Config, sys_: System, me: str,
     if waited < LAST_SERVER_TIE_BREAK_SECONDS:
         return None
     peers = published_peers(cfg, sys_)
-    for host_id in sorted(blockers):
+    blocking_hosts = set().union(*blockers.values())
+    for host_id in sorted(blocking_hosts):
         target = peers.get(host_id) or SSH_ALIAS_CONVENTION.format(host_id=host_id)
         theirs, why = read_peer_place(sys_, host_id, target)
         if why is not None:
             return None
         if theirs is not None and (theirs, host_id) < (mine, me):
             return None
-    labels = ", ".join(label for label, _ in wanted)
+    labels = ", ".join(label for label, _ in wanted if label in blockers)
     return (f"--allow-last-serving-host: tie-break: no other host can mint {labels}, this host "
             f"has waited {waited / 3600:.1f} h (at least "
             f"{LAST_SERVER_TIE_BREAK_SECONDS // 3600} h) and no blocking peer "
@@ -3725,7 +3740,7 @@ def floor_decision(cfg: Config, sys_: System, me: str = "") -> tuple[bool, str]:
     blocked = [f for f in last if f.get("label") not in cfg.idle_by_design]
     if blocked:
         wanted = list(dict.fromkeys((f["label"], f.get("repo") or None) for f in blocked))
-        blockers: set[str] = set()
+        blockers: dict[str, set[str]] = {}
         covered, missing = (on_demand_supply(cfg, sys_, me, wanted, blockers)
                             if me else ({}, []))
         if missing or not covered:
