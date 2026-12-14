@@ -767,6 +767,7 @@ class QueueAlarmTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
         self.sent: list = []
+        self.alarm_mod.SHORT_READ_PAUSE_SECS = 0
 
     def stamp(self, age: float) -> str:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.NOW - age))
@@ -831,6 +832,42 @@ class QueueAlarmTests(unittest.TestCase):
         out = self.alarm([self.job(2400)], total=500)
         self.assertIn("m5studio/fleet-handbook-ci", out["failed"])
         self.assertEqual(self.sent, [])
+
+    def test_a_short_page_that_agrees_on_the_second_read_is_not_a_failure(self) -> None:
+        reads = {"n": 0}
+        base = self.fake_run([self.job(2400)])
+
+        def flaky(argv, **kwargs):
+            if "status=queued" in argv[2]:
+                reads["n"] += 1
+                rows = [{"id": 7, "name": "ci"}]
+                total = 3 if reads["n"] == 1 else 1
+                return subprocess.CompletedProcess(argv, 0, json.dumps(
+                    {"total_count": total, "workflow_runs": rows}), "")
+            return base(argv, **kwargs)
+
+        out = self.alarm_mod.alert_pass(
+            now=self.NOW, lanes=[self.LANE], run=flaky, sleep=lambda _: None,
+            notify=lambda state, key, text: self.sent.append((key, text)) or {"sent": True},
+            state_dir=self.state)
+        self.assertEqual(out["failed"], {})
+        self.assertEqual(len(self.sent), 1, "the overdue job is still reported")
+
+    def test_a_short_page_that_never_agrees_is_a_failed_read_naming_the_counts(self) -> None:
+        out = self.alarm([self.job(2400)], total=11)
+        self.assertIn("short read: GitHub listed 2 of 11", out["failed"]["m5studio/fleet-handbook-ci"])
+
+    def test_failures_alternating_with_good_passes_still_tell_the_owner(self) -> None:
+        for n in range(6):
+            self.alarm([], fail=(n % 2 == 0), now=self.NOW + n * 400)
+        blind = [key for key, text in self.sent if key.startswith("readfail:") and "BLIND" in text]
+        self.assertGreaterEqual(len(blind), 1)
+
+    def test_widely_spaced_failures_do_not_alarm(self) -> None:
+        for n in range(4):
+            self.alarm([], fail=True, now=self.NOW + n * 2 * self.alarm_mod.FAIL_WINDOW_SECS)
+            self.alarm([], now=self.NOW + n * 2 * self.alarm_mod.FAIL_WINDOW_SECS + 400)
+        self.assertEqual([k for k, _ in self.sent if k.startswith("readfail:")], [])
 
     def test_three_failed_passes_tell_the_owner_once(self) -> None:
         for n in range(5):
