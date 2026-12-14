@@ -187,7 +187,10 @@ class LaunchSetTests(unittest.TestCase):
                                 text=True, timeout=120, check=False)
         self.assertEqual(0, result.returncode, result.stderr)
         if sys.version_info >= (3, 11):
-            control = subprocess.run([sys.executable, "-P", "-S", str(script)], capture_output=True,
+            # -E too: pre-push runs this with PYTHONPATH=scripts, which would
+            # otherwise put the sibling back on the path.
+            control = subprocess.run([sys.executable, "-E", "-P", "-S", str(script)],
+                                     capture_output=True,
                                      text=True, timeout=120, check=False)
             self.assertNotEqual(0, control.returncode, "-P must break the sibling import")
             self.assertIn("ModuleNotFoundError", control.stderr)
