@@ -13,6 +13,8 @@ import ast
 import glob
 import re
 import shlex
+import json
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -451,6 +453,11 @@ def _check_command(args: list[str], arms: dict[str, str], root: Path,
     if not rest:
         return [], []
     ref, reason = _simple_script(root, arms[top])
+    oracle = _oracle_parser(root, args) if reason else None
+    if oracle is not None:
+        errors, unverified = _check_flat(rest, _Parser(oracle, None))
+        return [f"{error} for 'tartci {top}'" for error in errors], [
+            f"`tartci {top}`: {item}" for item in unverified]
     if ref is None:
         if reason and "leaves the checkout" in reason:
             return [f"tartci {top}: {reason}"], []
@@ -463,6 +470,25 @@ def _check_command(args: list[str], arms: dict[str, str], root: Path,
     errors, unverified = _check_flat(rest, parser)
     return [f"{error} for 'tartci {top}'" for error in errors], [
         f"`tartci {top}`: {item}" for item in unverified]
+
+
+def _oracle_parser(root: Path, args: list[str]) -> frozenset[str] | None:
+    """Ask the dispatcher for a parser surface when it provides one."""
+    dispatcher = root / "tartci"
+    if not dispatcher.is_file() or not (root / "scripts" / "tartci_describe.py").is_file():
+        return None
+    try:
+        result = subprocess.run([str(dispatcher), *args, "--describe"], cwd=root,
+                                capture_output=True, text=True, timeout=5, check=False)
+        data = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode or data.get("verified") is not True:
+        return None
+    options = data.get("options")
+    if not isinstance(options, list):
+        return None
+    return frozenset(item for item in options if isinstance(item, str))
 
 
 def _path_candidates(text: str):

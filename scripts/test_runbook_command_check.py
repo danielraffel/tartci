@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import os
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +75,22 @@ class RunbookCommandCheckTests(unittest.TestCase):
     def test_current_tree_has_no_findings(self) -> None:
         findings, _ = check.scan(Path(__file__).resolve().parents[1])
         self.assertEqual([], [str(f) for f in findings])
+
+    def test_dispatcher_describe_is_json_and_side_effect_free(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as state:
+            result = subprocess.run([str(root / "tartci"), "setup", "--describe"],
+                                    cwd=root, env={**os.environ, "TARTCI_HOME": state + "/home"},
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(0, result.returncode)
+            self.assertEqual(["setup"], json.loads(result.stdout)["argv"])
+            self.assertFalse(Path(state, "home").exists())
+
+    def test_oracle_describes_nested_host_parser(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        parser = check._oracle_parser(root, ["host", "quiet", "on", "--describe"])
+        self.assertIn("--until", parser)
+        self.assertIn("--reason", parser)
 
     def test_options_of_a_flat_parser_are_validated(self) -> None:
         findings, unverified = self.run_check(
