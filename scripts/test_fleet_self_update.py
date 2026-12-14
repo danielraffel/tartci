@@ -3092,6 +3092,23 @@ class LinuxHoldTests(Base):
             self.assertUpdated(self.apply())
         self.assertEqual(at_plan, [False, False, False])
 
+    def test_a_pool_state_write_during_the_wait_ends_the_hold_for_good(self) -> None:
+        at_plan, _ = self.watch()
+        calls = []
+
+        def operator_drains() -> None:
+            at_plan.append(self.hold().exists())
+            calls.append(1)
+            if len(calls) == 2:
+                self.hold().unlink()    # what any `pool drain` write does
+
+        self.sys.on_plan = operator_drains
+        self.sys.offplan = [12, 12, 12, 12, 0, 0]
+        self.sys.offplan_text = [plan_text(FORGE)] * 4 + ["plan", "plan"]
+        self.assertUpdated(self.apply())
+        self.assertEqual(at_plan[:2], [False, True])
+        self.assertFalse(any(at_plan[2:]), at_plan)
+
     def test_the_hold_names_the_writing_update(self) -> None:
         seen: list[str] = []
         self.sys.on_plan = lambda: self.hold().exists() and seen.append(self.hold().read_text())

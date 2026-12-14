@@ -6037,6 +6037,10 @@ class Run:
         holding = False
         while True:
             plan = tartci(self.cfg, self.sys, "pool", "off", "--plan", *self.flag)
+            if holding and not self._linux_hold_path().exists():
+                # Someone wrote the pool state since the last poll (any write
+                # removes the hold): it is no longer this update's drain.
+                hold_linux = False
             if plan.rc == 0:
                 if not holding:
                     break
