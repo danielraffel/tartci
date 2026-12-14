@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import os
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +75,52 @@ class RunbookCommandCheckTests(unittest.TestCase):
     def test_current_tree_has_no_findings(self) -> None:
         findings, _ = check.scan(Path(__file__).resolve().parents[1])
         self.assertEqual([], [str(f) for f in findings])
+
+    def test_dispatcher_describe_is_json_and_side_effect_free(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as state:
+            result = subprocess.run([str(root / "tartci"), "setup", "--describe"],
+                                    cwd=root, env={**os.environ, "TARTCI_HOME": state + "/home"},
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(0, result.returncode)
+            self.assertEqual(["setup"], json.loads(result.stdout)["argv"])
+            self.assertFalse(Path(state, "home").exists())
+
+    def test_oracle_refuses_a_command_that_routes_to_several_scripts(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        self.assertIsNone(check._oracle_parser(root, ["host", "quiet", "on"]))
+
+    def test_oracle_describes_a_single_script_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "tartci").write_text(
+                'case "${1:-help}" in\n  one) shift; python3 "$HERE/scripts/one.py" "$@" ;;\nesac\n')
+            (root / "scripts" / "one.py").write_text(
+                "import argparse\np = argparse.ArgumentParser()\np.add_argument('--alpha')\n")
+            import tartci_describe
+            data = tartci_describe.describe(root, ["one"])
+            self.assertTrue(data["verified"])
+            self.assertEqual(["--alpha"], data["options"])
+
+    def test_oracle_puts_describe_before_a_double_dash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "scripts" / "tartci_describe.py").write_text("")
+            dispatcher = root / "tartci"
+            dispatcher.write_text('#!/bin/sh\necho "{\\"verified\\": true, \\"options\\": [\\"$*\\"]}"\n')
+            dispatcher.chmod(0o755)
+            parser = check._oracle_parser(root, ["x", "a", "--", "cmd"])
+            self.assertEqual(frozenset(["x --describe a -- cmd"]), parser)
+
+    def test_describe_after_double_dash_is_not_intercepted(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as state:
+            result = subprocess.run([str(root / "tartci"), "help", "--", "--describe"],
+                                    cwd=root, env={**os.environ, "TARTCI_HOME": state + "/home"},
+                                    capture_output=True, text=True, check=False, timeout=20)
+            self.assertNotIn('"verified"', result.stdout)
 
     def test_options_of_a_flat_parser_are_validated(self) -> None:
         findings, unverified = self.run_check(
