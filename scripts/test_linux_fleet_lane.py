@@ -611,7 +611,7 @@ class GuestScriptTests(unittest.TestCase):
         for tool in ("awk", "tr", "bash", "grep", "sed"):
             (bin_dir / tool).symlink_to(next(
                 str(Path(d) / tool) for d in ("/usr/bin", "/bin") if (Path(d) / tool).exists()))
-        for tool in ("jq", "gh", "git", "usermod", "curl", "ssh-keygen"):
+        for tool in ("jq", "gh", "git", "usermod", "curl", "ssh-keygen", "shellcheck"):
             write_exe(bin_dir / tool, "exit 0\n")
         write_exe(bin_dir / "sudo", '[ "$1" = -n ] && shift\n[ "$#" -eq 1 ] && [ "$1" = true ] && exit 0\nexec "$@"\n')
         write_exe(bin_dir / "sshd", "echo 'authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2'\n")
