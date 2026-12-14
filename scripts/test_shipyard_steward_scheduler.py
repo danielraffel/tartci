@@ -531,7 +531,7 @@ class StewardSchedulerTests(unittest.TestCase):
                 self.plan_for("owner/one", [rearm(1)])
                 config = self.root / "signal-config.json"
                 self.write_config(config, mode=mode, timeout=30)
-                marker = "--apply" if mode == "live" else "--repo owner/one"
+                marker = "--apply" if mode == "live" else "--json runner carrier --repo owner/one"
                 process = subprocess.Popen(
                     self.argv(config, "signal-"),
                     env=self.environment(**slow, READY_FILE=str(ready), READY_ON=marker),
