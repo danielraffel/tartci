@@ -3324,7 +3324,19 @@ fleet`), and check GitHub's job history against it with
   main` whatever held it (a step-aside, a host fault, the rate limit, a pause),
   writes `self_update_behind` once per episode and opens one issue, at most
   one per host per 6 h (`behind-alert.json`, `behind-alert-last.json`; the last measured age is kept in `behind-skew.json` for attempts that stop before measuring). The
-  issue closes once the host is back inside 4 h. Demand is a queued
+  issue closes once the host is back inside 4 h. The behind-main age is also
+  `self_update_deferred_hours` in the status summary. Past 24 h, status and
+  the doctor show `self-update: DEFERRED ... past the 24 h alarm`, and the
+  lead is paged once a day while it lasts (`lead_relay`,
+  `self-update-deferred-lead-relay.json`). The issue alone was not enough:
+  m5studio's and m5's opened on 2026-12-07 and still read 2.8 h six days
+  later. Status and the doctor also name a cause that keeps coming back:
+  `self-update: RECURRING REFUSAL N of the last M attempts` when one refusal
+  makes up at least 3 of the last 10 apply attempts. Designed waits (a heavy
+  gate queue, yielding the turn to a peer) are left out of that count. They
+  are bounded elsewhere, and the real fault hides between them (m5studio's
+  `pool off` refusal of the Linux lane's `pool-off` phase came 7 times, never
+  twice in a row). Demand is a queued
   self-hosted *job* whose labels a registration of
   this host serves, for a workflow it names, at most 12 h old
   (`scripts/gate_job_demand.py`); runs carry no labels, so a run-level read

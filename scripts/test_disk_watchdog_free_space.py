@@ -109,6 +109,82 @@ class Fakes:
 
 @unittest.skipIf(tomllib is None, "reads the manifest with tomllib")
 class FreeFloorTests(unittest.TestCase):
+    def test_a_fast_free_space_burn_opens_one_alert_with_projection(self) -> None:
+        f = Fakes(self)
+        f.data(500)
+        f.now += 24 * 3600
+        row = f.data(450)["volumes"][0]
+        self.assertEqual(row["burn_rate_gib_per_day"], 50.0)
+        self.assertEqual(row["path"], "/Volumes/Data")
+        self.assertEqual(len(f.opened), 1)
+        title, body = f.opened[0]
+        self.assertIn("/Volumes/Data", title)
+        self.assertRegex(title, r"projected full in 21[0-9]\.\d hours")
+        self.assertIn("losing 50.0 GiB/day", body)
+        self.assertRegex(body, r"full in 21[0-9]\.\d hours")
+        self.assertEqual(f.events(), ["disk_free_burn_rate"])
+
+    def test_an_unreadable_pass_does_not_resolve_a_burn_episode(self) -> None:
+        f = Fakes(self)
+        f.data(500)
+        f.now += 24 * 3600
+        f.data(450)
+        self.assertEqual(len(f.opened), 1)
+        f.free["/Volumes/Data"] = None
+        row = f.pass_()["volumes"][0]
+        self.assertEqual(row["status"], "unknown")
+        self.assertEqual(f.closed, [])
+        f.data(449)
+        self.assertEqual(f.closed, [])
+        self.assertEqual(len(f.opened), 1, msg="the same episode must not reopen")
+
+    def test_a_resolved_burn_does_not_lend_its_start_to_the_next_one(self) -> None:
+        f = Fakes(self)
+        f.data(500)
+        f.now += 24 * 3600
+        first = f.data(450)["volumes"][0]["burn_episode_since"]
+        f.now += 7 * 3600
+        self.assertIsNone(f.data(450)["volumes"][0]["burn_episode_since"])
+        self.assertEqual(f.closed, ["101"])
+        f.now += 24 * 3600
+        second = f.data(400)["volumes"][0]["burn_episode_since"]
+        self.assertEqual(len(f.opened), 2)
+        self.assertNotEqual(second, first)
+
+    def test_the_burn_alert_does_not_overwrite_the_floor_alert_result(self) -> None:
+        f = Fakes(self)
+        f.data(500)
+        f.now += 24 * 3600
+        f.data(450)
+        row = f.data(150)["volumes"][0]
+        self.assertEqual(row["status"], "low")
+        self.assertIsNotNone(row["issue"])
+        self.assertNotEqual(row["issue"], row["burn_issue"])
+
+    def test_a_short_spike_that_is_freed_is_not_a_burn(self) -> None:
+        f = Fakes(self)
+        f.data(500)
+        f.now += 3600
+        f.data(440)  # 60 GiB in an hour would project to 1440 GiB/day
+        self.assertEqual(f.opened, [])
+        self.assertEqual(f.events(), [])
+
+    def test_samples_are_kept_at_a_coarse_spacing(self) -> None:
+        f = Fakes(self)
+        for _ in range(30):
+            f.data(500)
+        saved = json.loads(next(f.state.glob("free-*.json")).read_text())["samples"]
+        self.assertLessEqual(len(saved), 3)
+
+    def test_a_flat_free_space_series_does_not_open_a_burn_alert(self) -> None:
+        f = Fakes(self)
+        f.data(500)
+        f.now += 24 * 3600
+        row = f.data(500)["volumes"][0]
+        self.assertEqual(row["burn_rate_gib_per_day"], 0.0)
+        self.assertEqual(f.opened, [])
+        self.assertEqual(f.events(), [])
+
     def test_below_the_floor_opens_one_issue_naming_the_floor_and_top_dirs(self) -> None:
         f = Fakes(self)
         self.assertEqual(f.data(500)["volumes"][0]["status"], "ok")

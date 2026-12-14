@@ -757,7 +757,12 @@ def summary(home: Path | None = None) -> dict:
     aged = skew_stale_note(skew)
     if aged:
         problem = f"{problem}; skew {aged}" if problem else f"skew {aged}"
-    return {"skew": skew, "last": last, "lines": status_lines(state), "problem": problem}
+    for extra in (deferred_alarm_line(state), recurring_refusal_line(state)):
+        if extra:
+            problem = f"{problem}; {extra}" if problem else extra
+    return {"skew": skew, "last": last, "lines": status_lines(state), "problem": problem,
+            "self_update_deferred_hours": deferred_hours(skew),
+            "recurring_refusal": recurring_refusal(state)}
 
 
 def load_config(home: Path, settings: Path | None = None) -> Config:
@@ -7249,7 +7254,103 @@ def status_lines(state_dir: Path, sys_: System | None = None) -> list[str]:
     halted = halt_reason(state_dir)
     if halted:
         lines.append(halted)
+    deferred = deferred_alarm_line(state_dir, sys_.now() if sys_ else None)
+    if deferred:
+        recurring = recurring_refusal_line(state_dir)
+        lines.append(deferred)
+        try:
+            import lead_relay
+            host = os.environ.get("TARTCI_HOST_ID") or os.uname().nodename.split(".")[0]
+            lead_relay.page(state_dir / "self-update-deferred-lead-relay.json", host,
+                            "self_update_deferred",
+                            f"{deferred}" + (f"; {recurring}" if recurring else ""))
+        except Exception:
+            pass
+    recurring = recurring_refusal_line(state_dir)
+    if recurring:
+        lines.append(recurring)
     return lines
+
+
+# Recurring refusal: the same refusal this many times among the last
+# RECURRING_WINDOW apply attempts. Interleaved designed waits (a heavy gate
+# queue, which QUEUE_HEAVY_MAX_DEFER_SECONDS bounds, and yielding the turn to
+# a host that waited longer) are skipped, not counted: on m5studio 2026-12-13
+# "pool off refused ... unrecognised heartbeat phase 'pool-off'" recurred 7
+# times between heavy-queue step-asides, so no run of identical refusals ever
+# formed and nothing named the cause.
+RECURRING_WINDOW = 10
+RECURRING_MIN = 3
+_DESIGNED_WAITS = ("gate queue is heavy", "yielding the update turn")
+# Deferred this long behind main pages the lead once a day while it lasts.
+DEFERRED_ALARM_HOURS = 24.0
+
+
+def _refusal_key(error: str) -> str:
+    """A refusal's identity: its first line with numbers, times and SHAs folded."""
+    first = error.strip().splitlines()[0] if error.strip() else ""
+    first = re.sub(r"\b[0-9a-f]{12,40}\b", "<sha>", first)
+    first = re.sub(r"\d+(\.\d+)?", "N", first)
+    return first[:160]
+
+
+def recurring_refusal(state_dir: Path) -> dict | None:
+    """The refusal that keeps recurring across recent attempts, or None.
+
+    {"count", "window", "reason", "last"}: the most frequent refusal among the
+    last RECURRING_WINDOW apply attempts that were not a designed wait, when it
+    recurs at least RECURRING_MIN times. A successful update ends the window.
+    """
+    recent: list[dict] = []
+    for _, value in reversed(_attempts(state_dir)):
+        if value.get("mode") != "apply":
+            continue
+        status = value.get("status")
+        if status in ("updated", "current", "ok", "success", "succeeded"):
+            break
+        error = str(value.get("error") or "")
+        if status not in ("refused", "failed", "rolled_back") or not error:
+            continue
+        if any(wait in error for wait in _DESIGNED_WAITS):
+            continue
+        recent.append(value)
+        if len(recent) >= RECURRING_WINDOW:
+            break
+    counts: dict[str, list[dict]] = {}
+    for value in recent:
+        counts.setdefault(_refusal_key(str(value.get("error"))), []).append(value)
+    if not counts:
+        return None
+    key, rows = max(counts.items(), key=lambda item: len(item[1]))
+    if len(rows) < RECURRING_MIN:
+        return None
+    return {"count": len(rows), "window": len(recent), "reason": key,
+            "last": str(rows[0].get("error"))[:400]}
+
+
+def recurring_refusal_line(state_dir: Path) -> str | None:
+    found = recurring_refusal(state_dir)
+    if not found:
+        return None
+    return (f"self-update: RECURRING REFUSAL {found['count']} of the last {found['window']} "
+            f"attempts (designed waits not counted); fix this cause: {found['last'][:240]}")
+
+
+def deferred_hours(skew: dict | None, now: float | None = None) -> float | None:
+    """Hours a soaked main commit has waited for this host (None if unmeasured)."""
+    if not isinstance(skew, dict):
+        return None
+    now = time.time() if now is None else now
+    behind = behind_main_seconds(skew, int(skew.get("soak_seconds") or 0), now)
+    return None if behind is None else round(behind / 3600, 1)
+
+
+def deferred_alarm_line(state_dir: Path, now: float | None = None) -> str | None:
+    hours = deferred_hours(_read_json(state_dir / "skew.json"), now)
+    if hours is None or hours <= DEFERRED_ALARM_HOURS:
+        return None
+    return (f"self-update: DEFERRED {hours:.1f} h behind main, past the "
+            f"{DEFERRED_ALARM_HOURS:g} h alarm")
 
 
 def signing_blocked(state_dir: Path) -> str | None:

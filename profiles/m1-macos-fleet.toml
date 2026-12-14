@@ -376,6 +376,32 @@ label = "vellum-build-macos"
 workflow = "Locked macOS GPU proof"
 runner_group_id = 8
 
+# fleet-handbook `ci` on ephemeral Linux VMs, a second server for the lane
+# m5studio runs (see that profile for the isolation model and rollback). The
+# label is the same, so GitHub hands a queued job to whichever host has a free
+# VM. One 2-core VM within this host's non-gate budget of 3 cores; never a
+# macOS slot and never gate cores.
+# Declared disabled: the host needs three steps only the owner can take before
+# the supervisor will start (the root-owned setuid Softnet copy, the bootpd
+# lease record, and the `fleet-handbook-linux-build` golden). Set enabled = true
+# in the change that follows them (docs/runbook.md, Isolated Linux lanes).
+[[linux_lane]]
+id = "fleet-handbook-ci"
+enabled = false
+repo = "danielraffel/fleet-handbook"
+workflow = "ci"
+labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
+golden = "fleet-handbook-linux-build"
+runner_group_id = 1
+vm_cores = 2
+supervisors = 1
+host_non_gate_cores = 3
+max_job_seconds = 3600
+min_runner_version = "2.338.2"
+golden_checks = "fleet-ci"
+queued_alarm_seconds = 1800
+runner_idle_timeout_seconds = 300
+
 # The support LaunchAgents this host carries (scripts/support_agents.py).
 # Self-update renders and compares them after every update; with bootstrap =
 # false it only reports, and installs or changes nothing.

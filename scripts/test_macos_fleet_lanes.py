@@ -1344,7 +1344,10 @@ class MacosFleetLaneTests(unittest.TestCase):
                           "m5studio.fleet-handbook-ci.plist",
                           "com.danielraffel.tartci.tart-runner-linux-fleet."
                           "m5studio.fleet-handbook-ci.slot2.plist"]
-                         if host_id == "m5studio" else []),
+                         if host_id == "m5studio" else
+                         [f"com.danielraffel.tartci.tart-runner-linux-fleet."
+                          f"{host_id}.fleet-handbook-ci.plist"]
+                         if host_id == "m5" else []),
                     )
                     receipt_dirs = {
                         value["EnvironmentVariables"]["TARTCI_DISK_DENIAL_RECEIPT_DIR"]
@@ -2116,7 +2119,9 @@ class MacosFleetLaneTests(unittest.TestCase):
             agents = root / "agents"
             agents.mkdir()
             config = root / "fleet.toml"
-            config.write_text(CONFIG.read_text().replace("/Users/danielraffel", str(home))
+            base = re.sub(r"^\[\[linux_lane\]\]\n(?:(?!^\[).*\n)*", "",
+                          CONFIG.read_text(), flags=re.MULTILINE)
+            config.write_text(base.replace("/Users/danielraffel", str(home))
                               + "\n" + lane_block.group(0))
             render = subprocess.run(
                 [str(ROOT / "tartci"), "fleet-macos", "render", str(config), "--output", str(agents)],
@@ -4719,7 +4724,8 @@ class OverflowHostTests(unittest.TestCase):
     @staticmethod
     def envs(data: dict) -> dict:
         return {name: plistlib.loads(body)["EnvironmentVariables"]
-                for name, body in fleet.rendered_plists(data).items()}
+                for name, body in fleet.rendered_plists(data).items()
+                if ".tart-runner-linux-fleet." not in name}
 
     def test_default_hosts_are_unchanged(self) -> None:
         data = fleet.load(HOST_CONFIGS["m5"])
