@@ -991,8 +991,9 @@ def watch_free(directory: pathlib.Path, now: float, *, issue: Any = None, close:
         if burn_active:
             burn_since = burn_since or _iso(now)
             state["burn_since"] = burn_since
-        else:
+        elif free is not None:
             burn_since = None
+            state.pop("burn_since", None)
         need = floor["floor_gb"] * (1 + FREE_MARGIN)
         if free is None:
             status = "unknown"
@@ -1042,7 +1043,10 @@ def watch_free(directory: pathlib.Path, now: float, *, issue: Any = None, close:
                             "hours_to_full": round(float(hours_to_full), 1),
                             "since": burn_since}, now)
 
-        burn_out = host_off.episode_alert(
+        # An unreadable pass is not a reading: it neither opens nor resolves a
+        # burn episode, so a probe timeout cannot close an alert and let the next
+        # good sample open a duplicate.
+        burn_out: Dict[str, Any] = {} if free is None else host_off.episode_alert(
             directory / f"alert-burn-{_key(path)}.json",
             active=burn_active, resolved=not burn_active, since=burn_since,
             raise_event=raise_burn_event,

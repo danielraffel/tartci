@@ -124,6 +124,33 @@ class FreeFloorTests(unittest.TestCase):
         self.assertRegex(body, r"full in 21[0-9]\.\d hours")
         self.assertEqual(f.events(), ["disk_free_burn_rate"])
 
+    def test_an_unreadable_pass_does_not_resolve_a_burn_episode(self) -> None:
+        f = Fakes(self)
+        f.data(500)
+        f.now += 24 * 3600
+        f.data(450)
+        self.assertEqual(len(f.opened), 1)
+        f.free["/Volumes/Data"] = None
+        row = f.pass_()["volumes"][0]
+        self.assertEqual(row["status"], "unknown")
+        self.assertEqual(f.closed, [])
+        f.data(449)
+        self.assertEqual(f.closed, [])
+        self.assertEqual(len(f.opened), 1, msg="the same episode must not reopen")
+
+    def test_a_resolved_burn_does_not_lend_its_start_to_the_next_one(self) -> None:
+        f = Fakes(self)
+        f.data(500)
+        f.now += 24 * 3600
+        first = f.data(450)["volumes"][0]["burn_episode_since"]
+        f.now += 2 * 3600
+        self.assertIsNone(f.data(450)["volumes"][0]["burn_episode_since"])
+        self.assertEqual(f.closed, ["101"])
+        f.now += 24 * 3600
+        second = f.data(400)["volumes"][0]["burn_episode_since"]
+        self.assertEqual(len(f.opened), 2)
+        self.assertNotEqual(second, first)
+
     def test_a_flat_free_space_series_does_not_open_a_burn_alert(self) -> None:
         f = Fakes(self)
         f.data(500)
