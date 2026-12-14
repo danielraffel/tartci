@@ -273,6 +273,21 @@ class SupervisorHeartbeatTests(unittest.TestCase):
         self.assertIn("linux_heartbeat waiting-lease", loop)
         self.assertIn("linux_heartbeat waiting", loop)
 
+    def test_a_running_job_keeps_the_persistent_heartbeat_fresh(self) -> None:
+        text = RUNNER.read_text()
+        loop = text[text.index("while true; do", text.index("if [ \"$LOOP\" = 1 ]")):]
+        start = loop.index("linux_job_keepalive_start")
+        run = loop.index('run_one "$i"')
+        stop = loop.index("linux_job_keepalive_stop", run)
+        self.assertLess(start, run)
+        self.assertLess(run, stop)
+        # A finished job leaves a current idle heartbeat, not the last stale one.
+        self.assertIn("linux_heartbeat waiting", loop[loop.index('if run_one "$i"'):])
+        self.assertEqual(heartbeat_phases.classify("job-active"), heartbeat_phases.BUSY)
+        body = text[text.index("linux_job_keepalive_start(){"):text.index("MAX_JOB_SECS=")]
+        self.assertIn("linux_heartbeat job-active", body)
+        self.assertIn('kill -0 "$owner"', body)
+
     def test_only_the_loop_supervisor_writes_the_startup_heartbeat(self) -> None:
         # One-shot, smoke and early-failure exits must not leave a persistent
         # heartbeat: the EXIT cleanup only removes per-VM state.
