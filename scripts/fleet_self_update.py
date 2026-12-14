@@ -3555,7 +3555,8 @@ PEER_STORE_HEALTH_COMMAND = capacity_floor.PEER_STORE_HEALTH_COMMAND
 
 
 def on_demand_supply(cfg: Config, sys_: System, me: str,
-                     wanted: list[tuple[str, str | None]]) -> tuple[dict[str, list[str]], list[str]]:
+                     wanted: list[tuple[str, str | None]],
+                     blockers: set[str] | None = None) -> tuple[dict[str, list[str]], list[str]]:
     """Which wanted labels another host can serve by minting a runner on demand.
 
     On an ephemeral JIT fleet a runner exists only while it holds a job, so
@@ -3564,6 +3565,8 @@ def on_demand_supply(cfg: Config, sys_: System, me: str,
     PUBLISHES a registration for it (main's advertised-labels.json) and that
     host's supervisors are all verified running, fleet-ready and not blocked.
     Returns ({label: [evidence]}, [why each uncovered label is uncovered]).
+    `blockers`, when given, collects the host ids that publish an uncovered
+    label but cannot mint it right now.
     """
     registrations = [r for r in published_supply(cfg, sys_).get("registrations", [])
                      if isinstance(r, dict) and isinstance(r.get("host_id"), str)
@@ -3610,9 +3613,99 @@ def on_demand_supply(cfg: Config, sys_: System, me: str,
                 covered.setdefault(label, []).append(host_id)
             else:
                 reasons.append(f"{host_id} {why}")
+                if blockers is not None:
+                    blockers.add(host_id)
         if label not in covered:
             missing.append(f"{label}: " + "; ".join(reasons))
     return covered, missing
+
+
+# A host refused as the last server of a label whose only other publisher
+# cannot mint it (not ready, paused, halted) is waiting on a peer that is not
+# coming back by itself. After this long it may take the turn anyway, but
+# only if no such peer has waited longer: two hosts that each read the other
+# as their last server would otherwise stay behind main together (m3 for
+# 130.7 h in December 2026). An update takes minutes, so the label is
+# unserved for that long at most.
+LAST_SERVER_TIE_BREAK_SECONDS = 6 * 3600
+PLACE_ASIDE_SEPARATOR = "--- waiting-aside ---"
+PLACE_ACTIVE_SEPARATOR = "--- active ---"
+PEER_PLACE_COMMAND = (
+    'd="${TARTCI_HOME:-$HOME/.tartci}/state/self-update"; date +%s; '
+    'cat "$d/waiting.json" 2>/dev/null || true; echo; '
+    f'echo "{PLACE_ASIDE_SEPARATOR}"; cat "$d/waiting-aside.json" 2>/dev/null || true; echo; '
+    f'echo "{PLACE_ACTIVE_SEPARATOR}"; cat "$d/active.json" 2>/dev/null || true')
+
+
+def read_peer_place(sys_: System, host_id: str, target: str) -> tuple[float | None, str | None]:
+    """(oldest `since` among the peer's waiting tickets, why it cannot be read).
+
+    Both the published ticket and the one kept privately while stepped aside
+    count: a host the floor refuses keeps only the second. A peer with a live
+    update marker is reported unreadable-for-this-purpose, since it holds the
+    turn.
+    """
+    ssh = peer_ssh(target)
+    if ssh is None:
+        return None, refused_destination(host_id, target)
+    result = sys_.run([*ssh, PEER_PLACE_COMMAND], timeout=60)
+    first, _, rest = result.out.partition("\n")
+    if result.rc != 0 or not first.strip().isdigit():
+        return None, f"{host_id} waiting tickets unreadable (exit {result.rc})"
+    clock = int(first.strip())
+    rest, _, active_text = rest.partition(PLACE_ACTIVE_SEPARATOR)
+    published, _, aside = rest.partition(PLACE_ASIDE_SEPARATOR)
+    try:
+        active = json.loads(active_text) if active_text.strip() else None
+    except json.JSONDecodeError:
+        return None, f"{host_id} update marker unreadable"
+    if isinstance(active, dict) and clock - float(active.get("ts", 0)) < ACTIVE_MARKER_TTL:
+        return None, f"{host_id} is self-updating"
+    sinces = []
+    for text in (published, aside):
+        if not text.strip():
+            continue
+        try:
+            ticket = json.loads(text)
+        except json.JSONDecodeError:
+            return None, f"{host_id} waiting ticket unreadable"
+        if isinstance(ticket, dict) and isinstance(ticket.get("since"), (int, float)):
+            sinces.append(float(ticket["since"]))
+    return (min(sinces) if sinces else None), None
+
+
+def last_server_tie_break(cfg: Config, sys_: System, me: str,
+                          wanted: list[tuple[str, str | None]],
+                          blockers: set[str]) -> str | None:
+    """The rule text when this host may take down the last server, else None.
+
+    Every condition must hold: some peer is the blocker; this host has waited
+    LAST_SERVER_TIE_BREAK_SECONDS; every blocker's tickets can be read; and no
+    blocker has waited longer (equal waits go to the lower host id). Anything
+    unreadable keeps the refusal.
+    """
+    if not blockers:
+        return None
+    ticket = waiting_ticket(cfg)
+    if not ticket or not isinstance(ticket.get("since"), (int, float)):
+        return None
+    mine = float(ticket["since"])
+    waited = sys_.now() - mine
+    if waited < LAST_SERVER_TIE_BREAK_SECONDS:
+        return None
+    peers = published_peers(cfg, sys_)
+    for host_id in sorted(blockers):
+        target = peers.get(host_id) or SSH_ALIAS_CONVENTION.format(host_id=host_id)
+        theirs, why = read_peer_place(sys_, host_id, target)
+        if why is not None:
+            return None
+        if theirs is not None and (theirs, host_id) < (mine, me):
+            return None
+    labels = ", ".join(label for label, _ in wanted)
+    return (f"--allow-last-serving-host: tie-break: no other host can mint {labels}, this host "
+            f"has waited {waited / 3600:.1f} h (at least "
+            f"{LAST_SERVER_TIE_BREAK_SECONDS // 3600} h) and no blocking peer "
+            f"({', '.join(sorted(blockers))}) has waited longer (rule: last-server tie-break)")
 
 
 def floor_decision(cfg: Config, sys_: System, me: str = "") -> tuple[bool, str]:
@@ -3632,8 +3725,13 @@ def floor_decision(cfg: Config, sys_: System, me: str = "") -> tuple[bool, str]:
     blocked = [f for f in last if f.get("label") not in cfg.idle_by_design]
     if blocked:
         wanted = list(dict.fromkeys((f["label"], f.get("repo") or None) for f in blocked))
-        covered, missing = on_demand_supply(cfg, sys_, me, wanted) if me else ({}, [])
+        blockers: set[str] = set()
+        covered, missing = (on_demand_supply(cfg, sys_, me, wanted, blockers)
+                            if me else ({}, []))
         if missing or not covered:
+            tie = last_server_tie_break(cfg, sys_, me, wanted, blockers) if me else None
+            if tie:
+                return True, tie
             detail = ("; ".join(missing) if missing
                       else "this host's identity is unknown, so peers cannot be told apart")
             raise Refused(f"this host is the last server of "
