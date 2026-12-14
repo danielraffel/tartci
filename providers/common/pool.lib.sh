@@ -108,6 +108,8 @@ tartci_pool_read_state() {
 tartci_pool_write_state() {
   local v="$1" f="${2:-$TARTCI_POOL_STATE_FILE}"
   case "$v" in on|draining|off) ;; *) return 2 ;; esac
+  # Any pool transition ends a self-update's Linux hold.
+  rm -f "$TARTCI_POOL_LINUX_HOLD_FILE" 2>/dev/null || true
   mkdir -p "$(dirname "$f")"
   local tmp="${f}.tmp.$$"
   printf '%s\n' "$v" > "$tmp"
@@ -163,10 +165,15 @@ tartci_pool_admission_open() {
 tartci_pool_admission_open_linux() {
   tartci_pool_admission_open && return 0
   [ "$(tartci_pool_read_state)" = draining ] || return 1
-  local f="$TARTCI_POOL_LINUX_HOLD_FILE" at now
+  local f="$TARTCI_POOL_LINUX_HOLD_FILE" at pid now
   [ -f "$f" ] || return 1
-  at="$(tr -d '[:space:]' < "$f" 2>/dev/null)"
-  case "$at" in ''|*[!0-9]*) return 1 ;; esac
+  # "<epoch> <pid of the self-update that wrote it>". Digits only and no
+  # leading zero: bash arithmetic reads 089 as a bad octal and exits the shell.
+  { read -r at pid; } < "$f" 2>/dev/null || return 1
+  case "$at" in ''|*[!0-9]*|0?*) return 1 ;; esac
+  case "$pid" in ''|*[!0-9]*|0*) return 1 ;; esac
+  [ "${#at}" -le 12 ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
   now="$(date +%s)"
   [ "$at" -le "$now" ] && [ $(( now - at )) -le "$TARTCI_POOL_LINUX_HOLD_TTL" ]
 }

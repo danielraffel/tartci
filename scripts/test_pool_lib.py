@@ -946,29 +946,60 @@ class ProviderAdmissionContractTests(unittest.TestCase):
             (Path(td) / "part").write_text(participation + "\n")
             if hold is not None:
                 (Path(td) / "hold").write_text(hold + "\n")
+            # The runner's exact form: a crash here kills the supervisor.
             proc = _bash(
                 f"source {LIB}; tartci_pool_admission_open; echo any=$?; "
-                "tartci_pool_admission_open_linux; echo linux=$?",
+                "if ! tartci_pool_admission_open_linux; then echo linux=1; else echo linux=0; fi",
                 env,
             )
             return proc.stdout.split()
 
+    def alive(self) -> str:
+        return str(os.getpid())
+
+    def dead_pid(self) -> str:
+        child = subprocess.Popen(["true"])
+        child.wait()
+        return str(child.pid)
+
     def test_linux_keeps_admitting_while_a_drain_waits_only_on_macos(self) -> None:
         import time
-        fresh = str(int(time.time()))
+        fresh = f"{int(time.time())} {self.alive()}"
         # Control: the pool-wide gate still refuses the same drain.
         self.assertEqual(self.linux_open("draining", fresh), ["any=1", "linux=0"])
 
     def test_linux_hold_never_opens_an_off_pool_or_a_stale_or_missing_hold(self) -> None:
         import time
-        fresh = str(int(time.time()))
-        stale = str(int(time.time()) - 3600)
-        self.assertEqual(self.linux_open("off", fresh), ["any=1", "linux=1"])
-        self.assertEqual(self.linux_open("draining", stale), ["any=1", "linux=1"])
-        self.assertEqual(self.linux_open("draining", None), ["any=1", "linux=1"])
-        self.assertEqual(self.linux_open("draining", "soon"), ["any=1", "linux=1"])
-        self.assertEqual(self.linux_open("draining", str(int(time.time()) + 3600)),
+        now, pid = int(time.time()), self.alive()
+        closed = ["any=1", "linux=1"]
+        self.assertEqual(self.linux_open("off", f"{now} {pid}"), closed)
+        self.assertEqual(self.linux_open("draining", f"{now - 3600} {pid}"), closed)
+        self.assertEqual(self.linux_open("draining", None), closed)
+        self.assertEqual(self.linux_open("draining", f"{now + 3600} {pid}"), closed)
+
+    def test_a_malformed_hold_reads_closed_and_never_kills_the_runner(self) -> None:
+        import time
+        now, pid = int(time.time()), self.alive()
+        closed = ["any=1", "linux=1"]
+        for bad in ("soon", f"089 {pid}", f"0{now} {pid}", f"{now}", f"{now} 0",
+                    f"{now} x", "9" * 23 + f" {pid}", f"{now} 0{pid}", ""):
+            with self.subTest(hold=bad):
+                self.assertEqual(self.linux_open("draining", bad), closed)
+
+    def test_a_hold_from_a_dead_update_reads_closed(self) -> None:
+        import time
+        self.assertEqual(self.linux_open("draining", f"{int(time.time())} {self.dead_pid()}"),
                          ["any=1", "linux=1"])
+
+    def test_any_pool_state_write_removes_the_hold(self) -> None:
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            hold = Path(td) / "hold"
+            hold.write_text(f"{int(time.time())} {self.alive()}\n")
+            env = {"TARTCI_POOL_STATE_FILE": str(Path(td) / "state"),
+                   "TARTCI_POOL_LINUX_HOLD_FILE": str(hold)}
+            _bash(f"source {LIB}; tartci_pool_write_state draining", env)
+            self.assertFalse(hold.exists())
 
     def test_an_open_pool_is_open_for_linux_without_a_hold(self) -> None:
         self.assertEqual(self.linux_open("on", None, participation="1"), ["any=0", "linux=0"])

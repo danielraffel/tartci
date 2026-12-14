@@ -3070,6 +3070,39 @@ class LinuxHoldTests(Base):
         self.assertTrue(all(at_plan[1:10]), at_plan)
         self.assertFalse(any(at_plan[11:]), at_plan)
 
+    def test_a_hold_left_by_a_dead_update_is_not_honoured_by_the_next_wait(self) -> None:
+        at_plan, _ = self.watch()
+        self.hold().parent.mkdir(parents=True, exist_ok=True)
+        self.hold().write_text(f"{NOW} 1\n")
+        self.sys.offplan = [12, 0, 0]
+        self.sys.offplan_text = [plan_text(LINUX_BUSY), "plan", "plan"]
+        self.assertUpdated(self.apply())
+        self.assertFalse(at_plan[0], at_plan)
+
+    def test_a_wait_that_is_not_this_updates_own_drain_never_opens_the_hold(self) -> None:
+        at_plan, _ = self.watch()
+        original = su.Run._wait_idle_held
+
+        def without_hold(run, *, allow_now=False, hold_linux=False):
+            return original(run, allow_now=allow_now, hold_linux=False)
+
+        self.sys.offplan = [12, 12, 0]
+        self.sys.offplan_text = [plan_text(FORGE), plan_text(FORGE), "plan"]
+        with mock.patch.object(su.Run, "_wait_idle_held", without_hold):
+            self.assertUpdated(self.apply())
+        self.assertEqual(at_plan, [False, False, False])
+
+    def test_the_hold_names_the_writing_update(self) -> None:
+        seen: list[str] = []
+        self.sys.on_plan = lambda: self.hold().exists() and seen.append(self.hold().read_text())
+        self.sys.offplan = [12, 12, 0, 0]
+        self.sys.offplan_text = [plan_text(FORGE), plan_text(FORGE), "plan", "plan"]
+        self.assertUpdated(self.apply())
+        self.assertTrue(seen)
+        for text in seen:
+            epoch, pid = text.split()
+            self.assertEqual(int(pid), os.getpid())
+
     def test_hold_is_removed_when_the_wait_times_out(self) -> None:
         self.watch()
         self.sys.offplan = [12]

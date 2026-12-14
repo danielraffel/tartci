@@ -5709,7 +5709,9 @@ class Run:
             raise Refused(f"pool drain refused: {drain.text}")
         self.receipt.step("drain", drain.text[:300])
         self.phase = "wait-idle"
-        self._wait_idle()
+        # Only this update's own drain may open the Linux hold: a drain set by
+        # the runner breaker or an operator is not the update's to relax.
+        self._wait_idle(hold_linux=True)
         if "--launch-helper-source" in self.install_args:
             # The drain can take an hour; check the store again right before
             # anything stops. A Refused here undoes the drain with nothing
@@ -6009,7 +6011,7 @@ class Run:
             if open_:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
-                tmp.write_text(f"{int(self.sys.now())}\n")
+                tmp.write_text(f"{int(self.sys.now())} {os.getpid()}\n")
                 os.replace(tmp, path)
             else:
                 path.unlink(missing_ok=True)
@@ -6018,13 +6020,15 @@ class Run:
             # exactly as before.
             pass
 
-    def _wait_idle(self, *, allow_now: bool = False) -> None:
+    def _wait_idle(self, *, allow_now: bool = False, hold_linux: bool = False) -> None:
+        # A hold left by an update that died is not this wait's to honour.
+        self._linux_hold(False)
         try:
-            self._wait_idle_held(allow_now=allow_now)
+            self._wait_idle_held(allow_now=allow_now, hold_linux=hold_linux)
         finally:
             self._linux_hold(False)
 
-    def _wait_idle_held(self, *, allow_now: bool = False) -> None:
+    def _wait_idle_held(self, *, allow_now: bool = False, hold_linux: bool = False) -> None:
         started = self.sys.now()
         deadline = started + self.cfg.wait_seconds
         waiting_on: list[str] | None = None
@@ -6073,7 +6077,7 @@ class Run:
             # Stop admitting Linux work for the last third of the budget, so a
             # job the hold let in cannot outlast the deadline the macOS lane
             # was still inside.
-            holding = (now < deadline - self.cfg.wait_seconds // 3
+            holding = (hold_linux and now < deadline - self.cfg.wait_seconds // 3
                        and any("tart-runner-macos" in row.split(":", 1)[0] for row in busy_rows))
             self._linux_hold(holding)
             busy = busy_rows + [f"unknown heartbeat phase {phase!r}" for phase in unknown_phases]
