@@ -50,6 +50,14 @@ registers a one-job runner in the VM; GitHub assigns the job
 job finishes -> VM deleted, lease released
 ```
 
+Agent builds can use `tartci run --anywhere -- CMD...`. It ranks m1, m3 and
+m5 by live lease headroom, skips reserved hosts, and creates a detached
+worktree at the selected commit before invoking `leased-build`. The commit
+must already be on `origin`. Set `TARTCI_ANYWHERE_REPO` on the hosts when their
+checkout path differs; worktrees go under `TARTCI_ANYWHERE_WORKTREES`, else
+`PULP_WORKTREES_ROOT`, else next to that checkout. A host with no lease within
+60 seconds hands over to the next one.
+
 - **macOS and Linux** guests run on [Tart](https://github.com/openai/tart)
   (Apple Virtualization).
 - **Windows** guests run on QEMU, since Apple Virtualization cannot install

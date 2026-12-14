@@ -22,6 +22,7 @@ would do; **write** changes host state.
 | `tartci governor show\|explain\|fleet\|keys` | read | the per-host governor config |
 | `tartci leases status` | read | host lease store |
 | `tartci leases stats` | read | host lease store (`events.jsonl`) |
+| `tartci run --anywhere -- CMD...` | write | choose m1, m3 or m5 by lease headroom, create an exact-commit remote worktree, and run under `leased-build` |
 | `tartci pool status [--json] [--require-ready] [--require-serving]` | read | admission state and participation |
 | `tartci pool status --usage [--range 24h] [--json]` | read | slot occupancy, idle-with-demand, discards, per-phase VM time |
 | `tartci fleet capacity --repo OWNER/REPO --target LABEL [--profile ABS] [--json]` | read | embedded-evidence, profile-bound observation receipt (`auth_method=untrusted_local`); unknown state fails closed |
