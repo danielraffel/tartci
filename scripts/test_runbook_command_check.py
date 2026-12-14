@@ -24,6 +24,7 @@ case \"${1:-help}\" in
   bare) shift; tartci_verified_python_run \"$HERE/scripts/bare.py\" \"$@\" ;;
   gone) shift; tartci_verified_python_run \"$HERE/scripts/gone.py\" \"$@\" ;;
   ownership) shift; tartci_verified_python_run \"$HERE/scripts/ownership.py\" \"$@\" ;;
+  multiple) shift; tartci_verified_python_run \"$HERE/scripts/multiple.py\" \"$@\" ;;
   escape) shift; tartci_verified_python_run \"$HERE/scripts/../../outside.py\" \"$@\" ;;
   link) shift; tartci_verified_python_run \"$HERE/scripts/link.py\" \"$@\" ;;
   shellfn) shift; cmd_shellfn \"$@\" ;;
@@ -44,6 +45,7 @@ SCRIPTS = {
     "broken.py": "def (:\n",
     "bare.py": "from helpers import build\nparser = build()\n",
     "ownership.py": "import argparse\n\nclass Other:\n    def add_argument(self, *args):\n        pass\n\nparser = argparse.ArgumentParser()\nother = Other()\nother.add_argument('--other-only')\nparser.add_argument('--json')\n",
+    "multiple.py": "import argparse\nprimary = argparse.ArgumentParser()\nhelper = argparse.ArgumentParser()\nhelper.add_argument('--helper-only')\nprimary.add_argument('--json')\n",
 }
 
 
@@ -139,6 +141,10 @@ class RunbookCommandCheckTests(unittest.TestCase):
         self.assert_unverified_not_accepted(
             "tartci ownership --other-only", "option ownership cannot be resolved")
 
+    def test_multiple_argument_parsers_are_not_merged(self) -> None:
+        self.assert_unverified_not_accepted(
+            "tartci multiple --helper-only", "multiple ArgumentParser objects")
+
     def test_missing_scripts_and_shell_dispatch_are_reported(self) -> None:
         self.assert_unverified_not_accepted("tartci gone --x", "is missing")
         self.assert_unverified_not_accepted("tartci shellfn sub --x", "shell code")
@@ -187,6 +193,12 @@ class RunbookCommandCheckTests(unittest.TestCase):
         messages = [str(f) for f in check.scan(root)[0]]
         self.assertEqual(1, len(messages), messages)
         self.assertIn("path leaves the checkout: scripts/*.py", messages[0])
+
+    def test_unexpected_fleet_runtime_paths_are_not_exempt(self) -> None:
+        root = self.fixture("See `fleet/attacker/secret/events.jsonl`.\n")
+        messages = [str(f) for f in check.scan(root)[0]]
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("path does not exist: fleet/attacker/secret/events.jsonl", messages[0])
 
     def test_a_traversing_path_is_refused_even_when_nothing_exists_there(self) -> None:
         root = self.fixture("See `docs/../../../nothing-here.md`.\n")

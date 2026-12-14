@@ -160,6 +160,7 @@ def _tartci_invocations(command: str, skipped: list[str] | None = None) -> tuple
         if tokens[index] == "<" and tokens[index + 2] == ">"
         and tokens[index + 1] not in _SEPARATORS
     }
+    has_invocation_token = any(Path(token).name == "tartci" for token in tokens)
     for index, token in enumerate(tokens):
         if token in {"(", "{"}:
             groups.append(token)
@@ -175,7 +176,7 @@ def _tartci_invocations(command: str, skipped: list[str] | None = None) -> tuple
             continue
         if _REDIRECT_ONLY.fullmatch(token):
             pending_redirect = True
-        if token in {"&&", "||", "|&"} and (
+        if has_invocation_token and token in {"&&", "||", "|", "|&", "&"} and (
             index + 1 == len(tokens) or tokens[index + 1] in _SEPARATORS
         ):
             return [], "malformed shell command (dangling operator); cannot validate tartci invocation"
@@ -290,6 +291,8 @@ def _parse_flat_argparse(source: str) -> _Parser:
             continue
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         parser_names.update(target.id for target in targets if isinstance(target, ast.Name))
+    if len(parser_names) > 1:
+        return _Parser(frozenset(), "its parser has multiple ArgumentParser objects")
     flags: set[str] = set()
     added = False
     for node in ast.walk(tree):
@@ -427,7 +430,10 @@ def _path_problem(root: Path, value: str) -> str | None:
         return None if _contained(root, root / value) else f"path leaves the checkout: {value}"
     if not wildcard and value.startswith(_RUNTIME_PATH_PREFIXES):
         return None
-    if not wildcard and value.startswith("fleet/") and (value.endswith("/events.jsonl") or value == "fleet/hosts.tsv" or "discord-" in value):
+    if not wildcard and (
+        re.fullmatch(r"fleet/[^/]+/events\.jsonl", value)
+        or value in {"fleet/hosts.tsv", "fleet/discord-machine-room.webhook"}
+    ):
         return None
     if value == "docs/profiles.md" or "example-profile" in value:
         return None
