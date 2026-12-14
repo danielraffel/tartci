@@ -58,7 +58,7 @@ version_at_least() {
   }'
 }
 
-for tool in jq gh git bash usermod curl ssh-keygen; do
+for tool in jq gh git bash usermod curl ssh-keygen shellcheck; do
   if command -v "$tool" >/dev/null 2>&1; then ok "$tool $(command -v "$tool")"; else bad "$tool not installed"; fi
 done
 if sudo -n true 2>/dev/null; then ok "passwordless sudo"; else bad "sudo needs a password"; fi
