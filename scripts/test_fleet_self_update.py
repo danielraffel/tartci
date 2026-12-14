@@ -3061,6 +3061,15 @@ class LinuxHoldTests(Base):
         self.assertUpdated(self.apply())
         self.assertEqual(at_plan, [False, True, False])
 
+    def test_hold_stops_for_the_last_third_of_the_wait_budget(self) -> None:
+        at_plan, _ = self.watch()
+        # wait 600 s, poll 45 s: the hold may stay open until 400 s have passed.
+        self.sys.offplan = [12] * 14 + [0]
+        self.sys.offplan_text = [plan_text(FORGE)] * 14 + ["plan"]
+        self.apply()
+        self.assertTrue(all(at_plan[1:10]), at_plan)
+        self.assertFalse(any(at_plan[11:]), at_plan)
+
     def test_hold_is_removed_when_the_wait_times_out(self) -> None:
         self.watch()
         self.sys.offplan = [12]

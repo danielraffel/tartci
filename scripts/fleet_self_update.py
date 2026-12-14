@@ -5990,7 +5990,8 @@ class Run:
             self.receipt.step("tart-verified", f"Tart {pin.version} published for the fleet")
 
     def _linux_hold_path(self) -> Path:
-        return self.cfg.home / ".config" / "tartci" / "pool-update-linux-open"
+        return Path(os.environ.get("TARTCI_POOL_LINUX_HOLD_FILE")
+                    or self.cfg.home / ".config" / "tartci" / "pool-update-linux-open")
 
     def _linux_hold(self, open_: bool) -> None:
         """Keep Linux lanes admitting while the drain waits only on macOS lanes.
@@ -6069,7 +6070,11 @@ class Run:
                 self.receipt.step("wait-idle", f"wait_idle_unknown_phase:{phase}", ok=False)
                 raise Refused(f"wait-idle unknown heartbeat phase {phase!r} exceeded "
                               f"{self.cfg.wait_idle_unknown_phase_seconds}s")
-            holding = any("tart-runner-macos" in row.split(":", 1)[0] for row in busy_rows)
+            # Stop admitting Linux work for the last third of the budget, so a
+            # job the hold let in cannot outlast the deadline the macOS lane
+            # was still inside.
+            holding = (now < deadline - self.cfg.wait_seconds // 3
+                       and any("tart-runner-macos" in row.split(":", 1)[0] for row in busy_rows))
             self._linux_hold(holding)
             busy = busy_rows + [f"unknown heartbeat phase {phase!r}" for phase in unknown_phases]
             if not busy:
