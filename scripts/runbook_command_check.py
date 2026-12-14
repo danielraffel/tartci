@@ -100,6 +100,7 @@ _WRAPPERS = {
     "if", "then", "elif", "else", "do", "while", "until",
 }
 _SEPARATORS = {";", ";;", "&", "&&", "|", "||", "|&", "(", ")", "{", "}"}
+_REDIRECT_ONLY = re.compile(r"^\d*(?:<<-|<<<|>>|>&|<&|<>|[<>])$")
 
 
 def _substitution_bodies(command: str) -> list[str]:
@@ -151,6 +152,35 @@ def _tartci_invocations(command: str, skipped: list[str] | None = None) -> tuple
         tokens = list(lexer)
     except ValueError as exc:
         return [], f"malformed shell command ({exc}); cannot validate tartci invocation"
+    groups: list[str] = []
+    pending_redirect = False
+    placeholder_tokens = {
+        index
+        for index in range(len(tokens) - 2)
+        if tokens[index] == "<" and tokens[index + 2] == ">"
+        and tokens[index + 1] not in _SEPARATORS
+    }
+    for index, token in enumerate(tokens):
+        if token in {"(", "{"}:
+            groups.append(token)
+        elif token in {")", "}"}:
+            if not groups or (token == ")" and groups[-1] != "(") or (token == "}" and groups[-1] != "{"):
+                return [], "malformed shell command (unmatched grouping); cannot validate tartci invocation"
+            groups.pop()
+        if pending_redirect:
+            if token in _SEPARATORS or set(token) <= set("<>&"):
+                return [], "malformed shell command (incomplete redirection); cannot validate tartci invocation"
+            pending_redirect = False
+        if index in placeholder_tokens or index - 2 in placeholder_tokens:
+            continue
+        if _REDIRECT_ONLY.fullmatch(token):
+            pending_redirect = True
+        if token in {"&&", "||", "|&"} and (
+            index + 1 == len(tokens) or tokens[index + 1] in _SEPARATORS
+        ):
+            return [], "malformed shell command (dangling operator); cannot validate tartci invocation"
+    if pending_redirect or groups:
+        return [], "malformed shell command (incomplete shell syntax); cannot validate tartci invocation"
     segments: list[list[str]] = [[]]
     skip_next = False
     for token in tokens:
@@ -249,6 +279,17 @@ def _parse_flat_argparse(source: str) -> _Parser:
         tree = ast.parse(source)
     except SyntaxError:
         return _Parser(frozenset(), "its parser script does not parse")
+    parser_names: set[str] = set()
+    for node in ast.walk(tree):
+        value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
+        if not isinstance(value, ast.Call):
+            continue
+        func = value.func
+        constructor = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        if constructor != "ArgumentParser":
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        parser_names.update(target.id for target in targets if isinstance(target, ast.Name))
     flags: set[str] = set()
     added = False
     for node in ast.walk(tree):
@@ -266,6 +307,8 @@ def _parse_flat_argparse(source: str) -> _Parser:
         if name != "add_argument":
             continue
         added = True
+        if not isinstance(func, ast.Attribute) or not isinstance(func.value, ast.Name) or func.value.id not in parser_names:
+            return _Parser(frozenset(), "its parser option ownership cannot be resolved")
         if not node.args or not all(isinstance(arg, ast.Constant) and isinstance(arg.value, str)
                                     for arg in node.args):
             return _Parser(frozenset(), "its parser registers arguments by a computed name")
@@ -352,7 +395,7 @@ def _check_command(args: list[str], arms: dict[str, str], root: Path,
 
 def _path_candidates(text: str):
     """Yield (value, offset) for every repository path the text names."""
-    pattern = r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(p) for p in PATH_PREFIXES) + r")[A-Za-z0-9_./*{}-]+|(?<![A-Za-z0-9_])(?:AGENTS|README)\.md"
+    pattern = r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(p) for p in PATH_PREFIXES) + r")[A-Za-z0-9_./*{},-]+|(?<![A-Za-z0-9_])(?:AGENTS|README)\.md"
     for match in re.finditer(pattern, text):
         value = match.group(0).rstrip(".,:;`'\")")
         if value.endswith("/") or "<" in value or "$" in value:
@@ -362,20 +405,29 @@ def _path_candidates(text: str):
 
 # Host/runtime paths the runbook describes; absent from a source checkout.
 _RUNTIME_PATH_PREFIXES = ("launchd/SSH", "launchd/cron", "scripts/host_vitals.sh", "scripts/gates.sh", "profiles/{")
+_ALLOWED_RUNTIME_GLOBS = frozenset({
+    "fleet/*/events.jsonl",
+    "profiles/{m1,m3,m5}-macos-fleet.toml",
+})
 
 
 def _path_problem(root: Path, value: str) -> str | None:
     if ".." in Path(value.split("*", 1)[0]).parts or ".." in Path(value).parts:
         return f"path leaves the checkout: {value}"
-    if any(char in value for char in "*{}"):
-        matches = glob.glob(str(root / value))
-        if any(_contained(root, Path(match)) for match in matches) or value.endswith("/events.jsonl"):
+    wildcard = any(char in value for char in "*{}")
+    if wildcard:
+        matches = glob.glob(str(root / value), recursive=True)
+        if any(not _contained(root, Path(match)) for match in matches):
+            return f"path leaves the checkout: {value}"
+        if matches:
+            return None
+        if value in _ALLOWED_RUNTIME_GLOBS:
             return None
     elif (root / value).exists():
         return None if _contained(root, root / value) else f"path leaves the checkout: {value}"
-    if value.startswith(_RUNTIME_PATH_PREFIXES):
+    if not wildcard and value.startswith(_RUNTIME_PATH_PREFIXES):
         return None
-    if value.startswith("fleet/") and (value.endswith("/events.jsonl") or value == "fleet/hosts.tsv" or "discord-" in value):
+    if not wildcard and value.startswith("fleet/") and (value.endswith("/events.jsonl") or value == "fleet/hosts.tsv" or "discord-" in value):
         return None
     if value == "docs/profiles.md" or "example-profile" in value:
         return None

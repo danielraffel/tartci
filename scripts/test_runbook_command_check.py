@@ -23,6 +23,7 @@ case \"${1:-help}\" in
   broken) shift; tartci_verified_python_run \"$HERE/scripts/broken.py\" \"$@\" ;;
   bare) shift; tartci_verified_python_run \"$HERE/scripts/bare.py\" \"$@\" ;;
   gone) shift; tartci_verified_python_run \"$HERE/scripts/gone.py\" \"$@\" ;;
+  ownership) shift; tartci_verified_python_run \"$HERE/scripts/ownership.py\" \"$@\" ;;
   escape) shift; tartci_verified_python_run \"$HERE/scripts/../../outside.py\" \"$@\" ;;
   link) shift; tartci_verified_python_run \"$HERE/scripts/link.py\" \"$@\" ;;
   shellfn) shift; cmd_shellfn \"$@\" ;;
@@ -33,15 +34,16 @@ esac
 """
 
 SCRIPTS = {
-    "flat.py": "p.add_argument('--json', action='store_true')\np.add_argument('-q', '--quiet')\np.add_argument('target')\n",
-    "other.py": "p.add_argument('--only-other')\n",
+    "flat.py": "import argparse\np = argparse.ArgumentParser()\np.add_argument('--json', action='store_true')\np.add_argument('-q', '--quiet')\np.add_argument('target')\n",
+    "other.py": "import argparse\np = argparse.ArgumentParser()\np.add_argument('--only-other')\n",
     "nested.py": "s = p.add_subparsers()\ns.add_parser('a').add_argument('--deep')\n",
     "known.py": "p.parse_known_args()\np.add_argument('--json')\n",
-    "chosen.py": "p.add_argument('action', choices=['good', 'other'])\np.add_argument('--json')\n",
-    "computed.py": "for name in NAMES:\n    p.add_argument(name)\n",
+    "chosen.py": "import argparse\np = argparse.ArgumentParser()\np.add_argument('action', choices=['good', 'other'])\np.add_argument('--json')\n",
+    "computed.py": "import argparse\np = argparse.ArgumentParser()\nfor name in NAMES:\n    p.add_argument(name)\n",
     "parents.py": "p = argparse.ArgumentParser(parents=[base])\np.add_argument('--json')\n",
     "broken.py": "def (:\n",
     "bare.py": "from helpers import build\nparser = build()\n",
+    "ownership.py": "import argparse\n\nclass Other:\n    def add_argument(self, *args):\n        pass\n\nparser = argparse.ArgumentParser()\nother = Other()\nother.add_argument('--other-only')\nparser.add_argument('--json')\n",
 }
 
 
@@ -96,8 +98,15 @@ class RunbookCommandCheckTests(unittest.TestCase):
         self.assertEqual(2, len(findings), findings)
 
     def test_malformed_shell_fails_closed(self) -> None:
-        findings, _ = self.run_check("tartci flat --json 'unterminated", "tartci flat `unterminated")
-        self.assertEqual(2, len(findings), findings)
+        findings, _ = self.run_check(
+            "tartci flat --json 'unterminated", "tartci flat `unterminated",
+            "tartci setup ||", "tartci setup >", "tartci setup )")
+        self.assertEqual(5, len(findings), findings)
+        self.assertTrue(all("malformed shell" in f for f in findings), findings)
+
+    def test_malformed_shell_operators_are_findings(self) -> None:
+        findings, _ = self.run_check("tartci setup &&", "tartci setup ||", "tartci setup >")
+        self.assertEqual(3, len(findings), findings)
         self.assertTrue(all("malformed shell" in f for f in findings), findings)
 
     def assert_unverified_not_accepted(self, command: str, reason: str) -> None:
@@ -125,6 +134,10 @@ class RunbookCommandCheckTests(unittest.TestCase):
     def test_unparsable_and_optionless_scripts_are_reported(self) -> None:
         self.assert_unverified_not_accepted("tartci broken --x", "does not parse")
         self.assert_unverified_not_accepted("tartci bare --x", "no argparse options were found")
+
+    def test_unresolved_argument_ownership_is_reported(self) -> None:
+        self.assert_unverified_not_accepted(
+            "tartci ownership --other-only", "option ownership cannot be resolved")
 
     def test_missing_scripts_and_shell_dispatch_are_reported(self) -> None:
         self.assert_unverified_not_accepted("tartci gone --x", "is missing")
@@ -168,6 +181,13 @@ class RunbookCommandCheckTests(unittest.TestCase):
         self.assertIn("path leaves the checkout: scripts/link.py", messages[1])
         self.assertIn("path does not exist: docs/missing.md", messages[2])
 
+    def test_every_wildcard_match_must_stay_inside_the_checkout(self) -> None:
+        root = self.fixture("See `scripts/*.py`.\n")
+        os.symlink(root.parent / "outside.py", root / "scripts" / "outside.py")
+        messages = [str(f) for f in check.scan(root)[0]]
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("path leaves the checkout: scripts/*.py", messages[0])
+
     def test_a_traversing_path_is_refused_even_when_nothing_exists_there(self) -> None:
         root = self.fixture("See `docs/../../../nothing-here.md`.\n")
         messages = [str(f) for f in check.scan(root)[0]]
@@ -182,7 +202,7 @@ class RunbookCommandCheckTests(unittest.TestCase):
         self.assertIn("resolves outside the checkout", messages[0])
 
     def test_existing_in_checkout_paths_pass(self) -> None:
-        root = self.fixture("See `scripts/flat.py` and `scripts/*.py`.\n")
+        root = self.fixture("See `scripts/flat.py` and `scripts/f*.py`.\n")
         self.assertEqual([], check.scan(root)[0])
 
     def test_scanner_uses_python_39_compatible_ast_checks(self) -> None:
