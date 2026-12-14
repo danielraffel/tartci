@@ -5989,16 +5989,57 @@ class Run:
             tart_pin.published_verified(self.cfg.state_dir, pin, self.sys.now())
             self.receipt.step("tart-verified", f"Tart {pin.version} published for the fleet")
 
+    def _linux_hold_path(self) -> Path:
+        return self.cfg.home / ".config" / "tartci" / "pool-update-linux-open"
+
+    def _linux_hold(self, open_: bool) -> None:
+        """Keep Linux lanes admitting while the drain waits only on macOS lanes.
+
+        The drain closes admission on every lane at once, so a macOS gate job
+        that runs for an hour also stalls an idle Linux lane that has nothing
+        to do with it. The hold file carries the current epoch, which the Linux
+        runner reads with a short TTL: refreshed on every poll while a macOS lane
+        is busy, removed the moment none is, and left to expire if this process
+        dies. The wait ends only on a plan taken with the hold removed, so
+        nothing is stopped while a Linux job it let in is running.
+        """
+        path = self._linux_hold_path()
+        try:
+            if open_:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+                tmp.write_text(f"{int(self.sys.now())}\n")
+                os.replace(tmp, path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            # Best effort: a hold that cannot be written leaves Linux drained,
+            # exactly as before.
+            pass
+
     def _wait_idle(self, *, allow_now: bool = False) -> None:
+        try:
+            self._wait_idle_held(allow_now=allow_now)
+        finally:
+            self._linux_hold(False)
+
+    def _wait_idle_held(self, *, allow_now: bool = False) -> None:
         started = self.sys.now()
         deadline = started + self.cfg.wait_seconds
         waiting_on: list[str] | None = None
         noted = started
         unknown_started: dict[str, float] = {}
+        holding = False
         while True:
             plan = tartci(self.cfg, self.sys, "pool", "off", "--plan", *self.flag)
             if plan.rc == 0:
-                break
+                if not holding:
+                    break
+                # This plan was taken with Linux admitting. Close the hold and
+                # plan again: only an idle pool with admission closed counts.
+                holding = False
+                self._linux_hold(False)
+                continue
             if plan.rc in POOL_OFF_REFUSALS and plan.rc != 12:
                 # A capacity refusal stops nothing: the drain is undone by the
                 # recovery, so it must not spend the attempt or count toward
@@ -6028,6 +6069,8 @@ class Run:
                 self.receipt.step("wait-idle", f"wait_idle_unknown_phase:{phase}", ok=False)
                 raise Refused(f"wait-idle unknown heartbeat phase {phase!r} exceeded "
                               f"{self.cfg.wait_idle_unknown_phase_seconds}s")
+            holding = any("tart-runner-macos" in row.split(":", 1)[0] for row in busy_rows)
+            self._linux_hold(holding)
             busy = busy_rows + [f"unknown heartbeat phase {phase!r}" for phase in unknown_phases]
             if not busy:
                 break

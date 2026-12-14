@@ -84,6 +84,8 @@ class FakeSystem(su.System):
         self.tart_delete_rcs: list[int] = []        # successive delete results, then tart_delete_rc
         self.offplan = [0]             # successive `pool off --plan` exit codes
         self.offplan_text = "plan"     # its stdout
+        self.on_plan = None            # called at each `pool off --plan`, before it answers
+        self.on_off = None             # called at the real `pool off`
         self.install_rcs = [0]         # successive `install --apply` exit codes
         self.dry_run_rc = 0
         self.preflight_rc = 0
@@ -527,6 +529,8 @@ class FakeSystem(su.System):
             self.pool_state = "draining"
             return ok("draining")
         if args[:3] == ["pool", "off", "--plan"]:
+            if self.on_plan:
+                self.on_plan()
             rc = self.offplan.pop(0) if len(self.offplan) > 1 else self.offplan[0]
             text = (self.offplan_text.pop(0) if isinstance(self.offplan_text, list)
                     and len(self.offplan_text) > 1 else
@@ -534,6 +538,8 @@ class FakeSystem(su.System):
                     else self.offplan_text)
             return su.Result(rc, text)
         if args[:2] == ["pool", "off"]:
+            if self.on_off:
+                self.on_off()
             if self.off_rc:
                 return su.Result(self.off_rc, "", "refusing pool off: capacity for required label "
                                  "'pulp-build-merge-group' could not be determined: "
@@ -2917,6 +2923,8 @@ class MidJobWaitTests(Base):
         self.assertFalse(any("--apply" in c for c in joined))
 
 
+LINUX_BUSY = ("com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci: "
+              "busy, would be KILLED (supervisor pid 1 owns tart run pid 2)")
 FORGE = ("com.danielraffel.tartci.tart-runner-macos-fleet.m1.forge-gate: busy, would be KILLED "
          "(supervisor pid 87749 owns tart run pid 11310)")
 
@@ -3013,6 +3021,52 @@ class DrainWaitVisibilityTests(Base):
         receipt = json.loads(next((self.cfg.state_dir / "attempts").glob("*.json")).read_text())
         details = [s["detail"] for s in receipt["steps"] if s["step"] == "wait-idle"]
         self.assertIn("wait_idle_unknown_phase:future-phase", details)
+
+
+class LinuxHoldTests(Base):
+    """A drain that waits only on macOS lanes keeps idle Linux lanes admitting."""
+
+    def hold(self) -> Path:
+        return self.home / ".config" / "tartci" / "pool-update-linux-open"
+
+    def watch(self) -> tuple[list[bool], list[bool]]:
+        at_plan: list[bool] = []
+        at_off: list[bool] = []
+        self.sys.on_plan = lambda: at_plan.append(self.hold().exists())
+        self.sys.on_off = lambda: at_off.append(self.hold().exists())
+        return at_plan, at_off
+
+    def test_linux_admits_while_only_macos_is_busy_and_is_closed_before_pool_off(self) -> None:
+        at_plan, at_off = self.watch()
+        self.sys.offplan = [12, 12, 0, 0]
+        self.sys.offplan_text = [plan_text(FORGE), plan_text(FORGE), "plan", "plan"]
+        self.assertUpdated(self.apply())
+        # plan 1 sees no hold yet; plans 2 and 3 run with the hold the previous
+        # busy read opened; plan 4 is the confirming plan with the hold gone.
+        self.assertEqual(at_plan, [False, True, True, False])
+        self.assertEqual(at_off, [False])
+        self.assertFalse(self.hold().exists())
+
+    def test_a_busy_linux_lane_alone_never_opens_the_hold(self) -> None:
+        at_plan, _ = self.watch()
+        self.sys.offplan = [12, 12, 0]
+        self.sys.offplan_text = [plan_text(LINUX_BUSY), plan_text(LINUX_BUSY), "plan"]
+        self.assertUpdated(self.apply())
+        self.assertEqual(at_plan, [False, False, False])
+
+    def test_hold_closes_when_macos_goes_idle_before_linux_finishes(self) -> None:
+        at_plan, _ = self.watch()
+        self.sys.offplan = [12, 12, 0]
+        self.sys.offplan_text = [plan_text(FORGE), plan_text(LINUX_BUSY), "plan"]
+        self.assertUpdated(self.apply())
+        self.assertEqual(at_plan, [False, True, False])
+
+    def test_hold_is_removed_when_the_wait_times_out(self) -> None:
+        self.watch()
+        self.sys.offplan = [12]
+        self.sys.offplan_text = plan_text(FORGE)
+        self.assertEqual(self.apply(), su.EXIT_FAILED)
+        self.assertFalse(self.hold().exists())
 
 
 class ShipyardWriterLeaseTests(Base):

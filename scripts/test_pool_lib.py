@@ -933,6 +933,52 @@ class ProviderAdmissionContractTests(unittest.TestCase):
         self.assertLess(kickstart, state_on)
         self.assertNotIn('kickstart -k "$launchd_target"', body)
 
+    def linux_open(self, state: str, hold: str | None, *, participation: str = "0",
+                   ttl: str = "300") -> list[str]:
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "TARTCI_POOL_STATE_FILE": str(Path(td) / "state"),
+                "TARTCI_POOL_PARTICIPATION_FILE": str(Path(td) / "part"),
+                "TARTCI_POOL_LINUX_HOLD_FILE": str(Path(td) / "hold"),
+                "TARTCI_POOL_LINUX_HOLD_TTL": ttl,
+            }
+            (Path(td) / "state").write_text(state + "\n")
+            (Path(td) / "part").write_text(participation + "\n")
+            if hold is not None:
+                (Path(td) / "hold").write_text(hold + "\n")
+            proc = _bash(
+                f"source {LIB}; tartci_pool_admission_open; echo any=$?; "
+                "tartci_pool_admission_open_linux; echo linux=$?",
+                env,
+            )
+            return proc.stdout.split()
+
+    def test_linux_keeps_admitting_while_a_drain_waits_only_on_macos(self) -> None:
+        import time
+        fresh = str(int(time.time()))
+        # Control: the pool-wide gate still refuses the same drain.
+        self.assertEqual(self.linux_open("draining", fresh), ["any=1", "linux=0"])
+
+    def test_linux_hold_never_opens_an_off_pool_or_a_stale_or_missing_hold(self) -> None:
+        import time
+        fresh = str(int(time.time()))
+        stale = str(int(time.time()) - 3600)
+        self.assertEqual(self.linux_open("off", fresh), ["any=1", "linux=1"])
+        self.assertEqual(self.linux_open("draining", stale), ["any=1", "linux=1"])
+        self.assertEqual(self.linux_open("draining", None), ["any=1", "linux=1"])
+        self.assertEqual(self.linux_open("draining", "soon"), ["any=1", "linux=1"])
+        self.assertEqual(self.linux_open("draining", str(int(time.time()) + 3600)),
+                         ["any=1", "linux=1"])
+
+    def test_an_open_pool_is_open_for_linux_without_a_hold(self) -> None:
+        self.assertEqual(self.linux_open("on", None, participation="1"), ["any=0", "linux=0"])
+
+    def test_only_the_linux_provider_uses_the_hold(self) -> None:
+        linux = (ROOT / "providers/tart-linux/runner.sh").read_text()
+        self.assertEqual(linux.count("tartci_pool_admission_open_linux"), 2)
+        for relative in ("providers/tart-macos/runner.sh", "providers/qemu-windows/runner.sh"):
+            self.assertNotIn("_open_linux", (ROOT / relative).read_text())
+
     def test_every_provider_gates_immediately_before_jit_mint(self) -> None:
         for relative in (
             "providers/tart-macos/runner.sh",
