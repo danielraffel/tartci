@@ -30,9 +30,11 @@ class AnywhereTests(unittest.TestCase):
         refused = subprocess.CompletedProcess([], 75, "", "refused")
         success = subprocess.CompletedProcess([], 17, "output", "error")
         calls = []
+        commands = []
 
         def execute(host, command):
             calls.append(host)
+            commands.append(command)
             return refused if host == "m3" else success
 
         result = anywhere.place(
@@ -43,6 +45,8 @@ class AnywhereTests(unittest.TestCase):
         )
         self.assertEqual(result, 17)
         self.assertEqual(calls, ["m3", "m1"])
+        self.assertIn("--wait-secs 60", commands[0], "a host that may be passed over waits briefly")
+        self.assertNotIn("--wait-secs", commands[1], "the last host waits the full default")
 
     def test_no_reachable_host_returns_75_without_running_anything(self):
         calls = []
@@ -60,6 +64,31 @@ class AnywhereTests(unittest.TestCase):
         self.assertIn("worktree add --detach", command)
         self.assertIn("leased-build -- sh -c 'exit 7'", command)
         self.assertNotIn("exec ", command, "exec would discard the EXIT trap that removes the worktree")
+
+    def test_worktree_is_unique_per_invocation_and_outside_tmpdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            fake = root / "bin"
+            fake.mkdir()
+            (fake / "leased-build").write_text('#!/bin/sh\nshift\npwd >> "$SEEN"\nsleep 1\nexec "$@"\n')
+            (fake / "leased-build").chmod(0o755)
+            repo.mkdir()
+            run = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            run("init", "-q")
+            run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c")
+            commit = run("rev-parse", "HEAD")
+            run("remote", "add", "origin", str(repo))
+            seen = root / "seen"
+            tmp = root / "tmp"
+            tmp.mkdir()
+            env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "TMPDIR": str(tmp), "SEEN": str(seen)}
+            script = anywhere.remote_build(str(repo), commit, ["true"])
+            procs = [subprocess.Popen(["sh", "-c", script], env=env) for _ in range(2)]
+            self.assertEqual([p.wait() for p in procs], [0, 0], "neither run removed the other's worktree")
+            paths = seen.read_text().split()
+            self.assertEqual(len(set(paths)), 2)
+            self.assertTrue(all(not path.startswith(str(tmp)) for path in paths))
 
     def test_remote_command_removes_the_worktree_and_keeps_the_exit_code(self):
         with tempfile.TemporaryDirectory() as td:

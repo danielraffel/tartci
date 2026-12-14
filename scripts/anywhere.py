@@ -43,7 +43,11 @@ def candidates(statuses: dict[str, dict[str, Any]], hosts: list[str]) -> list[st
     return [host for _, _, host in sorted(ranked)]
 
 
+PROBE_WAIT_SECS = 60
+
+
 def ssh(host: str, command: str, *, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> subprocess.CompletedProcess[str]:
+    """Run a short remote command and capture its output."""
     return runner(
         ["ssh", "-o", "BatchMode=yes", host, command],
         text=True,
@@ -52,18 +56,29 @@ def ssh(host: str, command: str, *, runner: Callable[..., subprocess.CompletedPr
     )
 
 
-def remote_build(repo: str, commit: str, command: list[str]) -> str:
+def ssh_stream(host: str, command: str, *, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> subprocess.CompletedProcess[str]:
+    """Run the build with output streaming. With a local terminal the remote gets
+    a tty, so an interrupt reaches the build and its cleanup trap."""
+    flags = ["-tt"] if sys.stdin.isatty() else []
+    return runner(["ssh", "-o", "BatchMode=yes", *flags, host, command], text=True, check=False)
+
+
+def remote_build(repo: str, commit: str, command: list[str], wait_secs: int | None = None) -> str:
+    """The shell script a host runs: an exact-commit worktree, unique to this
+    invocation and outside $TMPDIR (Pulp refuses to configure there), removed on
+    exit. The commit must already be on `origin`."""
     remote_repo = os.environ.get("TARTCI_ANYWHERE_REPO", repo)
-    worktree = f"${{TMPDIR:-/tmp}}/tartci-anywhere-{commit[:12]}"
+    root = '${TARTCI_ANYWHERE_WORKTREES:-${PULP_WORKTREES_ROOT:-$(dirname "$repo")}}'
+    wait = f"--wait-secs {int(wait_secs)} " if wait_secs is not None else ""
     quoted_cmd = shlex.join(command)
     return (
-        f"set -eu; repo={shlex.quote(remote_repo)}; wt=\"{worktree}\"; "
+        f"set -eu; repo={shlex.quote(remote_repo)}; wt=\"{root}/tartci-anywhere-{commit[:12]}-$$\"; "
         f"git -C \"$repo\" fetch --quiet origin {shlex.quote(commit)}; "
-        f"git -C \"$repo\" worktree remove --force \"$wt\" 2>/dev/null || true; "
         f"git -C \"$repo\" worktree add --detach \"$wt\" {shlex.quote(commit)}; "
         f"trap 'git -C \"$repo\" worktree remove --force \"$wt\" >/dev/null 2>&1 || true' EXIT; "
+        f"trap 'exit 130' INT TERM HUP; "
         # No exec: the EXIT trap must run to remove the worktree.
-        f"cd \"$wt\"; rc=0; leased-build -- {quoted_cmd} || rc=$?; exit $rc"
+        f"cd \"$wt\"; rc=0; leased-build {wait}-- {quoted_cmd} || rc=$?; exit $rc"
     )
 
 
@@ -74,9 +89,12 @@ def place(
     hosts: list[str],
     *,
     probe: Callable[[str], subprocess.CompletedProcess[str]] = lambda host: ssh(host, "tartci leases status --json"),
-    execute: Callable[[str, str], subprocess.CompletedProcess[str]] = lambda host, cmd: ssh(host, cmd),
+    execute: Callable[[str, str], subprocess.CompletedProcess[str]] = lambda host, cmd: ssh_stream(host, cmd),
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
+    """Run on the host with the most headroom. A host whose lease queue times out
+    (exit 75) hands over to the next; only the last host waits the full default.
+    A build command that itself exits 75 is indistinguishable and also moves on."""
     statuses: dict[str, dict[str, Any]] = {}
     for host in hosts:
         if host in RESERVED_HOSTS:
@@ -94,11 +112,12 @@ def place(
         print("tartci run --anywhere: no reachable eligible host", file=sys.stderr)
         return 75
     for index, host in enumerate(ordered):
-        result = execute(host, remote_build(repo, commit, command))
-        if result.returncode != 75 or index == len(ordered) - 1:
-            sys.stdout.write(result.stdout)
-            sys.stderr.write(result.stderr)
+        last = index == len(ordered) - 1
+        result = execute(host, remote_build(repo, commit, command, None if last else PROBE_WAIT_SECS))
+        if result.returncode != 75 or last:
             return result.returncode
+        print(f"tartci run --anywhere: {host} had no lease within {PROBE_WAIT_SECS}s; trying the next host",
+              file=sys.stderr)
         sleep(1)
     return 75
 
