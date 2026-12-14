@@ -913,6 +913,58 @@ class SpentPassDeadlineTests(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+class PulpReapersOwnBudgetTests(unittest.TestCase):
+    """m3, 2026-12-14: the candidate scan spent the 900 s pass deadline, so the Pulp reapers
+    stage was refused with "reclaim pass deadline reached" before it discovered anything, four
+    passes running (`tartci status`: pulp reapers FAILING, 0 GiB)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(setattr, dr, "PASS_DEADLINE", dr.PASS_DEADLINE)
+
+    def run_with_spent_scan(self):
+        seen: list = []
+        real = dr.find_candidates
+
+        def slow_scan(roots, maxdepth):
+            found = real(roots, maxdepth)
+            dr.PASS_DEADLINE = time.monotonic() - 1   # the scan used it all
+            return found
+
+        def fake_run(**kwargs):
+            seen.append(kwargs.get("deadline"))
+            return {"enabled": False, "reason": "stub"}
+
+        with unittest.mock.patch.object(dr, "find_candidates", slow_scan), \
+                unittest.mock.patch.object(dr.pulp_reapers, "run", fake_run), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            dr.main(["--roots", str(self.root), "--json", "--fix", "--min-age-days", "7",
+                     "--fail-below-gb", "1"])
+        return seen
+
+    def test_the_reapers_get_their_own_budget_after_the_scan_spent_the_pass_deadline(self):
+        make_build_tree(self.root / "wt" / "build", age_days=400)
+        seen = self.run_with_spent_scan()
+        self.assertEqual(len(seen), 1)
+        remaining = seen[0] - time.monotonic()
+        # Control: before the fix this was already in the past, so every reaper was refused.
+        self.assertGreater(remaining, 3000)
+        self.assertLessEqual(remaining, dr.PULP_REAPERS_BUDGET_S)
+
+    def test_the_budget_is_not_shorter_than_the_longest_reaper(self):
+        self.assertGreater(dr.PULP_REAPERS_BUDGET_S, max(dr.pulp_reapers.REAPER_TIMEOUT_S.values()))
+
+    def test_an_unspent_pass_deadline_that_is_later_still_wins(self):
+        dr.PASS_DEADLINE = time.monotonic() + dr.PULP_REAPERS_BUDGET_S + 500
+        self.assertEqual(dr.pulp_reapers_deadline(), dr.PASS_DEADLINE)
+
+    def test_no_pass_deadline_means_no_deadline(self):
+        dr.PASS_DEADLINE = None
+        self.assertIsNone(dr.pulp_reapers_deadline())
+
+
 class UsedPercentPressureTests(unittest.TestCase):
     """Pressure by percent used, not only by free GiB.
 

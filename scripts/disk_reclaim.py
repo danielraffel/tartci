@@ -126,6 +126,12 @@ PROGRESS_INTERVAL_S = 300.0
 ROOT_PROBE_TIMEOUT_S = 15.0
 PASS_TIMEOUT_S = 900.0
 PASS_DEADLINE: float | None = None
+# Pulp's reapers each run for up to 1800 s and 3000 s (pulp_reapers.REAPER_TIMEOUT_S), so the
+# 900 s pass deadline can never contain them. They get a budget of their own, measured from when
+# their stage starts: on m3 the candidate scan alone spent the whole pass deadline first, the
+# stage was refused with "reclaim pass deadline reached" before discovery ran, and four passes in
+# a row reclaimed nothing from Pulp's worktrees.
+PULP_REAPERS_BUDGET_S = 3300.0
 
 # The hourly pass runs as a macOS background process: low CPU priority on the
 # efficiency cores, throttled disk I/O and network, inherited by every git,
@@ -1356,6 +1362,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def pulp_reapers_deadline() -> float | None:
+    """The deadline for Pulp's reapers: the pass deadline, or their own budget if that is later."""
+    if PASS_DEADLINE is None:
+        return None
+    return max(PASS_DEADLINE, time.monotonic() + PULP_REAPERS_BUDGET_S)
+
+
 def main(argv: list[str] | None = None) -> int:
     """One pass, always followed by its receipt and event.
 
@@ -1623,7 +1636,7 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
     pulp_skip = pulp_reapers.skip_reason_for_scan_timeouts(SCAN_TIMEOUTS)
     pulp = pulp_reapers.run(
         fix=args.fix, state_dir=state_dir(args), discovered_roots=roots,
-        deadline=PASS_DEADLINE, skip_reason=pulp_skip,
+        deadline=pulp_reapers_deadline(), skip_reason=pulp_skip,
         pressure_used_percent=args.pressure_used_percent)
     receipt["pulp_reapers"] = pulp
     # Finished git checkouts agents left in /tmp (tmp_checkouts.py for the
