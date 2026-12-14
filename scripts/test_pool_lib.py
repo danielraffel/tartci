@@ -1174,7 +1174,7 @@ class TransitionOwnershipTests(unittest.TestCase):
             _, _, env = self._host(root, receipt=self._receipt(self.FLEET_LABEL),
                                    labels=(self.FLEET_LABEL,))
             breaker = self._breaker(root, {"state": "open", "streak": [{"vm": "v", "at": 1}],
-                                           "drain": {"by_breaker": True}, "trips": [{"at": "t"}]})
+                                           "drain": {"by_breaker": True}, "trips": [{"at": "t", "cause": "never_connected"}]})
             (root / "state").write_text("draining\n")
             (root / "participation").write_text("0\n")
             proc = self._pool(env, "undrain")
@@ -1182,7 +1182,7 @@ class TransitionOwnershipTests(unittest.TestCase):
             self.assertEqual((root / "state").read_text(), "on\n")
             value = json.loads(breaker.read_text())
             self.assertEqual((value["state"], value["streak"]), ("closed", []))
-            self.assertEqual(value["trips"], [{"at": "t"}], "trip history is kept")
+            self.assertEqual(value["trips"], [{"at": "t", "cause": "never_connected"}], "trip history is kept")
 
     def test_undrain_resets_a_breaker_whose_own_drain_was_refused(self) -> None:
         # The capacity floor can refuse the breaker's drain; the breaker then
@@ -1200,6 +1200,19 @@ class TransitionOwnershipTests(unittest.TestCase):
             self.assertEqual(json.loads(breaker.read_text())["state"], "closed")
             self.assertFalse(log.exists() and "enable" in log.read_text(),
                              "nothing to undrain: no agent was touched")
+
+    def test_undrain_resets_a_malformed_breaker_file_while_the_pool_is_on(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _, _, env = self._host(root, receipt=self._receipt(self.FLEET_LABEL),
+                                   labels=(self.FLEET_LABEL,))
+            breaker = self._breaker(root, {"state": "closed", "streak": [],
+                                           "evidence": [{"vm": "v"}]})
+            proc = self._pool(env, "undrain")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("runner breaker reset", proc.stdout)
+            self.assertEqual(json.loads(breaker.read_text())["state"], "closed")
+            self.assertNotIn("evidence", json.loads(breaker.read_text()))
 
     def test_an_operator_drain_is_never_the_breakers_to_lift(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -3948,12 +3948,14 @@ way. A Linux pool stopped for 13 days this way with nothing alerting.
   The read-only lookup and the locked Linux admission check use the same
   strict decoder. A missing state file starts closed. An unreadable or
   malformed file holds the lane, as does a failed write during admission.
-  `status` can read malformed state as closed with no blocks. An unkeyed
-  update such as `undrain` can then overwrite that state. Before taking
-  inventory or resetting, run `runner_breaker.py validate`. It exits 0
-  for missing or valid state and 2 if the file fails to read, decode, or
-  render. On exit 2, copy `breaker.json` aside, repair it, and rerun
-  `validate` before using `status` or resetting.
+  `status` and every recording writer refuse malformed state (exit 2 or a
+  raised error) and leave the file untouched. An unkeyed `check` reads it as
+  closed and boots, but never writes it back. Only `pool undrain` replaces a
+  malformed file with a closed state. Before taking inventory or resetting,
+  run `runner_breaker.py validate`. It exits 0 for missing or valid state and
+  2 if the file fails to read, decode, or render. On exit 2, copy
+  `breaker.json` aside, then either repair it and rerun `validate`, or run
+  `pool undrain` to start from a closed state.
 - **Remedy, macOS.** Update the shared version and the platform archive
   checksums in `providers/common/actions-runner-pin.lib.sh`.
 - **Remedy, Linux.** If the version in the shared pin itself is the retired one,

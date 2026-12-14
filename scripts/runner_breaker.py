@@ -193,8 +193,8 @@ def _timestamp(value: Any) -> bool:
     return True
 
 
-def state_problems(value: Any) -> List[str]:
-    """Why a decoded state file is not a shape every reader and writer accepts."""
+def validate_state(value: Any) -> List[str]:
+    """Return every schema violation in a decoded breaker state."""
     if not isinstance(value, dict):
         return ["top level is not an object"]
     problems = []
@@ -204,32 +204,105 @@ def state_problems(value: Any) -> List[str]:
                        ("deprecated_blocks", dict)):
         if name in value and not isinstance(value[name], kind):
             problems.append(f"{name} is not a {kind.__name__}")
-    blocks = value.get("deprecated_blocks")
-    if isinstance(blocks, dict) and any(not isinstance(row, dict) for row in blocks.values()):
-        problems.append("deprecated_blocks has an entry that is not an object")
-    probes = value.get("failed_probes")
-    if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int)):
-        problems.append("failed_probes is not an integer")
-    for name in ("opened_at", "next_probe_at"):
-        stamp = value.get(name)
-        if stamp is not None and not _timestamp(stamp):
+    def string(value: Any, name: str) -> None:
+        if not isinstance(value, str):
+            problems.append(f"{name} is not a string")
+
+    def number(value: Any, name: str) -> None:
+        if not _finite_number(value):
+            problems.append(f"{name} is not a finite number")
+
+    def timestamp(value: Any, name: str) -> None:
+        if not _timestamp(value):
             problems.append(f"{name} is not a finite, representable timestamp")
+
+    def row_fields(row: Any, name: str, required: Tuple[str, ...], numeric: Tuple[str, ...] = ()) -> None:
+        if not isinstance(row, dict):
+            problems.append(f"{name} is not an object")
+            return
+        for field in required:
+            if field not in row:
+                problems.append(f"{name}.{field} is missing")
+            elif field not in numeric:
+                string(row[field], f"{name}.{field}")
+        for field in numeric:
+            if field in row:
+                number(row[field], f"{name}.{field}")
+
+    blocks = value.get("deprecated_blocks")
+    if isinstance(blocks, dict):
+        for golden, row in blocks.items():
+            if not isinstance(golden, str):
+                problems.append("deprecated_blocks has a non-string key")
+            row_fields(row, f"deprecated_blocks[{golden!r}]", ("version", "at"))
+            if isinstance(row, dict):
+                if "streak" in row and (isinstance(row["streak"], bool) or not isinstance(row["streak"], int)):
+                    problems.append(f"deprecated_blocks[{golden!r}].streak is not an integer")
+                for field in ("vms", "lane"):
+                    if field in row:
+                        string(row[field], f"deprecated_blocks[{golden!r}].{field}")
+    for name in ("opened_at", "next_probe_at"):
+        if name in value:
+            timestamp(value[name], name)
+    for name in ("cooldown_s",):
+        if name in value:
+            number(value[name], name)
+    probes = value.get("failed_probes")
+    if probes is not None and (isinstance(probes, bool) or not isinstance(probes, int) or probes < 0):
+        problems.append("failed_probes is not a non-negative integer")
+    if "last_connected_at" in value:
+        string(value["last_connected_at"], "last_connected_at")
     probe = value.get("probe")
     if probe is not None and not isinstance(probe, dict):
         problems.append("probe is not an object")
-    elif isinstance(probe, dict) and "granted_at" in probe:
-        granted = probe["granted_at"]
-        if not _timestamp(granted):
-            problems.append("probe.granted_at is not a finite, representable timestamp")
-    rows = value.get("deprecated_streak")
-    if isinstance(rows, list) and any(not isinstance(row, dict) for row in rows):
-        problems.append("deprecated_streak has a row that is not an object")
+    elif isinstance(probe, dict):
+        row_fields(probe, "probe", ("lane",))
+        if "granted_at" not in probe:
+            problems.append("probe.granted_at is missing")
+        else:
+            timestamp(probe["granted_at"], "probe.granted_at")
+    for name, required in (("streak", ("vm", "at")),
+                           ("deprecated_streak", ("vm", "lane", "golden", "version", "at")),
+                           ("evidence", ("vm", "lane", "at"))):
+        rows = value.get(name)
+        if isinstance(rows, list):
+            for index, row in enumerate(rows):
+                numeric_fields = ("at",) if name != "evidence" else ()
+                row_fields(row, f"{name}[{index}]", required, numeric_fields)
+                if isinstance(row, dict):
+                    if name == "streak" and "lane" in row:
+                        string(row["lane"], f"{name}[{index}].lane")
+                    if name != "evidence" and "at" in row:
+                        number(row["at"], f"{name}[{index}].at")
+                    if "listener_s" in row:
+                        number(row["listener_s"], f"{name}[{index}].listener_s")
+    trips = value.get("trips")
+    if isinstance(trips, list):
+        for index, row in enumerate(trips):
+            row_fields(row, f"trips[{index}]", ("at", "cause"))
+            if isinstance(row, dict):
+                string(row.get("at"), f"trips[{index}].at")
+                for field in ("golden", "version", "vms"):
+                    if field in row:
+                        string(row[field], f"trips[{index}].{field}")
+                if "streak" in row and (isinstance(row["streak"], bool) or not isinstance(row["streak"], int)):
+                    problems.append(f"trips[{index}].streak is not an integer")
+    drain = value.get("drain")
+    if drain is not None and not isinstance(drain, dict):
+        problems.append("drain is not an object")
+    elif isinstance(drain, dict):
+        for field in ("requested_at", "undrained_at"):
+            if field in drain:
+                timestamp(drain[field], f"drain.{field}")
+        if "by_breaker" in drain and not isinstance(drain["by_breaker"], bool):
+            problems.append("drain.by_breaker is not a boolean")
+        if "rc" in drain and drain["rc"] is not None and (isinstance(drain["rc"], bool) or not isinstance(drain["rc"], int)):
+            problems.append("drain.rc is not an integer or null")
+        if "output" in drain:
+            string(drain["output"], "drain.output")
     evidence = value.get("evidence")
-    if evidence is not None:
-        if not isinstance(evidence, list):
-            problems.append("evidence is not a list")
-        elif any(not isinstance(row, dict) for row in evidence):
-            problems.append("evidence has a row that is not an object")
+    if evidence is not None and not isinstance(evidence, list):
+        problems.append("evidence is not a list")
     return problems
 
 
@@ -242,7 +315,7 @@ def decode_strict(raw: str) -> Dict[str, Any]:
                            object_pairs_hook=_no_duplicate_members)
     except RecursionError as exc:
         raise ValueError("JSON nested beyond the parser's depth limit") from exc
-    problems = state_problems(value)
+    problems = validate_state(value)
     if problems:
         raise ValueError("; ".join(problems))
     return value
@@ -261,16 +334,19 @@ def read_state(path: Optional[pathlib.Path] = None, *, strict: bool = False) -> 
         if strict:
             raise
         return closed_state()
-    if not isinstance(value, dict) or value.get("state") not in ("closed", "open", "probing"):
+    if validate_state(value):
         return closed_state()
-    if not isinstance(value.get("streak"), list):
-        value["streak"] = []
     return value
 
 
 @contextlib.contextmanager
-def locked(*, strict: bool = False) -> Iterator[Dict[str, Any]]:
-    """Read-modify-write the breaker under an exclusive lock."""
+def locked(*, strict: bool = True, repair: bool = False) -> Iterator[Dict[str, Any]]:
+    """Read-modify-write the breaker under an exclusive lock.
+
+    A malformed file raises when `strict`. Otherwise the caller sees a closed
+    state and the file is left untouched, so a lenient reader never destroys
+    evidence the strict readers hold; `repair` (the operator reset) overwrites it.
+    """
     if fcntl is None:
         raise OSError("runner breaker requires fcntl")
     directory = breaker_dir()
@@ -278,8 +354,17 @@ def locked(*, strict: bool = False) -> Iterator[Dict[str, Any]]:
     with (directory / "breaker.lock").open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
-            state = read_state(strict=strict)
+            held = False
+            try:
+                state = read_state(strict=True)
+            except (OSError, ValueError):
+                if strict:
+                    raise
+                state = closed_state()
+                held = not repair
             yield state
+            if held:
+                return
             tmp = directory / f"breaker.json.{os.getpid()}.tmp"
             tmp.write_text(json.dumps(state, indent=2, sort_keys=True, allow_nan=False) + "\n",
                            encoding="utf-8")
@@ -371,8 +456,8 @@ def validate() -> int:
     """Return 0 for missing state or state that passes the strict decoder and
     renders in both status formats. Return 2 on read, decode, or render errors.
 
-    Recovery checks this before taking inventory because status can read
-    malformed state as closed. Keyed admission uses the same strict decoder.
+    Recovery checks this before taking inventory. `status` and keyed admission
+    use the same strict decoder.
     """
     path = breaker_path()
     try:
@@ -422,6 +507,14 @@ def check(lane: str, now: Optional[float] = None, golden: str = "", floor_key: s
     now = time.time() if now is None else now
     events: List[Event] = []
     with locked(strict=bool(golden or floor_key)) as state:
+        if not (golden or floor_key):
+            # The lenient view boots on a file the strict readers refuse and
+            # leaves it untouched, so say so rather than fail open silently.
+            try:
+                read_state(strict=True)
+            except (OSError, ValueError) as exc:
+                events.append(("runner_breaker_state_invalid",
+                               "reason=" + " ".join(str(exc).split())[:160]))
         current = state.get("state")
         blocks = deprecated_blocks(state)
         if any(key and key in blocks for key in (golden, floor_key)):
@@ -481,7 +574,7 @@ def record(outcome: str, lane: str, vm: str, elapsed: Optional[int],
     now = time.time() if now is None else now
     events: List[Event] = []
     tripped = False
-    with locked(strict=bool(golden)) as state:
+    with locked(strict=True) as state:
         current = state.get("state")
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
         is_probe = bool(probe and probe.get("lane") == lane)
@@ -550,7 +643,7 @@ def cancel(lane: str, reason: str) -> Dict[str, Any]:
     held = read_state().get("probe")
     if not (isinstance(held, dict) and held.get("lane") == lane):
         return {"events": events}
-    with locked() as state:
+    with locked(strict=True) as state:
         probe = state.get("probe") if isinstance(state.get("probe"), dict) else None
         if probe and probe.get("lane") == lane:
             state["probe"] = None
@@ -562,7 +655,7 @@ def tick(pool_state: str, now: Optional[float] = None) -> Dict[str, Any]:
     """Called by a lane held at a closed admission gate. Says when to undrain."""
     now = time.time() if now is None else now
     events: List[Event] = []
-    with locked() as state:
+    with locked(strict=True) as state:
         drain = state.get("drain") if isinstance(state.get("drain"), dict) else {}
         # Probing with the drain still the breaker's means an earlier undrain
         # did not complete: ask again. `pool undrain` clears by_breaker.
@@ -579,7 +672,7 @@ def tick(pool_state: str, now: Optional[float] = None) -> Dict[str, Any]:
 
 
 def drained(rc: int, output: str) -> Dict[str, Any]:
-    with locked() as state:
+    with locked(strict=True) as state:
         drain = state.get("drain") if isinstance(state.get("drain"), dict) else {}
         drain["rc"] = rc
         drain["output"] = " ".join(output.split())[:300]
@@ -594,7 +687,9 @@ def drained(rc: int, output: str) -> Dict[str, Any]:
 
 def operator(action: str, self_call: bool) -> Dict[str, Any]:
     events: List[Event] = []
-    with locked() as state:
+    # `pool undrain` is the documented reset: it recovers a malformed file.
+    reset = action == "undrain" and not self_call
+    with locked(strict=not reset, repair=reset) as state:
         before = state.get("state")
         if action == "undrain" and self_call:
             # The breaker's own undrain at the end of a cooldown: it stays
@@ -629,12 +724,7 @@ def operator(action: str, self_call: bool) -> Dict[str, Any]:
 def status() -> Dict[str, Any]:
     if not enabled():
         return {"enabled": False, "state": "closed"}
-    state = read_state()
-    if state_problems(state):
-        # The documented lenient view: state the strict decoder rejects reads as
-        # closed with no blocks, never as a crash on a malformed nested member.
-        # `validate` and keyed admission still refuse the file.
-        state = closed_state()
+    state = read_state(strict=True)
     now = time.time()
     out: Dict[str, Any] = {
         "enabled": True,
@@ -723,7 +813,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "validate":
         return validate()
     if args.command == "status":
-        value = status()
+        try:
+            value = status()
+        except (OSError, ValueError) as exc:
+            print(f"invalid: {breaker_path()} cannot be read ({exc.__class__.__name__})")
+            return 2
         print(json.dumps(value, sort_keys=True) if args.json else human(value))
         return 0
     if not enabled():
