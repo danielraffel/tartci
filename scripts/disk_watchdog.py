@@ -109,7 +109,8 @@ MAX_ROOTS = 6
 FREE_TIMEOUT_S = 10.0
 GIB = 1024 ** 3
 BURN_RATE_GIB_PER_DAY = 20.0
-BURN_MIN_WINDOW_S = 3600.0
+BURN_MIN_WINDOW_S = 6 * 3600.0  # long enough that a clone or cache fill that is later freed does not read as a burn
+BURN_SAMPLE_GAP_S = 900.0
 BURN_KEEP_S = 7 * 24 * 3600.0
 PROBE_MARKER = "--tartci-disk-probe"
 LOG_PREDICATE = ('sender == "apfs" OR subsystem BEGINSWITH "com.apple.apfs" '
@@ -887,7 +888,7 @@ def read_free_gib(path: str, on_stuck: Optional[Callable[[int], None]] = None) -
 
 def burn_rate(samples: Sequence[Tuple[float, float]], now: float,
               free_gib: float) -> Optional[float]:
-    """GiB/day lost from the newest sample at least an hour old."""
+    """GiB/day lost from the newest sample at least BURN_MIN_WINDOW_S old."""
     eligible = [(float(ts), float(free)) for ts, free in samples
                 if now - float(ts) >= BURN_MIN_WINDOW_S]
     if not eligible:
@@ -981,7 +982,7 @@ def watch_free(directory: pathlib.Path, now: float, *, issue: Any = None, close:
             except (TypeError, ValueError):
                 continue
         rate = burn_rate(samples, now, float(free)) if free is not None else None
-        if free is not None:
+        if free is not None and (not samples or now - max(samples)[0] >= BURN_SAMPLE_GAP_S):
             samples.append((now, float(free)))
         state["samples"] = samples
         hours_to_full = (float(free) / (rate / 24.0)

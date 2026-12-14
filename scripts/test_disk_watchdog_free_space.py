@@ -143,7 +143,7 @@ class FreeFloorTests(unittest.TestCase):
         f.data(500)
         f.now += 24 * 3600
         first = f.data(450)["volumes"][0]["burn_episode_since"]
-        f.now += 2 * 3600
+        f.now += 7 * 3600
         self.assertIsNone(f.data(450)["volumes"][0]["burn_episode_since"])
         self.assertEqual(f.closed, ["101"])
         f.now += 24 * 3600
@@ -160,6 +160,21 @@ class FreeFloorTests(unittest.TestCase):
         self.assertEqual(row["status"], "low")
         self.assertIsNotNone(row["issue"])
         self.assertNotEqual(row["issue"], row["burn_issue"])
+
+    def test_a_short_spike_that_is_freed_is_not_a_burn(self) -> None:
+        f = Fakes(self)
+        f.data(500)
+        f.now += 3600
+        f.data(440)  # 60 GiB in an hour would project to 1440 GiB/day
+        self.assertEqual(f.opened, [])
+        self.assertEqual(f.events(), [])
+
+    def test_samples_are_kept_at_a_coarse_spacing(self) -> None:
+        f = Fakes(self)
+        for _ in range(30):
+            f.data(500)
+        saved = json.loads(next(f.state.glob("free-*.json")).read_text())["samples"]
+        self.assertLessEqual(len(saved), 3)
 
     def test_a_flat_free_space_series_does_not_open_a_burn_alert(self) -> None:
         f = Fakes(self)
