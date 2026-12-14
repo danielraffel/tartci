@@ -3366,6 +3366,23 @@ def queue_light(cfg: Config, me: str, now: float) -> tuple[bool, str]:
                   f"{cfg.queue_light_max_jobs})" + aside)
 
 
+def heavy_queue_reason(cfg: Config, sys_: System, me: str, target: str, installed: str,
+                       skew: dict, my_since: float) -> str | None:
+    """Why this host's gate queue would stop it from taking a turn now, else None.
+
+    The same test the queue-light gate applies once the turn is reached: a
+    heavy queue that has not yet run into the longest wait, and no failed
+    update that left the host off.
+    """
+    light, why = queue_light(cfg, me, sys_.now())
+    if light or failed_update_left_off(cfg):
+        return None
+    waited = max(0.0, sys_.now() - my_since)
+    behind = (0.0 if target == installed else
+              behind_seconds(skew, cfg.soak_seconds, sys_.now(), last_turn_at(cfg.state_dir)))
+    return None if max(waited, behind) >= cfg.queue_heavy_max_defer_seconds else why
+
+
 def _gate_queue_path_in(state_dir: Path) -> Path:
     return Path(os.environ.get("TARTCI_GATE_QUEUE_JSON") or str(state_dir / "gate-queue.json"))
 
@@ -4965,6 +4982,14 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                                f"{', '.join(survey.unread)}, so it cannot take a turn and "
                                "peers do not yield to it", aside=True)
             if apply and floor_refusal is None:
+                # A host whose gate queue is heavy would not take the turn
+                # when it came, so it publishes no ticket for peers to yield
+                # to (m1 held m5's fleet-handbook-ci lane off for hours on
+                # 2026-12-14 with a ticket it could not use).
+                heavy = heavy_queue_reason(cfg, sys_, me, target, installed, skew, my_since)
+                if heavy:
+                    raise SteppedAside(f"{refusal}; gate queue is heavy: {heavy}; stepped aside "
+                                       "until the queue is light", quiet=True)
                 raise Deferred(refusal)
             if apply and survey.unread:
                 # The floor reads peers over the same routes, so a dark route

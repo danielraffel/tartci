@@ -1356,6 +1356,35 @@ class QueueLightTests(Base):
         self.aside_since(NOW - su.QUEUE_HEAVY_MAX_DEFER_SECONDS + 600)
         self.assertSteppedAsideForQueue(self.apply())
 
+    def older_peer_ticket(self, hours: float = 3) -> None:
+        self.sys.peer_waiting["m5"] = {"host_id": "m5", "since": NOW - hours * 3600, "ts": NOW - 60}
+
+    def test_a_heavy_queue_publishes_no_ticket_while_yielding(self) -> None:
+        # m1, 2026-12-14: yielded to an older ticket and published its own
+        # while its queue was heavy; m5 then yielded to a host that could
+        # not take the turn.
+        self.demand(5)
+        self.older_peer_ticket()
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("yielding the update turn", json.loads(
+            (self.cfg.state_dir / su.STEPPED_ASIDE_NAME).read_text())["reason"])
+
+    def test_a_light_queue_still_publishes_its_ticket_while_yielding(self) -> None:
+        # Control, same instrument: only the queue changed.
+        self.demand(0)
+        self.older_peer_ticket()
+        self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        self.assertTrue((self.cfg.state_dir / "waiting.json").exists())
+        self.assertFalse((self.cfg.state_dir / su.STEPPED_ASIDE_NAME).exists())
+
+    def test_a_heavy_queue_past_the_bound_keeps_its_ticket_while_yielding(self) -> None:
+        # At the bound the host drains anyway, so its place is real.
+        self.demand(5)
+        self.older_peer_ticket(10)
+        self.aside_since(NOW - su.QUEUE_HEAVY_MAX_DEFER_SECONDS - 60)
+        self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        self.assertTrue((self.cfg.state_dir / "waiting.json").exists())
+
     def behind_main_for(self, seconds: float) -> None:
         """The oldest undeployed commit finished its soak `seconds` ago."""
         self.sys.log_lines = (f"{T_NEW} {int(NOW - 60)}\n"
