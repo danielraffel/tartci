@@ -345,11 +345,24 @@ def load_config(path: Path) -> dict[str, Any]:
     return value
 
 
+def _signal_group(pgid: int, sig: signal.Signals) -> bool:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return True
+    except PermissionError as error:
+        print(
+            f"steward scheduler: os.killpg(pgid={pgid}, signal={sig.name}) "
+            f"failed: {error}",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
 def terminate_group(process: subprocess.Popen[bytes]) -> bool:
     """Boundedly terminate a process group and report whether its leader reaped."""
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    if not _signal_group(process.pid, signal.SIGTERM) and process.poll() is not None:
         return True
     try:
         process.wait(timeout=2)
@@ -357,10 +370,7 @@ def terminate_group(process: subprocess.Popen[bytes]) -> bool:
         pass
     # The leader can exit on SIGTERM while descendants survive in its process
     # group. Always sweep the group after the grace period before returning.
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    _signal_group(process.pid, signal.SIGKILL)
     if process.poll() is None:
         try:
             process.wait(timeout=2)

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -453,6 +454,20 @@ class StewardSchedulerTests(unittest.TestCase):
             killpg.call_args_list,
             [mock.call(4242, signal.SIGTERM), mock.call(4242, signal.SIGKILL)],
         )
+
+    def test_permission_error_from_killpg_is_logged_and_bounded(self) -> None:
+        process = mock.Mock(pid=4242)
+        process.wait.side_effect = [
+            subprocess.TimeoutExpired(["shipyard"], 2),
+            subprocess.TimeoutExpired(["shipyard"], 2),
+        ]
+        process.poll.return_value = None
+        denied = PermissionError(1, "Operation not permitted")
+        with mock.patch.object(scheduler.os, "killpg", side_effect=denied), \
+             mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertFalse(scheduler.terminate_group(process))
+        self.assertIn("os.killpg(pgid=4242, signal=SIGTERM) failed", stderr.getvalue())
+        self.assertIn("[Errno 1] Operation not permitted", stderr.getvalue())
 
     def test_a_timed_out_plan_pass_does_not_quarantine(self) -> None:
         result, report, health = self.run_scheduler(
