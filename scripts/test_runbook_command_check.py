@@ -157,6 +157,12 @@ class RunbookCommandCheckTests(unittest.TestCase):
         self.assertIn("path leaves the checkout: scripts/link.py", messages[1])
         self.assertIn("path does not exist: docs/missing.md", messages[2])
 
+    def test_a_traversing_path_is_refused_even_when_nothing_exists_there(self) -> None:
+        root = self.fixture("See `docs/../../../nothing-here.md`.\n")
+        messages = [str(f) for f in check.scan(root)[0]]
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("path leaves the checkout", messages[0])
+
     def test_a_symlinked_prose_file_outside_the_checkout_is_not_read(self) -> None:
         root = self.fixture("")
         os.symlink(root.parent / "outside.txt", root / "docs" / "linked.md")
