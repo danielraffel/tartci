@@ -73,6 +73,17 @@ class FakeApi:
         self.hooks.pop(hook_id, None)
         return True
 
+    def list_hooks(self, target: op.Target) -> List[Dict[str, Any]]:
+        self.requests += 1
+        return list(self.hooks.values())
+
+
+def forwarder_hook(hook_id: int, created: float, name: str = "cli", events: Tuple[str, ...] = ("workflow_job",),
+                   url: str = "https://webhook-forwarder.github.com/hook") -> Dict[str, Any]:
+    """A hook as GitHub lists it, created at epoch second `created`."""
+    return {"id": hook_id, "name": name, "events": list(events), "config": {"url": url},
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created))}
+
 
 class PushHarness(unittest.TestCase):
     """A Supervisor over fake processes: `spawned` records (argv, env, log), `kills` the signals sent
@@ -594,6 +605,91 @@ class SupervisorTests(PushHarness):
         signals = sup.poll()
         self.assertEqual([t.key for t in signals.established], [self.SOLO])
         self.assertIn("assumed up", sup.forwarders[self.SOLO].last_error)
+
+    def test_an_unpinged_forwarder_records_the_one_hook_created_at_its_start(self) -> None:
+        sup = self.supervisor(owners=[])
+        sup.poll()
+        started = self.clock.now
+        self.api.hooks = {
+            50: forwarder_hook(50, started - 86400),  # an older leftover: not this start's
+            51: forwarder_hook(51, started - 9),  # this start's, with the host clock 9 s ahead of GitHub
+            55: forwarder_hook(55, started + op.PING_TIMEOUT_SECONDS + 15),  # created after it came up
+            52: forwarder_hook(52, started + 1, events=("push",)),  # someone else's, other events
+            53: forwarder_hook(53, started + 1, name="web"),
+            54: forwarder_hook(54, started + 1, url="https://example.com/hook"),
+        }
+        self.clock.now += op.PING_TIMEOUT_SECONDS
+        sup.poll()
+        fwd = sup.forwarders[self.SOLO]
+        self.assertEqual((fwd.state, fwd.hook_id), ("up", 51))
+        self.assertEqual(sup.hooks[self.SOLO], [51])
+        self.assertEqual(od.read_json(sup.state_path)["hooks"][self.SOLO], [51])
+
+    def test_a_leaked_unpinged_hook_is_deleted_after_60s_of_422(self) -> None:
+        sup = self.supervisor(owners=[])
+        sup.poll()
+        self.api.hooks = {61: forwarder_hook(61, self.clock.now)}
+        self.clock.now += op.PING_TIMEOUT_SECONDS
+        sup.poll()
+        fwd = sup.forwarders[self.SOLO]
+        self.clock.now += 600
+        fwd.proc.code = 1  # close 1006: GitHub keeps the hook this time
+        sup.poll()
+        for _ in range(6):
+            self.clock.now = max(self.clock.now + 1, fwd.next_start_at)
+            sup.poll()
+            if fwd.proc is not None and 61 in self.api.hooks:
+                self.write_log(sup, self.SOLO, "Error: HTTP 422\nHook already exists on this repository\n")
+                fwd.proc.code = 1
+                sup.poll()
+        self.assertEqual(self.api.deleted, [61])
+
+    def test_several_or_no_matching_hooks_record_nothing(self) -> None:
+        for offsets in ((), (1.0, 2.0)):  # seconds after the start: none, or two in the window
+            with self.subTest(offsets=offsets):
+                self.api = FakeApi()
+                sup = self.supervisor(owners=[])
+                sup.poll()
+                started = self.clock.now
+                self.api.hooks = {70 + i: forwarder_hook(70 + i, started + offset)
+                                  for i, offset in enumerate(offsets)}
+                self.clock.now += op.PING_TIMEOUT_SECONDS
+                sup.poll()
+                self.assertIsNone(sup.forwarders[self.SOLO].hook_id)
+                self.assertEqual(sup.hooks.get(self.SOLO, []), [])
+
+    def test_a_failed_hook_listing_leaves_the_forwarder_up(self) -> None:
+        sup = self.supervisor(owners=[])
+
+        def fail(target: op.Target) -> List[Dict[str, Any]]:
+            raise od.GhError("HTTP 502 listing the hooks", status=502)
+
+        self.api.list_hooks = fail  # type: ignore[method-assign]
+        sup.poll()
+        self.clock.now += op.PING_TIMEOUT_SECONDS
+        sup.poll()
+        fwd = sup.forwarders[self.SOLO]
+        self.assertEqual((fwd.state, fwd.hook_id), ("up", None))
+
+    def test_a_new_start_forgets_the_previous_hook(self) -> None:
+        """Rotation then no ping: the old id must not reach the 30-minute hook read, which would
+        find it gone and restart a healthy forwarder every half hour."""
+        sup = self.supervisor(owners=[], rotate_seconds=3600)
+        self.up(sup, self.SOLO, 9)
+        self.api.hooks = {}
+        fwd = sup.forwarders[self.SOLO]
+        self.clock.now = fwd.rotate_at
+        sup.poll()
+        self.assertEqual(fwd.state, "rotating")
+        self.clock.now += op.RESTART_DELAY_SECONDS
+        sup.poll()
+        self.assertIsNone(fwd.hook_id)
+        self.clock.now += op.PING_TIMEOUT_SECONDS
+        sup.poll()
+        self.assertEqual(fwd.state, "up")
+        self.clock.now += op.HOOK_CHECK_SECONDS
+        sup.poll()
+        self.assertEqual((fwd.state, self.api.gets), ("up", []))
 
     def test_a_missing_login_backs_off_and_spawns_nothing(self) -> None:
         self.token_value = None

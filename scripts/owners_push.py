@@ -16,18 +16,20 @@ admission.
                  GH_TOKEN (and nowhere else), marks it up on the signed `ping` of its new hook,
                  restarts it when it exits (GitHub drops it every 1-2 h), backs off on HTTP 422
                  ("Hook already exists"), deletes a stale hook only when it is one this pool
-                 recorded and its name is `cli`, and restarts a stalled one (stopped, or its
+                 recorded (from its ping or, with no ping, the one `cli` hook created at its
+                 start) and its name is `cli`, and restarts a stalled one (stopped, or its
                  socket in CLOSE_WAIT) found by local checks that cost no API call
                  Restarts that repeat (quick exits, forced restarts) climb a backoff ladder;
                  an org whose account type could not be read waits until it is read
     Persistence  <root>/state/forwarders.json: live forwarder pids and their group members (with
-                 start times) and the hook ids their pings reported, so a restarted dispatcher
+                 start times) and the hook ids they created, so a restarted dispatcher
                  (or `uninstall`) can stop an orphan and the stale-hook rule survives a restart
 
 The measured behaviour this relies on (cli/gh-webhook v0.2.0) is in docs/owner-pool.md.
 """
 from __future__ import annotations
 
+import calendar
 import collections
 import dataclasses
 import hashlib
@@ -65,6 +67,8 @@ STOP_GRACE_SECONDS = 3.0
 ROTATE_STAGGER_MAX_SECONDS = 300.0  # spread planned restarts so targets do not rotate together
 LOG_MAX_BYTES = 1 << 20
 HOOKS_KEPT = 20  # recorded hook ids per target
+HOOK_CLOCK_SLACK_SECONDS = 10.0  # host vs GitHub clock, when a hook's created_at is matched to a start
+FORWARDER_HOOK_URL = "https://webhook-forwarder.github.com/"  # where `gh webhook forward` points its hook
 STATE_FILE = "forwarders.json"
 STATES = ("checking", "starting", "up", "rotating", "backing-off", "stalled", "refused", "stopped")
 
@@ -224,6 +228,14 @@ class Event:
     hook_id: Optional[int] = None
     hook_name: str = ""
     received_at: float = 0.0
+
+
+def _github_time(value: Any) -> float:
+    """Epoch seconds of a GitHub `YYYY-MM-DDTHH:MM:SSZ` timestamp; -1 when it is not one."""
+    try:
+        return float(calendar.timegm(time.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ")))
+    except ValueError:
+        return -1.0
 
 
 def _int_or_none(value: Any) -> Optional[int]:
@@ -419,6 +431,13 @@ class HookApi:
     def delete_hook(self, target: Target, hook_id: int) -> bool:
         status, _ = self._call("DELETE", f"{target.hooks_path()}/{int(hook_id)}")
         return status in (204, 404)
+
+    def list_hooks(self, target: Target) -> List[Dict[str, Any]]:
+        """The target's hooks (first page of 100: a target carries a handful)."""
+        status, payload = self._call("GET", f"{target.hooks_path()}?per_page=100")
+        if status >= 400 or not isinstance(payload, list):
+            raise od.GhError(f"HTTP {status} listing the hooks of {target.label}", status=status)
+        return [hook for hook in payload if isinstance(hook, dict)]
 
 
 def forwarder_env(base_env: Dict[str, str], token: str, config_dir: str) -> Dict[str, str]:
@@ -680,6 +699,7 @@ class Supervisor:
             fwd.restarts += 1
         fwd.proc, fwd.started_at, fwd.state = proc, now, "starting"
         fwd.up_since, fwd.suspect, fwd.last_exit, fwd.rotate_at = None, "", None, None
+        fwd.hook_id = None  # the previous process's hook is gone; this one learns its own
         fwd.pid_started = self.identify(proc.pid) or ""
         fwd.members = {}
         self.stats["starts"] += 1
@@ -852,6 +872,8 @@ class Supervisor:
             fwd.last_error = f"no ping within {PING_TIMEOUT_SECONDS:.0f}s; assumed up" if how == "timeout" else ""
         else:
             fwd.last_error = ""
+        if not fwd.hook_id:
+            self._discover_hook(fwd, now)
         self.save()
         signals.established.append(fwd.target)
         od.log_line(f"push: forwarder for {fwd.target.label} is up ({how}, hook {fwd.hook_id or '?'}); catching up")
@@ -935,6 +957,31 @@ class Supervisor:
                     f"next check in {delay:.0f}s")
         self._log_down(fwd, now, fwd.last_error)
 
+    def _discover_hook(self, fwd: Forwarder, now: float) -> None:
+        """An up forwarder whose ping did not name its hook (no ping, or a late one): one REST read
+        of the target's hooks. Exactly one `cli` forwarder hook for EVENTS created between this
+        process's start and now (HOOK_CLOCK_SLACK_SECONDS either side) is the one it created: it is
+        recorded like a pinged one, so the stale-hook rule can delete it if it outlives the
+        forwarder. None or several: nothing is recorded (a hook is never guessed at)."""
+        self.stats["hook_lists"] += 1
+        try:
+            hooks = self.api.list_hooks(fwd.target)
+        except od.GhError as error:
+            od.log_line(f"push: cannot list the hooks of {fwd.target.label}: {mask(error)}")
+            return
+        low, high = fwd.started_at - HOOK_CLOCK_SLACK_SECONDS, now + HOOK_CLOCK_SLACK_SECONDS
+        found = [int(hook["id"]) for hook in hooks
+                 if _int_or_none(hook.get("id")) and hook.get("name") == "cli"
+                 and hook.get("events") == [EVENTS]
+                 and str((hook.get("config") or {}).get("url", "")).startswith(FORWARDER_HOOK_URL)
+                 and low <= _github_time(hook.get("created_at")) <= high]
+        if len(found) != 1:
+            od.log_line(f"push: {len(found)} hooks of {fwd.target.label} match its start; none recorded")
+            return
+        fwd.hook_id = found[0]
+        self._record_hook(fwd.target.key, found[0])
+        od.log_line(f"push: forwarder for {fwd.target.label} owns hook {found[0]} (created at its start)")
+
     def _check_hook(self, fwd: Forwarder, now: float) -> None:
         """The rare REST check (every HOOK_CHECK_SECONDS, or on suspicion) that the hook of an up
         forwarder still exists. A 404 restarts it; a failed check changes nothing."""
@@ -950,7 +997,8 @@ class Supervisor:
 
     def _delete_stale(self, fwd: Forwarder) -> None:
         """After ~60 s of "Hook already exists": delete the conflicting hook ONLY when it is one this
-        pool recorded (from a ping) for this target and GitHub still names it `cli`. A hook this pool
+        pool recorded for this target (from its ping, or the one hook created at its start: see
+        `_discover_hook`) and GitHub still names it `cli`. A hook this pool
         never saw (someone's own `gh webhook forward`) is never touched: the target stays backing off."""
         recorded = list(reversed(self.hooks.get(fwd.target.key, [])))
         if not recorded:

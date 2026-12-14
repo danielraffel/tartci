@@ -484,7 +484,15 @@ repository per scan, most of them 304s.
   one with 422. After 60 s of 422 the dispatcher deletes that target's hook
   only if this pool recorded creating it (its id came in that target's
   `ping`, kept in `state/forwarders.json`) and its name is still `cli`. Any
-  other hook is left alone, and the forwarder keeps backing off.
+  other hook is left alone, and the forwarder keeps backing off. GitHub often
+  sends no `ping` (or a late one) to a new organization hook, so a forwarder
+  that comes up without one costs one REST read of the target's hooks: when
+  exactly one `cli` hook for `workflow_job` at the forwarder URL was created
+  between its start and its coming up (10 s of clock slack either side), that
+  id is recorded as if it had pinged. None or several: nothing is recorded.
+  Each start forgets the previous process's hook id, so the 30-minute hook
+  read never restarts a healthy forwarder over a hook that went with its
+  predecessor.
 - **Stalls.** Every 20 s one `ps` and one `lsof` look at every forwarder's
   process group. A stopped forwarder (state `T`) is restarted at once. If its
   GitHub socket is in `CLOSE_WAIT`, or it has no `ESTABLISHED` socket, its hook
@@ -547,7 +555,7 @@ retry after a failed scan are listed. A `hinted jobs` line, once there has
 been one, shows the hints still pending per repository and how the others
 were settled (`listed`, `taken`, `gone`, `expired`, `dropped`). The other fields are its uptime, unplanned
 restarts, planned rotations, pid,
-the hook id from its `ping`, its last event and last catch-up, and its last
+the hook id from its `ping` (or, without one, the one hook created at its start), its last event and last catch-up, and its last
 error. Every value shown is masked: anything shaped like a `gh` token
 (`gh[opsu]_…`) prints as `gh*_***`.
 
