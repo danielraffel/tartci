@@ -133,6 +133,17 @@ class RunbookCommandCheckTests(unittest.TestCase):
     def test_short_clusters_are_reported(self) -> None:
         self.assert_unverified_not_accepted("tartci flat -qabc", "short option cluster")
 
+    def test_a_tartci_behind_an_unrecognised_prefix_is_reported(self) -> None:
+        findings, unverified = self.run_check("ssh m1 ./tartci flat --nope", "sudo -u runner tartci flat --nope")
+        self.assertEqual([], findings)
+        self.assertEqual(2, len(unverified), unverified)
+        self.assertIn("unrecognised prefix ('ssh m1')", unverified[0])
+
+    def test_path_findings_report_their_own_line(self) -> None:
+        root = self.fixture("one\n`docs/missing.md`\nthree `docs/missing.md`\n")
+        lines = [f.line for f in check.scan(root)[0]]
+        self.assertEqual([2, 3], lines)
+
     def test_a_bare_known_command_has_nothing_to_leave_unverified(self) -> None:
         findings, unverified = self.run_check("tartci shellfn", "tartci nested", "tartci setup")
         self.assertEqual([], findings + unverified)

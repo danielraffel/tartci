@@ -122,7 +122,7 @@ def _substitution_bodies(command: str) -> list[str]:
     return bodies
 
 
-def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
+def _tartci_invocations(command: str, skipped: list[str] | None = None) -> tuple[list[list[str]], str | None]:
     """Return the argument list of every `tartci` invocation on a command line.
 
     Shell operators (`&&`, `||`, `;`, `|`, `&`, subshell parentheses) split the
@@ -140,7 +140,7 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
     except ValueError as exc:
         return [], f"malformed shell command ({exc}); cannot validate tartci invocation"
     for body in bodies:
-        found, problem = _tartci_invocations(body)
+        found, problem = _tartci_invocations(body, skipped)
         if problem:
             return [], problem
         nested.extend(found)
@@ -172,6 +172,8 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
                 prefix = segment[:index]
                 if all(item in _WRAPPERS or "=" in item for item in prefix):
                     invocations.append(segment[index + 1 :])
+                elif skipped is not None:
+                    skipped.append(" ".join(prefix))
                 break
     unique: list[list[str]] = []
     for args in invocations:
@@ -188,6 +190,8 @@ def _tartci_invocations(command: str) -> tuple[list[list[str]], str | None]:
 # dispatches again, so the full grammar of `tartci <command> ...` is not
 # recoverable from source.  The check therefore makes a small promise:
 #
+#   * option spelling is exact: argparse accepts unambiguous prefixes such as
+#     `--js` for `--json`, and the runbook is held to the full spelling;
 #   * the command name (first argument) is a real dispatcher arm;
 #   * for a command whose arm is exactly `shift; <launcher> "$HERE/scripts/X.py"
 #     "$@"` and whose X.py is a single flat argparse parser, every long and
@@ -347,12 +351,13 @@ def _check_command(args: list[str], arms: dict[str, str], root: Path,
 
 
 def _path_candidates(text: str):
+    """Yield (value, offset) for every repository path the text names."""
     pattern = r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(p) for p in PATH_PREFIXES) + r")[A-Za-z0-9_./*{}-]+|(?<![A-Za-z0-9_])(?:AGENTS|README)\.md"
     for match in re.finditer(pattern, text):
         value = match.group(0).rstrip(".,:;`'\")")
         if value.endswith("/") or "<" in value or "$" in value:
             continue
-        yield value
+        yield value, match.start()
 
 
 # Host/runtime paths the runbook describes; absent from a source checkout.
@@ -391,17 +396,20 @@ def scan(root: Path) -> tuple[list[Finding], list[Unverified]]:
             continue
         text = path.read_text(errors="replace")
         for line, command in _logical_commands(text, 1):
-            invocations, problem = _tartci_invocations(command)
+            skipped: list[str] = []
+            invocations, problem = _tartci_invocations(command, skipped)
+            unverified += [Unverified(rel, line, f"`tartci` follows an unrecognised prefix ({prefix!r}), so its arguments are not checked")
+                           for prefix in skipped]
             if problem:
                 findings.append(Finding(rel, line, problem))
             for args in invocations:
                 errors, reasons = _check_command(args, arms, root, cache)
                 findings += [Finding(rel, line, error) for error in errors]
                 unverified += [Unverified(rel, line, reason) for reason in reasons]
-        for value in _path_candidates(text):
+        for value, offset in _path_candidates(text):
             message = _path_problem(root, value)
             if message:
-                findings.append(Finding(rel, text[: text.find(value)].count("\n") + 1, message))
+                findings.append(Finding(rel, text[:offset].count("\n") + 1, message))
     return findings, unverified
 
 
