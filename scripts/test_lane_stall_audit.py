@@ -66,7 +66,8 @@ class IncidentAndCapacityTests(unittest.TestCase):
                             msg=name + " must not make its VM look live")
 
     def test_unreadable_capacity_is_unknown_not_queued_idle(self):
-        for leases in (None, {"pids": []}, {"pids": [], "leases": "bad"}):
+        for leases in (None, {"pids": []}, {"pids": [], "leases": "bad"},
+                       {"pids": [], "leases": [None]}):
             data = fixture("lease_denied")
             data["host_leases"] = {"m3": leases}
             findings, unknown, _ = audit.audit(data["hosts"], data["repos"], NOW, data["host_leases"])

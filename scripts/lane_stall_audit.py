@@ -114,6 +114,8 @@ def host_capacity(info: dict[str, Any] | None, now: dt.datetime) -> dict[str, in
     if not isinstance(info, dict) or not isinstance(info.get("leases"), list):
         return None
     pids = {int(pid) for pid in info.get("pids", []) if str(pid).isdigit()}
+    if not all(isinstance(lease, dict) for lease in info["leases"]):
+        return None
     live = stale = 0
     for lease in info["leases"]:
         if lease.get("command_kind") != "tart-macos-vm":
