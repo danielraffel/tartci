@@ -53,5 +53,24 @@ class AdmissionReasonTests(unittest.TestCase):
         self.assertFalse([row for row in findings if row.startswith("QUEUED-IDLE")])
 
 
+class IncidentAndCapacityTests(unittest.TestCase):
+    def test_a_teardown_incident_naming_a_vm_is_still_reported(self):
+        for name in sorted(audit.INCIDENTS):
+            data = fixture("lease_denied")
+            data["hosts"]["m3"]["vellum-gate"].append(
+                {"ts": "2026-12-13T11:50:00Z", "event": name, "vm": "gate-vm-1"})
+            findings, _, _ = audit.audit(data["hosts"], data["repos"], NOW, data["host_leases"])
+            self.assertTrue([row for row in findings if row.startswith("LANE-INCIDENT")
+                             and "last_incident=" + name in row], msg=name)
+
+    def test_unreadable_capacity_is_unknown_not_queued_idle(self):
+        for leases in (None, {"pids": []}, {"pids": [], "leases": "bad"}):
+            data = fixture("lease_denied")
+            data["host_leases"] = {"m3": leases}
+            findings, unknown, _ = audit.audit(data["hosts"], data["repos"], NOW, data["host_leases"])
+            self.assertFalse([row for row in findings if row.startswith("QUEUED-IDLE")])
+            self.assertTrue([row for row in unknown if "capacity unreadable" in row])
+
+
 if __name__ == "__main__":
     unittest.main()

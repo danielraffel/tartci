@@ -82,7 +82,9 @@ def lane_state(events: list[dict[str, Any]], now: dt.datetime) -> dict[str, Any]
         if reason:
             last_decision = (stamp, reason)
         vm = str(event.get("vm", ""))
-        if vm and (now - stamp).total_seconds() <= 6 * 3600:
+        # An incident event names the VM it could not tear down; that VM is not
+        # a live one, so it must not hide the incident behind the live-VM gate.
+        if vm and name not in INCIDENTS and (now - stamp).total_seconds() <= 6 * 3600:
             if name == "teardown":
                 live.discard(vm)
             else:
@@ -161,9 +163,17 @@ def audit(hosts: dict[str, Any], repos: dict[str, Any], now: dt.datetime,
             control["lanes"] += 1
             state = lane_state(events, now)
             capacity = host_capacity(host_leases.get(host), now)
-            reason = "capacity=unknown" if capacity is None else (
-                f"stale_hold={capacity['stale']}" if capacity["stale"] else
-                f"free_slot={HOST_VM_CAP - capacity['live']}" if capacity["live"] < HOST_VM_CAP else None)
+            for incident in state["incidents"]:
+                admitted = any(stamp > incident["ts"] for stamp in state["admits"])
+                findings.append(f"LANE-INCIDENT host={host} lane={lane} last_incident={incident['event']} "
+                                f"admitted_since_incident={'yes' if admitted else 'no'}")
+            if capacity is None:
+                # Unreadable capacity does not show the lane had room, so it is
+                # reported as unknown rather than as a queued-idle finding.
+                unknown.append(f"UNKNOWN host={host} lane={lane} reason=host capacity unreadable")
+                continue
+            reason = (f"stale_hold={capacity['stale']}" if capacity["stale"] else
+                      f"free_slot={HOST_VM_CAP - capacity['live']}" if capacity["live"] < HOST_VM_CAP else None)
             if state["live_vms"] or reason is None:
                 continue
             matching = [(repo, job) for repo, jobs in queues.items()
@@ -172,10 +182,6 @@ def audit(hosts: dict[str, Any], repos: dict[str, Any], now: dt.datetime,
                 findings.append(
                     f"QUEUED-IDLE host={host} lane={lane} repo={repo} oldest_queued={job['age']:.0f}m "
                     f"live_vms=0 {reason} {_decision(state)}")
-            for incident in state["incidents"]:
-                admitted = any(stamp > incident["ts"] for stamp in state["admits"])
-                findings.append(f"LANE-INCIDENT host={host} lane={lane} last_incident={incident['event']} "
-                                f"admitted_since_incident={'yes' if admitted else 'no'}")
     return findings, unknown, control
 
 
