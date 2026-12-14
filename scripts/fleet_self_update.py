@@ -279,6 +279,13 @@ EXIT_DEFERRED = 0
 # wait (m5studio, 2026-10-01: "launchd still holds ... forge-gate after 40s").
 # In every case nothing was installed and the recovery puts the pool back on.
 POOL_OFF_REFUSALS = (11, 12, 13)
+POOL_OFF_CAPACITY = 11
+# `pool off` reads the capacity floor again when it runs. Runners of an
+# ephemeral fleet exist only while they hold a job, so a floor that read "served
+# elsewhere" when the drain began can read "last server" after a long wait
+# (m3, 2026-12-12 and 12-13: three drains, 79 min, refused at exit 11 after the
+# floor had passed). Re-read it this many times before refusing.
+FLOOR_REREAD_LIMIT = 2
 EXIT_FAILED = 4        # a mutation ran and failed; see the receipt for what was restored
 EXIT_UNKNOWN = 5       # skew or installed state could not be determined
 
@@ -2297,6 +2304,18 @@ def starvation_issue(cfg: Config, me: str, ticket: dict, waited: float, reason: 
         ticket["issue_body"] = body
     else:
         ticket["issue_error"] = text[:300]
+
+
+def clip_refusal(text: str, head: int = 200, tail: int = 500) -> str:
+    """A refusal kept to its start and its end: the reason is the last lines.
+
+    m3's receipts clipped `pool off --plan` after 300 characters, inside the
+    list of agents it would stop, so the capacity message that followed was
+    never recorded.
+    """
+    if len(text) <= head + tail:
+        return text
+    return f"{text[:head]} [...] {text[-tail:]}"
 
 
 def mid_job_lanes(plan_text: str) -> list[str]:
@@ -5681,6 +5700,7 @@ class Run:
         self.repository = repository
         self.previous_fleet_source = previous_fleet_source
         self.flag = ["--allow-last-serving-host"] if allow else []
+        self.floor_rereads = 0
         self.pin_path = Path(helper["approval_sha256_path"]) if helper else None
         self.pin_moved = False
         self.tart_before: tuple[TartDecision, dict[str, str | None]] | None = None
@@ -5832,6 +5852,26 @@ class Run:
                           f"approval pin, so it could not be rolled back to: {error}")
         self.receipt.step("snapshot-verify", "snapshot launcher verifies against the current pin")
 
+    def _floor_reread(self) -> bool:
+        """True when `pool off` should be tried again after a capacity refusal.
+
+        The floor is decided again with the rules the update started with
+        (published peers that can mint on demand, idle-by-design labels, the
+        tie-break). Only an allowed decision adds the flag; a refusal leaves
+        the run to refuse as before.
+        """
+        if self.floor_rereads >= FLOOR_REREAD_LIMIT or not self.me:
+            return False
+        self.floor_rereads += 1
+        try:
+            allow, rule = floor_decision(self.cfg, self.sys, self.me)
+        except Refused:
+            return False
+        if allow and "--allow-last-serving-host" not in self.flag:
+            self.flag = [*self.flag, "--allow-last-serving-host"]
+        self.receipt.step("capacity-floor", f"read again after pool off refused it: {rule}")
+        return True
+
     def _update(self) -> None:
         if self.held:
             self._update_held()
@@ -5857,6 +5897,8 @@ class Run:
         self.phase = "off"
         self._latch_stall()
         off = tartci(cfg, sys_, "pool", "off", *self.flag)
+        if off.rc == POOL_OFF_CAPACITY and self._floor_reread():
+            off = tartci(cfg, sys_, "pool", "off", *self.flag)
         self._record_stopped(off.out)
         if off.rc in POOL_OFF_REFUSALS:
             # pool off checked a precondition and stopped nothing (on m3 the
@@ -6183,13 +6225,15 @@ class Run:
                 holding = False
                 self._linux_hold(False)
                 continue
+            if plan.rc == POOL_OFF_CAPACITY and self._floor_reread():
+                continue
             if plan.rc in POOL_OFF_REFUSALS and plan.rc != 12:
                 # A capacity refusal stops nothing: the drain is undone by the
                 # recovery, so it must not spend the attempt or count toward
                 # the halt. m1 on 2026-10-03 drained, waited 28 min, got exit
                 # 11 here, and recorded a failed attempt.
                 raise Refused(f"pool off --plan refused (exit {plan.rc}), nothing stopped: "
-                              f"{plan.text[:300]}")
+                              f"{clip_refusal(plan.text)}")
             if plan.rc != 12:
                 raise Failed(f"pool off --plan refused (exit {plan.rc}): {plan.text[:300]}")
             # Say what the drain waits on, once per change: a receipt that

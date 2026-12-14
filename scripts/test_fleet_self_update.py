@@ -6012,6 +6012,85 @@ class PeerSshDestinationTests(Base):
         self.assertEqual(argv[argv.index("--") + 1], "m3")
 
 
+class FloorReadAgainTests(Base):
+    """m3, 2026-12-12/13: the floor read "served elsewhere" when the drain began,
+    and `pool off --plan` refused at exit 11 after the wait, because the
+    runners it had counted exist only while they hold a job."""
+
+    LABEL = "pulp-build-pr-head"
+    TAIL = "refusing pool off: capacity for required label 'pulp-build-pr-head'"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sys.published["registrations"] = [
+            {"host_id": "m1", "repo": "Generous-Corp/pulp", "labels": ["pulp-build", self.LABEL]},
+            {"host_id": "m5", "repo": "Generous-Corp/pulp", "labels": ["pulp-build", self.LABEL]},
+        ]
+        self.sys.peers["m5"] = healthy_peer()
+        self.last_server = {"allowed": False, "reason": "last_serving_host", "findings": [
+            {"repo": "Generous-Corp/pulp", "label": self.LABEL, "verdict": "last_serving_host"}]}
+
+    def flip_floor_at_the_first_plan(self) -> None:
+        def flip() -> None:
+            self.sys.floor = self.last_server
+            self.sys.on_plan = None
+        self.sys.on_plan = flip
+
+    def drain_flags(self, *words: str) -> list[list[str]]:
+        want = ["./tartci", "pool", *words]
+        return [a for a, _ in self.sys.calls if a[:len(want)] == want
+                and ("--plan" in words or "--plan" not in a)]
+
+    def test_a_plan_refusal_after_the_wait_is_reread_and_the_update_goes_on(self) -> None:
+        self.sys.offplan = [12, 11, 0]
+        self.flip_floor_at_the_first_plan()
+        self.assertUpdated(self.apply())
+        self.assertNotIn("--allow-last-serving-host", self.drain_flags("drain")[0])
+        off = self.drain_flags("off")[-1]
+        self.assertIn("--allow-last-serving-host", off)
+        steps = json.loads(Path(self.last()["receipt"]).read_text())["steps"]
+        self.assertTrue(any("read again after pool off refused it" in s["detail"]
+                            and "on-demand supply" in s["detail"] for s in steps))
+
+    def test_the_real_pool_off_refusal_is_reread_once_too(self) -> None:
+        calls = []
+
+        def refuse_first_off() -> None:
+            calls.append(1)
+            self.sys.off_rc = 11 if len(calls) == 1 else 0
+        self.sys.on_off = refuse_first_off
+        self.sys.off_rc = 11
+        self.sys.floor = self.last_server
+        self.assertUpdated(self.apply())
+        self.assertEqual(len(calls), 2)
+
+    def test_a_peer_that_cannot_mint_keeps_the_refusal(self) -> None:
+        self.sys.offplan = [12, 11]
+        self.sys.peers["m5"] = healthy_peer(fleet_ready=False)
+        self.flip_floor_at_the_first_plan()
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.pool_state, "on")
+        self.assertFalse(self.drain_flags("off"))
+
+    def test_rereading_is_bounded(self) -> None:
+        self.sys.offplan = [11]
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(len(self.drain_flags("off", "--plan")), su.FLOOR_REREAD_LIMIT + 1)
+
+    def test_the_refusal_keeps_the_end_of_a_long_plan(self) -> None:
+        self.sys.offplan = [11]
+        self.sys.offplan_text = ("owned runner agents (disable + bootout):\n" + "    lane running\n" * 40
+                                 + self.TAIL)
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        self.assertIn(self.TAIL, json.loads(newest.read_text())["error"])
+
+    def test_clip_refusal_is_a_no_op_on_short_text_and_keeps_both_ends(self) -> None:
+        self.assertEqual(su.clip_refusal("short"), "short")
+        clipped = su.clip_refusal("A" * 1000 + "END")
+        self.assertTrue(clipped.startswith("A" * 200))
+        self.assertTrue(clipped.endswith("END"))
 class LastServerTieBreakTests(Base):
     """Two hosts that each read the other as their last server stay behind main
     together (m3, 130.7 h in December 2026). After a long wait the host that
