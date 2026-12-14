@@ -1323,9 +1323,9 @@ def usage(all_records: list[dict[str, Any]], cfg: dict[str, int]) -> dict[str, A
     total_mem = int(cfg.get("total_mem_mb", 0))
     if total_mem > 0:
         per_job_mem = int(cfg.get("per_job_mem_mb", host_profile.PER_COMPILE_JOB_MEM_MB))
-        # A check lease is free on cores but not on memory: later admissions
-        # must see it, or a build and a gate could together overrun RAM.
-        mem_records = records + [record for record in floor_records_all if is_check(record)]
+        # A check or floor lease is free on cores but not on memory: later
+        # admissions must see it, or a build and a gate could together overrun RAM.
+        mem_records = records + floor_records_all
         used_mem = sum(record_mem_mb(record, per_job_mem) for record in mem_records)
         legacy = any(not record_has_explicit_mem(record) for record in mem_records)
         reserved_mem = int(cfg.get("reserved_gate_mem_mb", 0))
