@@ -27,6 +27,9 @@ set -eu
 fence=absent
 [ ! -f "$QUARANTINE_FILE" ] || fence=present
 printf '%s|cwd=%s|gh=%s|github=%s|fence=%s\\n' "$*" "$PWD" "${GH_TOKEN-unset}" "${GITHUB_TOKEN-unset}" "$fence" >> "$CALLS"
+case "$*" in
+  *"$READY_ON"*) printf 'ready\\n' > "$READY_FILE" ;;
+esac
 if [ "$*" = "--json runner carrier --replay /dev/null" ]; then
   [ "$NO_CARRIER" = 1 ] && exit 2
   printf '{"schema_version":1,"command":"runner.carrier","apply":false,"replay":"/dev/null","plans":[]}\\n'
@@ -183,6 +186,8 @@ class StewardSchedulerTests(unittest.TestCase):
                 "DETACHED_PID_FILE": str(self.root / "detached.pid"),
                 "QUARANTINE_FILE": str(self.root / "scheduler.quarantine.json"),
                 "APPLY_SAW_INTENT": str(self.root / "apply-saw-intent.json"),
+                "READY_FILE": str(self.root / "ready"),
+                "READY_ON": "no-such-argument",
                 "GH_TOKEN": "must-not-leak",
                 "GITHUB_TOKEN": "must-not-leak",
             }
@@ -521,23 +526,24 @@ class StewardSchedulerTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.calls.unlink(missing_ok=True)
                 (self.root / "scheduler.quarantine.json").unlink(missing_ok=True)
+                ready = self.root / f"{mode}-ready"
+                ready.unlink(missing_ok=True)
                 self.plan_for("owner/one", [rearm(1)])
                 config = self.root / "signal-config.json"
                 self.write_config(config, mode=mode, timeout=30)
+                marker = "--apply" if mode == "live" else "--json runner carrier --repo owner/one"
                 process = subprocess.Popen(
-                    self.argv(config, "signal-"), env=self.environment(**slow),
+                    self.argv(config, "signal-"),
+                    env=self.environment(**slow, READY_FILE=str(ready), READY_ON=marker),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
-                marker = "--apply" if mode == "live" else "--repo owner/one"
                 deadline = time.monotonic() + 15
-                while time.monotonic() < deadline and not any(
-                    marker in line for line in self.call_lines()
-                ):
+                while time.monotonic() < deadline and not ready.exists():
                     time.sleep(0.02)
-                time.sleep(0.2)
+                self.assertTrue(ready.exists(), f"child did not reach {marker}")
                 process.send_signal(signal.SIGTERM)
-                process.communicate(timeout=10)
-                self.assertEqual(process.returncode, 128 + signal.SIGTERM)
+                _, stderr = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 128 + signal.SIGTERM, stderr)
                 self.assertEqual(
                     (self.root / "scheduler.quarantine.json").exists(), quarantined
                 )
