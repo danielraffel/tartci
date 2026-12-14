@@ -88,7 +88,7 @@ class RunbookCommandCheckTests(unittest.TestCase):
 
     def test_oracle_refuses_a_command_that_routes_to_several_scripts(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        self.assertIsNone(check._oracle_parser(root, ["host", "quiet", "on", "--describe"]))
+        self.assertIsNone(check._oracle_parser(root, ["host", "quiet", "on"]))
 
     def test_oracle_describes_a_single_script_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -102,6 +102,17 @@ class RunbookCommandCheckTests(unittest.TestCase):
             data = tartci_describe.describe(root, ["one"])
             self.assertTrue(data["verified"])
             self.assertEqual(["--alpha"], data["options"])
+
+    def test_oracle_puts_describe_before_a_double_dash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "scripts" / "tartci_describe.py").write_text("")
+            dispatcher = root / "tartci"
+            dispatcher.write_text('#!/bin/sh\necho "{\\"verified\\": true, \\"options\\": [\\"$*\\"]}"\n')
+            dispatcher.chmod(0o755)
+            parser = check._oracle_parser(root, ["x", "a", "--", "cmd"])
+            self.assertEqual(frozenset(["x --describe a -- cmd"]), parser)
 
     def test_describe_after_double_dash_is_not_intercepted(self) -> None:
         root = Path(__file__).resolve().parents[1]

@@ -479,7 +479,7 @@ def _oracle_parser(root: Path, args: list[str]) -> frozenset[str] | None:
     if not dispatcher.is_file() or not (root / "scripts" / "tartci_describe.py").is_file():
         return None
     try:
-        result = subprocess.run([str(dispatcher), *args, "--describe"], cwd=root,
+        result = subprocess.run([str(dispatcher), args[0], "--describe", *args[1:]], cwd=root,
                                 capture_output=True, text=True, timeout=5, check=False)
         data = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
