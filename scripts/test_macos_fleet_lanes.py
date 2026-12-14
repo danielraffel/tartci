@@ -87,6 +87,30 @@ def copy_support_cohort(root: Path) -> None:
 
 
 class MacosFleetLaneTests(unittest.TestCase):
+
+    def test_loaded_snapshot_subset_is_accepted_only_when_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            agents = Path(td)
+            for name in ("one.plist", "two.plist"):
+                (agents / name).write_bytes(b"x")
+            receipt = {"plists": ["one.plist", "two.plist"]}
+            args = (Path("r"), Path("c"), agents, Path("s"))
+            with mock.patch.object(fleet, "verify_receipt", return_value=receipt), \
+                 mock.patch.object(fleet, "_verify_loaded_output", return_value="ok"):
+                self.assertEqual(
+                    fleet.verify_loaded_snapshot(*args, {"one": "o"}, allow_subset=True),
+                    {"one.plist": "ok"},
+                )
+                with self.assertRaises(ValueError):
+                    fleet.verify_loaded_snapshot(*args, {"one": "o"})
+                with self.assertRaises(ValueError):
+                    fleet.verify_loaded_snapshot(
+                        *args, {"one": "o", "stray": "o"}, allow_subset=True
+                    )
+                self.assertEqual(
+                    set(fleet.verify_loaded_snapshot(*args, {"one": "o", "two": "o"})),
+                    {"one.plist", "two.plist"},
+                )
     def test_private_source_variables_are_rendered_into_lane_plists(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -866,14 +890,19 @@ class MacosFleetLaneTests(unittest.TestCase):
                  mock.patch.object(
                      fleet.subprocess, "run",
                      side_effect=[running_one, missing, process_table, unmanaged_list, domain],
-                 ):
+                 ), \
+                 mock.patch.object(fleet, "verify_loaded_snapshot", return_value={}):
                 value = fleet.fleet_readiness(*args, participating=True, pool_state="on")
             self.assertFalse(value["fleet_ready"])
-            self.assertEqual(value["verified_running_supervisors"], 0)
+            self.assertEqual(value["verified_running_supervisors"], 1)
             self.assertEqual(value["expected_supervisors"], 2)
             self.assertEqual(
                 {problem["code"] for problem in value["problems"]},
                 {"unloaded_service", "orphaned_supervisor"},
+            )
+            self.assertIn(
+                {"code": "unloaded_service", "label": "two"},
+                value["problems"],
             )
 
             with mock.patch.object(fleet, "verify_receipt", return_value=receipt), \
