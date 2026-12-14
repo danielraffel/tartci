@@ -4852,6 +4852,47 @@ class CapacityDeployClassTests(Base):
         self.assertSteppedAsideForQueue(self.apply())
         self.assertNotIn("capacity change", self.receipt()["error"])
 
+    MOVED = "fleet source moved to cccccccccccc (installed from the public profiles)"
+
+    def source_move(self, queued_for: float) -> None:
+        self.enable()
+        self.sys.log_lines = ""
+        su._write_json(self.cfg.state_dir / su.STEPPED_ASIDE_NAME, {
+            "host_id": "m3", "target": INSTALLED, "ts": NOW - 60, "stepped_aside": True,
+            "reason": "gate queue is heavy", "since": NOW - queued_for})
+
+    def test_a_source_move_drains_after_the_capacity_bound(self) -> None:
+        # fleet-ssh profile refreshes waited the full 3 h behind a heavy queue.
+        self.source_move(queued_for=31 * 60)
+        with mock.patch.object(su, "refresh_reason", return_value=self.MOVED):
+            self.assertDrainedAnyway(self.apply())
+        self.assertIn("deploy class capacity", self.queue_step())
+        self.assertIn("cccccccccccc", self.queue_step())
+
+    def test_a_source_move_inside_the_capacity_bound_steps_aside(self) -> None:
+        self.source_move(queued_for=20 * 60)
+        with mock.patch.object(su, "refresh_reason", return_value=self.MOVED):
+            self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("drains after 30 min", self.receipt()["error"])
+
+    def test_a_source_move_with_the_flag_off_keeps_the_3_h_bound(self) -> None:
+        # Control, same instrument: no [self_update] in the installed profile.
+        su._write_json(self.cfg.state_dir / su.STEPPED_ASIDE_NAME, {
+            "host_id": "m3", "target": INSTALLED, "ts": NOW - 60, "stepped_aside": True,
+            "reason": "gate queue is heavy", "since": NOW - 40 * 60})
+        with mock.patch.object(su, "refresh_reason", return_value=self.MOVED):
+            self.assertSteppedAsideForQueue(self.apply())
+
+    def test_a_source_move_drains_once_per_heavy_window(self) -> None:
+        self.source_move(queued_for=31 * 60)
+        with mock.patch.object(su, "refresh_reason", return_value=self.MOVED):
+            self.assertDrainedAnyway(self.apply())
+            self.sys.calls.clear()
+            su._write_json(self.cfg.state_dir / su.STEPPED_ASIDE_NAME, {
+                "host_id": "m3", "target": INSTALLED, "ts": NOW - 60, "stepped_aside": True,
+                "reason": "gate queue is heavy", "since": self.sys.clock - 31 * 60})
+            self.assertSteppedAsideForQueue(self.apply())
+
     def test_a_turn_restarts_the_capacity_clock(self) -> None:
         # A host that took its turn at 08:20Z (a drain receipt) waits the
         # bound again from then, as the 3 h clock does.

@@ -5056,6 +5056,15 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         if not light and capacity_cap > 0 and target != installed:
             capacity_waited, capacity_sha = capacity_behind(
                 cfg, sys_, installed, target, profile, sys_.now(), last_turn_at(cfg.state_dir))
+        elif (not light and capacity_cap > 0 and refresh
+                and refresh.startswith("fleet source moved to ")):
+            # A move of the private fleet source reinstalls the running
+            # generation: no TartCI commit separates installed from target.
+            # The new profiles are capacity-class by definition, and the clock
+            # is the time this host has queued for the move (first seen on its
+            # first poll after it), so a profile refresh waits the capacity
+            # bound and not the full 3 h.
+            capacity_waited, capacity_sha = waited, refresh.split()[4]
         if failed_update_left_off(cfg):
             # A failed update left this host off (last.json host_off), so it
             # serves nothing now, a drain idles no gate slot, and stepping
