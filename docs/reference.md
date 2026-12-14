@@ -162,35 +162,6 @@ is the per-host governor:
 Deep setup (onboarding a host, role derivation, and pool verification) lives
 in [`docs/runbook.md`](runbook.md).
 
-## Command overview
-```bash
-./tartci doctor           # report host prereqs + golden/bench stores (always safe)
-./tartci doctor --reap --json    # report owned stale CI VM/runner residue
-./tartci setup            # brew-install tart/qemu/sshpass + create local stores
-./tartci bench windows    # clone the Windows golden → open in UTM for GUI/DAW testing
-./tartci metrics report   # text build/cache table (or `metrics dashboard` for HTML)
-./tartci status --json    # host-local provider/capacity/profile state for agents
-./tartci host-profile --json  # derived role budget; read-only
-./tartci network-profile status --json # opt-in per-host relay intent/drift
-./tartci leases status --json # host-wide core/memory/per-volume disk reservations
-./tartci profile plan normal-local-fast --repo OWNER/REPO --json
-./tartci timings          # summarize per-job Windows/Linux VM timing.tsv files
-./tartci runtime summary --repo owner/repo --run-id 123 --json
-./tartci prepare linux     # bake/provision the Linux golden (Rosetta x64 smoke enabled)
-./tartci up linux         # ephemeral Linux build+test of a ref (clone→build→ctest→discard)
-./tartci up linux --target-arch x86_64   # cross-build x64 + run tests under Rosetta (SMOKE)
-./tartci up macos --src /path/to/pulp     # ephemeral macOS build+test clone (host caches mounted)
-./tartci up windows       # ephemeral Windows build+test (GPU-off default)
-./tartci up windows --gpu # same bounded run with the published Windows Skia slice + plugin scan
-./tartci serve linux      # serve the GitHub Actions pool: ephemeral per-job runner(s)
-./tartci serve macos --once --labels self-hosted,macOS,ARM64,pulp-build-vm
-./tartci serve windows --loop   # keep serving Windows jobs (throwaway overlay each)
-./tartci windows run      # boot the Windows installer/single-operator VM (from-scratch)
-./tartci windows optimize # prewarm/validate the booted Windows golden before tagging
-./tartci goldens list     # canonical Windows golden + drift / prune candidates
-./tartci goldens sync --to HOST --prune     # Windows: push the canonical golden to a host over the fastest link, verify, repoint + reload its runner, prune old
-./tartci goldens sync --from HOST           # Windows: pull the canonical golden onto this host from a peer instead of baking
-```
 `tartci doctor`, `bench`, `metrics`, `up linux`, `up windows`, and `serve
 linux|macos|windows` are wired today. `tartci status --json` and `tartci profile
 list|show|explain|plan` are read-only helpers for Shipyard, Codex, Claude, or
