@@ -90,6 +90,7 @@ class IdleGateFailClosed(unittest.TestCase):
         extra_env: dict | None = None,
         tart_body: str = "#!/usr/bin/env bash\nexit 0\n",
         home: Path | None = None,
+        lane_labels: str = "self-hosted,macOS,ARM64,pulp-coverage-vm-macos",
     ) -> subprocess.CompletedProcess:
         import stat
         import tempfile
@@ -115,8 +116,7 @@ class IdleGateFailClosed(unittest.TestCase):
             **(extra_env or {}),
         }
         return subprocess.run(
-            ["bash", str(SCRIPT), "--print-priority-demand",
-             "--labels", "self-hosted,macOS,ARM64,pulp-coverage-vm-macos"],
+            ["bash", str(SCRIPT), "--print-priority-demand", "--labels", lane_labels],
             capture_output=True, text=True, check=False, env=env,
         )
 
@@ -176,6 +176,55 @@ esac
         self.assertEqual(demand("#!/usr/bin/env bash\nexit 3\n"), "1",
                          "an unreadable inventory counts as full")
         del json
+
+    PULP_YIELD_ALL = ("self-hosted,macOS,ARM64,pulp-build,pulp-build-vm,pulp-gate-fast,"
+                      "pulp-build-pr-head,pulp-build-merge-group")
+    # What a Pulp merge-group "macos" job requests (Build and Test, 2026-12-14).
+    PULP_YIELD_MERGE_GROUP = "self-hosted,macOS,ARM64,pulp-build,pulp-build-vm,pulp-build-merge-group"
+    VELLUM_MERGE_GROUP = "self-hosted,macOS,ARM64,vellum-host-m5studio,vellum-build-macos-merge-group"
+    VELLUM_PR = "self-hosted,macOS,ARM64,vellum-host-m5studio,vellum-build-macos"
+
+    def _merge_group_demand(self, pulp_class: str, lane_labels: str,
+                            merge_group_labels: str | None) -> str:
+        stub = self.STUB_PULP_DEMAND.replace('"pulp-build-pr-head"', f'"{pulp_class}"')
+        env = {"TARTCI_RUNNER_REPO": "Generous-Corp/vellum",
+               "TARTCI_YIELD_TO_REPO": "Generous-Corp/pulp"}
+        if merge_group_labels is not None:
+            env["TARTCI_YIELD_TO_LABELS_MERGE_GROUP"] = merge_group_labels
+        r = self._run(stub, yield_labels=self.PULP_YIELD_ALL, extra_env=env,
+                      lane_labels=lane_labels)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_a_merge_group_selection_does_not_yield_to_a_pr_head(self) -> None:
+        # The 2026-12-13T02:34Z inversion on m5studio: Vellum merge-group work
+        # yielded the last slot to a Pulp PR head while Pulp's slot 2 yielded
+        # its PR head to that same merge group, and Pulp's slot 1 took it.
+        self.assertEqual(self._merge_group_demand(
+            "pulp-build-pr-head", self.VELLUM_MERGE_GROUP, self.PULP_YIELD_MERGE_GROUP), "0")
+
+    def test_a_merge_group_selection_still_yields_to_a_pulp_merge_group(self) -> None:
+        self.assertEqual(self._merge_group_demand(
+            "pulp-build-merge-group", self.VELLUM_MERGE_GROUP, self.PULP_YIELD_MERGE_GROUP), "1")
+
+    def test_a_pr_selection_still_yields_to_a_pr_head(self) -> None:
+        # Control: the narrowing applies to merge-group selections only.
+        self.assertEqual(self._merge_group_demand(
+            "pulp-build-pr-head", self.VELLUM_PR, self.PULP_YIELD_MERGE_GROUP), "1")
+
+    def test_without_merge_group_labels_a_merge_group_yields_as_before(self) -> None:
+        # Control: unset keeps one label set for every class.
+        self.assertEqual(self._merge_group_demand(
+            "pulp-build-pr-head", self.VELLUM_MERGE_GROUP, None), "1")
+
+    def test_a_failed_merge_group_scan_still_yields(self) -> None:
+        env = {"TARTCI_RUNNER_REPO": "Generous-Corp/vellum",
+               "TARTCI_YIELD_TO_REPO": "Generous-Corp/pulp",
+               "TARTCI_YIELD_TO_LABELS_MERGE_GROUP": self.PULP_YIELD_MERGE_GROUP}
+        r = self._run("#!/usr/bin/env bash\nexit 1\n", yield_labels=self.PULP_YIELD_ALL,
+                      extra_env=env, lane_labels=self.VELLUM_MERGE_GROUP)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "1", "fails closed like the full label set")
 
     def test_gh_error_reports_demand_not_zero(self) -> None:
         # Stub gh exits non-zero (simulates rate-limit / 5xx).

@@ -4262,6 +4262,17 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   With `fair_share_after_secs` on, a starved supervisor skips the probe and
   does not yield (`fair_share_yield_lifted`; see "Fair share between
   repositories" below).
+  `last_slot_yield.merge_group_labels` (optional, a subset of `labels`)
+  narrows the probe while the supervisor's selected class is a merge group
+  (a tier label ending in `-merge-group`): it then yields only to the Pulp
+  jobs those labels serve. m5studio sets it to Pulp's merge-group labels, so
+  a Vellum merge group still leaves the last slot to a Pulp merge group but
+  not to a Pulp PR head. Without it the two yields cancelled out:
+  pulp-gate slot 2 held its PR head back for the Vellum merge group
+  (`yield_pr_head_to`), the Vellum lane yielded to that same PR head, and
+  pulp-gate slot 1 took the slot for it. The narrower set scans under its own
+  lane id and state file (`-priority-merge-group`), and `yielded_to_priority`
+  records the selected `labels=`, so a merge-group yield is measurable.
   (`rank_vm_waiters` cannot do this: a lane registers its lease waiter only
   after it holds a slot reservation.) Limits, by design: a Pulp job queued in
   the minute between the probe and the lease, or after both slots hold Vellum,

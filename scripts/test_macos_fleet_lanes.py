@@ -296,6 +296,42 @@ class MacosFleetLaneTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pattern):
                     fleet.load(path)
 
+    def test_m5studio_merge_group_yield_renders_and_validates(self) -> None:
+        import plistlib
+        rendered = fleet.rendered_plists(fleet.load(HOST_CONFIGS["m5studio"]))
+        envs = [plistlib.loads(body)["EnvironmentVariables"]
+                for name, body in rendered.items() if ".m5studio.vellum-gate" in name]
+        self.assertEqual(len(envs), 2)
+        for env in envs:
+            merge_group = env["TARTCI_YIELD_TO_LABELS_MERGE_GROUP"].split(",")
+            self.assertIn("pulp-build-merge-group", merge_group)
+            self.assertNotIn("pulp-build-pr-head", merge_group)
+            self.assertIn("pulp-build-pr-head", env["TARTCI_YIELD_TO_LABELS"].split(","))
+        # Control: a lane without the key renders no narrower set.
+        m5 = fleet.rendered_plists(fleet.load(HOST_CONFIGS["m5"]))
+        for name, body in m5.items():
+            if ".m5.vellum-gate" in name:
+                self.assertNotIn("TARTCI_YIELD_TO_LABELS_MERGE_GROUP",
+                                 plistlib.loads(body)["EnvironmentVariables"])
+        body = HOST_CONFIGS["m5studio"].read_text()
+        key = '], merge_group_labels = [\n  "self-hosted",\n  "macOS",\n  "ARM64",\n'
+        self.assertIn(key, body)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "m5studio.toml"
+            for old, new in (
+                    # Not a subset of labels: it could widen the yield.
+                    ('  "pulp-build-vm",\n  "pulp-build-merge-group",\n] }',
+                     '  "pulp-build-vm",\n  "pulp-build-merge-group",\n  "pulp-other",\n] }'),
+                    # Missing a required base label.
+                    (key, '], merge_group_labels = [\n  "macOS",\n  "ARM64",\n'),
+                    # Duplicate labels.
+                    (key, key + '  "ARM64",\n')):
+                mutated = body.replace(old, new, 1)
+                self.assertNotEqual(mutated, body, f"control: {old!r} was rewritten")
+                path.write_text(mutated)
+                with self.assertRaisesRegex(ValueError, "merge_group_labels must"):
+                    fleet.load(path)
+
     def test_m3_vellum_gate_runs_two_supervisors(self) -> None:
         # m3's two Vellum slots are two one-supervisor lanes, because a legacy
         # lane has one strict tier order: vellum-gate serves merge groups
@@ -346,6 +382,14 @@ class MacosFleetLaneTests(unittest.TestCase):
                     "pulp-build-vm",
                     "pulp-gate-fast",
                     "pulp-build-pr-head",
+                    "pulp-build-merge-group",
+                ],
+                "merge_group_labels": [
+                    "self-hosted",
+                    "macOS",
+                    "ARM64",
+                    "pulp-build",
+                    "pulp-build-vm",
                     "pulp-build-merge-group",
                 ],
             },
