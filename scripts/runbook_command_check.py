@@ -97,6 +97,22 @@ def _logical_commands(text: str, start_line: int):
         yield buffer_line, "\n".join(buffer)
 
 
+_INLINE_TARTCI = re.compile(r"`(tartci(?:\s[^`\n]*)?)`")
+
+
+def _inline_commands(text: str):
+    """`tartci ...` spans outside fenced blocks, such as command tables."""
+    in_fence = False
+    for number, raw in enumerate(text.splitlines(), 1):
+        if re.match(r"^\s*```", raw):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        for match in _INLINE_TARTCI.finditer(raw):
+            yield number, re.sub(r"<[^<>`]*>", "PLACEHOLDER", match.group(1))
+
+
 _WRAPPERS = {
     "sudo", "env", "command", "exec", "time", "nohup", "nice", "!",
     "if", "then", "elif", "else", "do", "while", "until",
@@ -549,7 +565,7 @@ def scan(root: Path) -> tuple[list[Finding], list[Unverified]]:
             findings.append(Finding(rel, 1, "prose file resolves outside the checkout"))
             continue
         text = path.read_text(errors="replace")
-        for line, command in _logical_commands(text, 1):
+        for line, command in (*_logical_commands(text, 1), *_inline_commands(text)):
             skipped: list[str] = []
             invocations, problem = _tartci_invocations(command, skipped)
             unverified += [Unverified(rel, line, f"`tartci` follows an unrecognised prefix ({prefix!r}), so its arguments are not checked")

@@ -147,6 +147,16 @@ class RunbookCommandCheckTests(unittest.TestCase):
         findings, _ = self.run_check("tartci flat --json && tartci flat --nope | cat", "echo $(tartci flat --nope2)")
         self.assertEqual(2, len(findings), findings)
 
+    def test_inline_command_spans_are_checked(self) -> None:
+        body = ("| `tartci flat --json` | ok |\n| `tartci flat --renamed` | stale |\n"
+                "| `tartci bogus` | stale |\n| `tartci flat <a b>` | placeholder |\n"
+                "```text\n`tartci flat --inside-fence`\n```\n")
+        findings, _ = check.scan(self.fixture(body))
+        messages = [str(f) for f in findings]
+        self.assertEqual(2, len(messages), messages)
+        self.assertIn("fixture.md:2: unknown tartci option '--renamed'", messages[0])
+        self.assertIn("fixture.md:3: unknown tartci command 'bogus'", messages[1])
+
     def test_parentheses_inside_quoted_substitutions_are_not_shell_syntax(self) -> None:
         findings, _ = self.run_check("tartci flat \"$(printf '(')\"")
         self.assertEqual([], findings)
