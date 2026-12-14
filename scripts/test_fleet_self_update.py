@@ -6115,6 +6115,13 @@ class LastServerTieBreakTests(Base):
         self.sys.peer_places["m5"] = {"aside": {"since": float("nan")}}
         self.assertRefusedWithoutMutation("last server")
 
+    def test_a_non_finite_local_waiting_ticket_keeps_the_refusal(self) -> None:
+        su._write_json(self.cfg.state_dir / su.STEPPED_ASIDE_NAME,
+                       {"host_id": "m1", "target": T_OLD, "since": float("nan"),
+                        "ts": NOW - 60, "stepped_aside": True})
+        self.sys.peer_places["m5"] = {"aside": {"since": self.since + 3600}}
+        self.assertRefusedWithoutMutation("last server")
+
 
 class AtomicCloneTests(Base):
     def test_a_failed_clone_leaves_no_checkout(self) -> None:

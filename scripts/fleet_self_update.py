@@ -3714,9 +3714,17 @@ def last_server_tie_break(cfg: Config, sys_: System, me: str,
     if not blockers or any(not hosts for hosts in blockers.values()):
         return None
     ticket = waiting_ticket(cfg)
-    if not ticket or not isinstance(ticket.get("since"), (int, float)):
+    if not ticket:
         return None
-    mine = float(ticket["since"])
+    since = ticket.get("since")
+    if isinstance(since, bool) or not isinstance(since, (int, float)):
+        return None
+    try:
+        mine = float(since)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(mine):
+        return None
     waited = sys_.now() - mine
     if waited < LAST_SERVER_TIE_BREAK_SECONDS:
         return None
