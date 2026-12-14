@@ -196,7 +196,9 @@ class ProfileTests(unittest.TestCase):
         self.m.validate_linux_lanes(data)
         envs = [plistlib.loads(v)["EnvironmentVariables"]
                 for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
-        self.assertEqual([e.get("TARTCI_JIT_ATTEST_KEY") for e in envs], [key])
+        # Every supervisor slot of the lane carries the lane's one key.
+        self.assertEqual([e.get("TARTCI_JIT_ATTEST_KEY") for e in envs],
+                         [key] * data["linux_lane"][0]["supervisors"])
 
     def test_a_key_outside_a_config_directory_is_refused(self) -> None:
         for bad in ("/tmp/key", "/Users/example/.config/../key", 5,

@@ -679,15 +679,17 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(lane["labels"], LANE_LABELS.split(","))
         self.assertTrue(lane["enabled"])
         self.assertEqual(
-            [name for name in self.m.rendered_plists(data) if "linux-fleet" in name],
-            ["com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.plist"])
+            sorted(name for name in self.m.rendered_plists(data) if "linux-fleet" in name),
+            ["com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.plist",
+             "com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.slot2.plist"])
 
     def test_enabled_lane_renders_the_isolation_contract(self) -> None:
         data = self.data()
         data["linux_lane"][0]["enabled"] = True
         plists = {k: plistlib.loads(v) for k, v in self.m.rendered_plists(data).items()
                   if "linux-fleet" in k}
-        self.assertEqual(len(plists), 1)
+        # One plist per supervisor; every slot carries the same contract.
+        self.assertEqual(len(plists), 2)
         for value in plists.values():
             env = value["EnvironmentVariables"]
             for key, expected in STRICT_ENV.items():
@@ -712,8 +714,9 @@ class ProfileTests(unittest.TestCase):
                 data["host"]["runner_breaker"] = setting
             envs = [plistlib.loads(v)["EnvironmentVariables"]
                     for k, v in self.m.rendered_plists(data).items() if "linux-fleet" in k]
-            self.assertEqual(len(envs), 1)
-            self.assertEqual(envs[0].get("TARTCI_RUNNER_BREAKER"), expected)
+            self.assertEqual(len(envs), 2)
+            for env in envs:
+                self.assertEqual(env.get("TARTCI_RUNNER_BREAKER"), expected)
 
     def test_schema_refuses_anything_wider(self) -> None:
         def mutated(**changes):
