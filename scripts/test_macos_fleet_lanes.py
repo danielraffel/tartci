@@ -4732,6 +4732,44 @@ class VerifyReceiptFleetSourceTests(unittest.TestCase):
                     self.assertEqual(roots[-1], self.support.resolve())
 
 
+class FleetHandbookLaneRedundancyTests(unittest.TestCase):
+    """fleet-handbook CI is served from more than one host, so one host leaving
+    the pool (drain, self-update, disk pressure) does not stop it."""
+
+    LABELS = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
+    PLIST_MARK = ".tart-runner-linux-fleet."
+
+    @staticmethod
+    def lane(data: dict) -> dict:
+        return next(lane for lane in data["linux_lane"] if lane["id"] == "fleet-handbook-ci")
+
+    def fh_plists(self, data: dict) -> list[str]:
+        return sorted(name for name in fleet.rendered_plists(data)
+                      if self.PLIST_MARK in name and ".fleet-handbook-ci" in name)
+
+    def test_two_hosts_serve_the_same_label_and_runner_group(self) -> None:
+        enabled = {}
+        for host in ("m5", "m5studio"):
+            lane = self.lane(fleet.load(HOST_CONFIGS[host]))
+            self.assertEqual(lane["labels"], self.LABELS, host)
+            self.assertTrue(lane["enabled"], host)
+            enabled[host] = lane["runner_group_id"]
+        self.assertEqual(len(set(enabled.values())), 1, "both hosts register in one runner group")
+
+    def test_a_host_that_stops_serving_the_lane_leaves_the_other_rendering_it(self) -> None:
+        m5 = fleet.load(HOST_CONFIGS["m5"])
+        studio = fleet.load(HOST_CONFIGS["m5studio"])
+        # Control: with both serving, each renders its own plist.
+        self.assertEqual(len(self.fh_plists(m5)), 1)
+        self.assertGreaterEqual(len(self.fh_plists(studio)), 1)
+        # One host out: it renders no fleet-handbook plist, the other is untouched.
+        self.lane(studio)["enabled"] = False
+        self.assertEqual(self.fh_plists(studio), [])
+        self.assertEqual(len(self.fh_plists(m5)), 1)
+        self.lane(m5)["enabled"] = False
+        self.assertEqual(self.fh_plists(m5), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 
