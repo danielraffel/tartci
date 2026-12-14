@@ -827,6 +827,30 @@ class QueueAlarmTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertIn("DISABLED", self.sent[0][1])
 
+    def test_a_disabled_lane_with_an_enabled_sibling_does_not_alarm(self) -> None:
+        enabled = dict(self.LANE, host="m5studio")
+        disabled = dict(self.LANE, host="m1", enabled=False)
+        out = self.alarm_mod.alert_pass(
+            now=self.NOW, lanes=[disabled, enabled], run=self.fake_run([self.job(2400)]),
+            notify=lambda state, key, text: self.sent.append((key, text)) or {"sent": True},
+            state_dir=self.state)
+        self.assertEqual([key.split(":")[0] for key, _ in self.sent], ["m5studio/fleet-handbook-ci"])
+        self.assertNotIn("m1/fleet-handbook-ci unserved", out["overdue"])
+
+    def test_disabled_lanes_alarm_when_no_host_serves_the_label(self) -> None:
+        # Control: the same two lanes, none enabled, so the label is truly unserved.
+        out = self.alarm_mod.alert_pass(
+            now=self.NOW, lanes=[dict(self.LANE, host="m1", enabled=False),
+                                 dict(self.LANE, host="m3", enabled=False)],
+            run=self.fake_run([self.job(2400)]),
+            notify=lambda state, key, text: self.sent.append((key, text)) or {"sent": True},
+            state_dir=self.state)
+        self.assertEqual(len(out["overdue"]), 2)
+
+    def test_a_disabled_lane_for_a_different_label_is_not_covered_by_the_sibling(self) -> None:
+        other = dict(self.LANE, host="m1", enabled=False, labels=["self-hosted", "Linux", "x"])
+        self.assertEqual(len(self.alarm_mod.alarmed_lanes([self.LANE, other])), 2)
+
     def test_a_truncated_page_is_a_failed_read(self) -> None:
         out = self.alarm([self.job(2400)], total=500)
         self.assertIn("m5studio/fleet-handbook-ci", out["failed"])
