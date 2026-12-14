@@ -322,13 +322,22 @@ class TripTests(BreakerTestCase):
     def test_unkeyed_check_reads_malformed_state_as_closed_without_rewriting_it(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()
-        raw = json.dumps({"state": "closed", "trips": [{"at": 1.0}],
+        raw = json.dumps({"state": "closed", "trips": [{"at": "t"}],
                           "deprecated_blocks": {"g": {"version": "1"}}})
         path.write_text(raw)
         self.assertEqual(rb.validate(), 2)
         result = rb.check("lane")
         self.assertEqual(result["action"], "boot")
         self.assertEqual(path.read_text(), raw)
+
+    def test_unkeyed_check_reports_malformed_state_as_an_event(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"state": "closed", "trips": [{"at": "t"}]}))
+        names = [name for name, _ in rb.check("lane")["events"]]
+        self.assertIn("runner_breaker_state_invalid", names)
+        path.write_text(json.dumps({"state": "closed"}))
+        self.assertEqual(rb.check("lane")["events"], [])
 
     def test_connectivity_writers_refuse_malformed_state_and_keep_it(self) -> None:
         path = self.tmp / "b" / "breaker.json"
@@ -617,6 +626,16 @@ class LibraryTests(BreakerTestCase):
         self.shell(f"tartci_runner_breaker_launched\ntartci_runner_breaker_startup_timeout\n"
                    f"tartci_runner_breaker_listener_done vm1 {log}\n")
         self.assertEqual([row["vm"] for row in self.state()["streak"]], ["vm1"])
+
+    def test_a_refused_breaker_call_is_reported_not_silent(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"state": "open", "evidence": [{"vm": "v"}]}))
+        log = self.tmp / "runner.log"
+        log.write_text("Connected to GitHub\n")
+        self.shell("tartci_runner_breaker_launched\n"
+                   f"tartci_runner_breaker_watch vm1 {log}\n")
+        self.assertIn("runner_breaker_call_failed command=record", (self.tmp / "events").read_text())
 
     def test_the_startup_cap_without_the_runner_shell_is_not_evidence(self) -> None:
         # m5studio's timeouts hung in guest prep on the shared mount.

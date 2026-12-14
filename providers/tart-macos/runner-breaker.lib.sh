@@ -45,7 +45,11 @@ _tartci_runner_breaker_lane(){
 _tartci_runner_breaker_call(){
   local field="$1" out name detail
   shift
-  out="$(python3 "$TARTCI_ROOT/scripts/runner_breaker.py" "$@" 2>/dev/null)" || return 0
+  out="$(python3 "$TARTCI_ROOT/scripts/runner_breaker.py" "$@" 2>/dev/null)" || {
+    # A refusal (malformed state file) must not read as a quiet breaker.
+    event runner_breaker_call_failed "command=$1"
+    return 0
+  }
   while IFS=$'\t' read -r name detail; do
     [ -n "$name" ] && event "$name" "$detail"
   done < <(printf '%s' "$out" | python3 -c '

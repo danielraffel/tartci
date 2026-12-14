@@ -507,6 +507,14 @@ def check(lane: str, now: Optional[float] = None, golden: str = "", floor_key: s
     now = time.time() if now is None else now
     events: List[Event] = []
     with locked(strict=bool(golden or floor_key)) as state:
+        if not (golden or floor_key):
+            # The lenient view boots on a file the strict readers refuse and
+            # leaves it untouched, so say so rather than fail open silently.
+            try:
+                read_state(strict=True)
+            except (OSError, ValueError) as exc:
+                events.append(("runner_breaker_state_invalid",
+                               "reason=" + " ".join(str(exc).split())[:160]))
         current = state.get("state")
         blocks = deprecated_blocks(state)
         if any(key and key in blocks for key in (golden, floor_key)):
