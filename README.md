@@ -38,11 +38,6 @@ tartci on a Mac sees a matching queued job
         |
         v
 takes a lease from the host budget (CPU, memory, disk)
-
-Agent builds can use `tartci run --anywhere -- CMD...`. It ranks m1, m3 and
-m5 by live lease headroom, skips reserved hosts, and creates a detached
-worktree at the selected commit before invoking `leased-build`. Set
-`TARTCI_ANYWHERE_REPO` on the hosts when their checkout path differs.
         |
         v
 clones a golden VM image (copy-on-write, seconds)
@@ -54,6 +49,11 @@ registers a one-job runner in the VM; GitHub assigns the job
         v
 job finishes -> VM deleted, lease released
 ```
+
+Agent builds can use `tartci run --anywhere -- CMD...`. It ranks m1, m3 and
+m5 by live lease headroom, skips reserved hosts, and creates a detached
+worktree at the selected commit before invoking `leased-build`. Set
+`TARTCI_ANYWHERE_REPO` on the hosts when their checkout path differs.
 
 - **macOS and Linux** guests run on [Tart](https://github.com/openai/tart)
   (Apple Virtualization).

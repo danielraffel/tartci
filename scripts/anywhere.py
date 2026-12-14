@@ -18,11 +18,16 @@ RESERVED_HOSTS = {"m5s", "m5studio"}
 
 
 def headroom(status: dict[str, Any]) -> int | None:
+    """Cores a new agent build can take now: the tighter of the host's free
+    cores and its background share, when the host reports one."""
     capacity = status.get("capacity")
     if not isinstance(capacity, dict):
         return None
     try:
-        return max(0, int(capacity["available_cores"]))
+        free = int(capacity["available_cores"])
+        if "background_available_cores" in capacity:
+            free = min(free, int(capacity["background_available_cores"]))
+        return max(0, free)
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -57,7 +62,8 @@ def remote_build(repo: str, commit: str, command: list[str]) -> str:
         f"git -C \"$repo\" worktree remove --force \"$wt\" 2>/dev/null || true; "
         f"git -C \"$repo\" worktree add --detach \"$wt\" {shlex.quote(commit)}; "
         f"trap 'git -C \"$repo\" worktree remove --force \"$wt\" >/dev/null 2>&1 || true' EXIT; "
-        f"cd \"$wt\"; exec leased-build -- {quoted_cmd}"
+        # No exec: the EXIT trap must run to remove the worktree.
+        f"cd \"$wt\"; rc=0; leased-build -- {quoted_cmd} || rc=$?; exit $rc"
     )
 
 
