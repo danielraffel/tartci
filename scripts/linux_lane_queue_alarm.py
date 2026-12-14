@@ -39,6 +39,14 @@ GH_TIMEOUT_SECS = 30
 PAGE = 100
 # Failed reads in a row (one per READ_SECS) before the owner is told.
 FAIL_PASSES = 3
+# A failure that alternates with good passes (one short read in an hour) never
+# reaches FAIL_PASSES in a row, yet it leaves the check blind each time. This
+# many failed passes inside the window tell the owner as well.
+FAIL_WINDOW_SECS = 3600
+# GitHub sometimes lists fewer runs than its own total_count; a second read
+# normally agrees.
+SHORT_READ_RETRIES = 2
+SHORT_READ_PAUSE_SECS = 2
 # Queued behind running jobs of the same lane: a burst, not an outage. With one
 # supervisor a `tests` job holds the lane 30 to 45 minutes, so a wave of ten
 # pushes (fleet-handbook had 38 open PRs on 2026-12-01) leaves the last one
@@ -103,29 +111,43 @@ def _labels_match(job: dict, labels: list) -> bool:
         sorted(label.lower() for label in labels)
 
 
-def lane_jobs(lane: dict, run: Runner) -> list:
+def _read_complete(path: str, rows_key: str, run: Runner, sleep: Callable[[float], None]) -> list:
+    """Every row GitHub counts for `path`, or RuntimeError.
+
+    A page that came back full may hide more rows: that is a failed read. A
+    short page (fewer rows than total_count, well under the page size) is
+    GitHub disagreeing with itself, so it is read again before it is a failure.
+    """
+    for attempt in range(SHORT_READ_RETRIES + 1):
+        page = _gh_json(path, run)
+        rows = page.get(rows_key) or []
+        total = int(page.get("total_count", len(rows)))
+        if total <= len(rows):
+            return rows
+        if len(rows) >= PAGE:
+            raise RuntimeError(f"{rows_key} {path}: total_count {total} exceeds one page of {PAGE}")
+        if attempt < SHORT_READ_RETRIES:
+            sleep(SHORT_READ_PAUSE_SECS)
+    raise RuntimeError(f"short read: GitHub listed {len(rows)} of {total} {rows_key} for {path} "
+                       f"after {SHORT_READ_RETRIES + 1} reads")
+
+
+def lane_jobs(lane: dict, run: Runner, sleep: Callable[[float], None] = time.sleep) -> list:
     """Every job of the lane's workflow in queued or in-progress runs.
 
-    Raises when GitHub cannot be read completely: a page that does not hold
-    every run or job (total_count above what came back) is a failed read, never
-    a shorter list.
+    Raises when GitHub cannot be read completely: rows missing against
+    total_count are a failed read, never a shorter list.
     """
     repo, workflow = lane["repo"], lane["workflow"]
     jobs: list = []
     for status in ("queued", "in_progress"):
-        runs = _gh_json(f"repos/{repo}/actions/runs?status={status}&per_page={PAGE}", run)
-        rows = runs.get("workflow_runs") or []
-        if int(runs.get("total_count", len(rows))) > len(rows):
-            raise RuntimeError(f"{status} runs: total_count {runs.get('total_count')} "
-                               f"exceeds one page of {PAGE}")
+        rows = _read_complete(f"repos/{repo}/actions/runs?status={status}&per_page={PAGE}",
+                              "workflow_runs", run, sleep)
         for row in rows:
             if row.get("name") != workflow:
                 continue
-            page = _gh_json(f"repos/{repo}/actions/runs/{row['id']}/jobs?per_page={PAGE}", run)
-            found = page.get("jobs") or []
-            if int(page.get("total_count", len(found))) > len(found):
-                raise RuntimeError(f"run {row['id']}: more than {PAGE} jobs")
-            jobs.extend(found)
+            jobs.extend(_read_complete(
+                f"repos/{repo}/actions/runs/{row['id']}/jobs?per_page={PAGE}", "jobs", run, sleep))
     return jobs
 
 
@@ -153,8 +175,7 @@ def _valid_lane(lane: object) -> bool:
     The renderer (macos_fleet_lanes, 3.11+) is the authority; this runs under
     the watchdog's interpreter too, so it reads the table itself and skips a
     lane it cannot read rather than importing the renderer. A DISABLED lane is
-    still checked: once a workflow names its label, a disabled lane means its
-    jobs queue unserved, which is exactly what this alarm reports.
+    still read when no enabled lane serves the same label (alarmed_lanes).
     """
     return (isinstance(lane, dict) and type(lane.get("enabled")) is bool
             and isinstance(lane.get("id"), str) and isinstance(lane.get("repo"), str)
@@ -184,6 +205,24 @@ def declared_lanes(profiles: Optional[list] = None) -> list:
     return lanes
 
 
+def _served_key(lane: dict) -> tuple:
+    return (lane["repo"], lane["workflow"], tuple(sorted(label.lower() for label in lane["labels"])))
+
+
+def alarmed_lanes(lanes: list) -> list:
+    """The declared lanes worth reading, one per label that has nobody serving it.
+
+    A lane declared but disabled on one host (the second host's copy, waiting
+    for its owner steps) is not a lane that is down when another host enabled
+    for the same label serves it: that label is the enabled host's to alarm,
+    and every other host's watchdog would otherwise page about a lane nobody
+    expects to run. When no host serves a label, its disabled lanes are still
+    read, because queued jobs for it are then truly unserved.
+    """
+    serving = {_served_key(lane) for lane in lanes if lane["enabled"]}
+    return [lane for lane in lanes if lane["enabled"] or _served_key(lane) not in serving]
+
+
 def _read_stamp(stamp: Path) -> dict:
     try:
         value = json.loads(stamp.read_text())
@@ -207,7 +246,8 @@ def _message(lane: dict, kind: str, jobs: list) -> str:
 
 def alert_pass(now: Optional[float] = None, *, lanes: Optional[list] = None,
                run: Runner = subprocess.run, notify=None,
-               state_dir: Optional[Path] = None) -> dict:
+               state_dir: Optional[Path] = None,
+               sleep: Callable[[float], None] = time.sleep) -> dict:
     """One check.
 
     Returns {"skipped": reason}, {"warn": reason}, or {"overdue": {...},
@@ -240,10 +280,10 @@ def alert_pass(now: Optional[float] = None, *, lanes: Optional[list] = None,
         if isinstance(sent, dict) and not sent.get("sent") and not sent.get("skipped"):
             result["notify_failed"][label] = sent.get("detail", "")
 
-    for lane in lanes:
+    for lane in alarmed_lanes(lanes):
         key = f"{lane['host']}/{lane['id']}"
         try:
-            found = classify(lane_jobs(lane, run), lane, now)
+            found = classify(lane_jobs(lane, run, sleep), lane, now)
         except Exception as exc:  # noqa: BLE001 - one lane must not hide another
             result["failed"][key] = f"{type(exc).__name__}: {exc}"
             continue
@@ -257,22 +297,41 @@ def alert_pass(now: Optional[float] = None, *, lanes: Optional[list] = None,
 
     failures = int(saved.get("failures", 0) or 0)
     since = saved.get("failing_since")
+    # One failure episode lasts until a whole window passes with no failed read;
+    # its start is the dedup key, so the owner hears of it once however the
+    # failures interleave with good passes.
+    episode = saved.get("episode_start")
+    if type(episode) not in (int, float):
+        episode = None
+    recent = [t for t in (saved.get("recent_failures") or [])
+              if isinstance(t, (int, float)) and 0 <= now - t < FAIL_WINDOW_SECS]
+    if not recent:
+        # Nothing failed in a whole window, whatever ran in between (a host that
+        # was off included): the old episode is over.
+        episode = None
     if result["failed"]:
         failures += 1
         since = since or now
-        if failures >= FAIL_PASSES:
+        recent.append(now)
+        if failures >= FAIL_PASSES or len(recent) >= FAIL_PASSES:
+            episode = episode or recent[0]
             detail = "; ".join(f"{k}: {v}" for k, v in sorted(result["failed"].items()))
-            tell(state_dir / "linux-lane-queue-alarm-readfail.json", f"readfail:{since}",
-                 f"[tartci] Linux lane queue check has failed {failures} passes in a row "
-                 f"since {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(since))}, so a "
-                 f"stuck lane would go unreported: {detail}"[:480], "readfail")
+            tell(state_dir / "linux-lane-queue-alarm-readfail.json", f"readfail:{episode}",
+                 f"[tartci] Linux lane queue check is BLIND: reads have failed repeatedly "
+                 f"since {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(episode))} "
+                 f"({failures} in a row, {len(recent)} in the last "
+                 f"{FAIL_WINDOW_SECS // 60} min), so a stuck lane would go unreported: "
+                 f"{detail}"[:480], "readfail")
     else:
         failures, since = 0, None
+        if not recent:
+            episode = None
     result["consecutive_failures"] = failures
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         stamp.write_text(json.dumps({"read_at": now, "failures": failures,
-                                     "failing_since": since}))
+                                     "failing_since": since, "recent_failures": recent,
+                                     "episode_start": episode}))
     except OSError:
         pass
     return result

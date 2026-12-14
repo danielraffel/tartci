@@ -318,6 +318,20 @@ class AgentFloorTests(LeaseCliTestCase):
         self.assertEqual(body["lease"]["requested_cores"], 12)
         self.assertEqual(body["capacity"]["floor_used_cores"], 6)
 
+    def test_a_floor_lease_memory_is_charged_to_later_admissions(self) -> None:
+        # A floor lease is free on cores but holds RAM: a later build must see
+        # it, or the floor lease and that build together overrun the host.
+        self.fill_non_gate()
+        granted = self.floor_acquire("agent-2", 12, capacity_mem_mb=40960, mem_mb=12288)
+        self.assertEqual(granted.returncode, 0, granted.stdout + granted.stderr)
+        floor_mem = json.loads(granted.stdout)["lease"]["lease_size_mem_mb"]
+        self.assertGreater(floor_mem, 0)
+        self.run_cli("release", "--id", "agent-1", "--capacity", "26")
+        later = self.floor_acquire("agent-3", 6, allow=False, capacity_mem_mb=40960,
+                                   mem_mb=40960 - floor_mem + 1024)
+        self.assertEqual(later.returncode, 75, later.stdout + later.stderr)
+        self.assertEqual(json.loads(later.stdout)["reason"], "memory_exceeded")
+
     def test_floor_lease_carries_the_configured_qos(self) -> None:
         self.fill_non_gate()
         granted = self.floor_acquire("agent-2", 12, qos="utility")

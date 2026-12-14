@@ -46,6 +46,7 @@ class WaiterTestCase(unittest.TestCase):
             if k not in ("TARTCI_RANK_VM_WAITERS", "TARTCI_VM_WAITER_FRESH_SECS")
         }
         self.env["TARTCI_FLEET_PROFILE"] = str(self.profile)
+        self.env["TARTCI_GOV_INTERACTIVE_SHARE_CORES"] = "14"
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -109,6 +110,84 @@ class RaceTests(WaiterTestCase):
         rc, body = self.agent_build("agent-build-next", cores=2)
         self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"))
         self.assertEqual(body["waiter"]["lane"], "fleet-handbook-ci")
+        rc, body = self.vm("vm-fleet-handbook", "vm", cores=2,
+                           waiter="waiter-fleet-handbook")
+        self.assertEqual(rc, 0, body)
+
+    def test_builds_holding_the_cap_drain_toward_a_waiting_runner(self) -> None:
+        """m5studio 2026-12-13: builds held 5 of the 6 non-gate cores, so the
+        2-core Linux runner never fit and each freed core went to the next build."""
+        self.knob(True)
+        self.assertEqual(self.agent_build("agent-build", cores=5)[0], 0)
+        self.assertEqual(
+            self.wait("waiter-fleet-handbook", "vm", cores=2,
+                      lane="fleet-handbook-ci")[0], 0
+        )
+        rc, body = self.agent_build("agent-build-next", cores=1)
+        self.assertEqual((rc, body.get("reason")), (75, "deferred_to_waiter"), body)
+        self.assertEqual(body["waiter"]["lane"], "fleet-handbook-ci")
+        self.cli("release", "--id", "agent-build")
+        rc, body = self.vm("vm-fleet-handbook", "vm", cores=2,
+                           waiter="waiter-fleet-handbook")
+        self.assertEqual(rc, 0, body)
+
+    def test_without_the_knob_the_next_build_takes_the_freed_core(self) -> None:
+        # Control for the test above: same state, knob off.
+        self.assertEqual(self.agent_build("agent-build", cores=5)[0], 0)
+        self.wait("waiter-fleet-handbook", "vm", cores=2, lane="fleet-handbook-ci")
+        self.assertEqual(self.agent_build("agent-build-next", cores=1)[0], 0)
+
+    def test_a_runner_too_big_for_the_non_gate_budget_blocks_no_build(self) -> None:
+        # Draining builds could never let a 7-core vm runner in under a 6-core
+        # non-gate budget, so it must not hold builds back.
+        self.knob(True)
+        self.assertEqual(self.agent_build("agent-build", cores=4)[0], 0)
+        self.wait("waiter-big", "vm", cores=7, lane="big-ci")
+        self.assertEqual(self.agent_build("agent-build-next", cores=1)[0], 0)
+
+    def test_an_interactive_build_may_still_borrow_past_a_waiting_runner(self) -> None:
+        # An interactive build borrows idle gate cores a non-gate runner could
+        # never use, so it yields only to a runner that fits now (it does not
+        # here: 5 + 2 > 6), never to the drain rule.
+        self.knob(True)
+        self.assertEqual(self.agent_build("agent-build", cores=5)[0], 0)
+        self.wait("waiter-fleet-handbook", "vm", cores=2, lane="fleet-handbook-ci")
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "acquire", "--id", "interactive-build",
+             "--cores", "3", "--priority", "build", "--kind", "shipyard-local",
+             "--class", "interactive", "--pid", str(os.getpid()),
+             "--dynamic-lending", "on", "--gate-prompt-reserve-cores", "0",
+             # Pin the host: the interactive share is clamped to the host core count, so a
+             # small CI runner would otherwise shrink it below this build.
+             "--host-cores", "64",
+             "--store-dir", str(self.store), "--capacity", str(CAPACITY),
+             "--reserved-gate-cores", str(RESERVED), "--capacity-mem-mb", "0",
+             "--agent-floor-cores", "0", "--json"],
+            text=True, capture_output=True, check=False, env=self.env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["capacity"]["non_gate_used_cores"], 8)
+
+    def test_a_build_yielding_to_a_runner_takes_a_floor_lease_when_allowed(self) -> None:
+        # The build fits the non-gate budget but would leave the runner no
+        # room, so it yields; with --allow-floor it runs on a floor lease.
+        self.knob(True)
+        self.assertEqual(self.agent_build("agent-build", cores=3)[0], 0)
+        self.wait("waiter-fleet-handbook", "vm", cores=2, lane="fleet-handbook-ci")
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "acquire", "--id", "agent-build-floor",
+             "--cores", "2", "--priority", "build", "--kind", "pulp-governed-build",
+             "--pid", str(os.getpid()), "--allow-floor",
+             "--store-dir", str(self.store), "--capacity", str(CAPACITY),
+             "--reserved-gate-cores", str(RESERVED), "--capacity-mem-mb", "0",
+             "--agent-floor-cores", "2", "--agent-floor-pool-cores", "2", "--json"],
+            text=True, capture_output=True, check=False, env=self.env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        records = json.loads((self.store / "leases.json").read_text())
+        floor = next(r for r in records if r["id"] == "agent-build-floor")
+        self.assertIs(floor.get("floor"), True)
+        # The runner still fits: the floor lease is charged to nobody.
         rc, body = self.vm("vm-fleet-handbook", "vm", cores=2,
                            waiter="waiter-fleet-handbook")
         self.assertEqual(rc, 0, body)

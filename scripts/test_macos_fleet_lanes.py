@@ -87,6 +87,30 @@ def copy_support_cohort(root: Path) -> None:
 
 
 class MacosFleetLaneTests(unittest.TestCase):
+
+    def test_loaded_snapshot_subset_is_accepted_only_when_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            agents = Path(td)
+            for name in ("one.plist", "two.plist"):
+                (agents / name).write_bytes(b"x")
+            receipt = {"plists": ["one.plist", "two.plist"]}
+            args = (Path("r"), Path("c"), agents, Path("s"))
+            with mock.patch.object(fleet, "verify_receipt", return_value=receipt), \
+                 mock.patch.object(fleet, "_verify_loaded_output", return_value="ok"):
+                self.assertEqual(
+                    fleet.verify_loaded_snapshot(*args, {"one": "o"}, allow_subset=True),
+                    {"one.plist": "ok"},
+                )
+                with self.assertRaises(ValueError):
+                    fleet.verify_loaded_snapshot(*args, {"one": "o"})
+                with self.assertRaises(ValueError):
+                    fleet.verify_loaded_snapshot(
+                        *args, {"one": "o", "stray": "o"}, allow_subset=True
+                    )
+                self.assertEqual(
+                    set(fleet.verify_loaded_snapshot(*args, {"one": "o", "two": "o"})),
+                    {"one.plist", "two.plist"},
+                )
     def test_private_source_variables_are_rendered_into_lane_plists(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -866,14 +890,19 @@ class MacosFleetLaneTests(unittest.TestCase):
                  mock.patch.object(
                      fleet.subprocess, "run",
                      side_effect=[running_one, missing, process_table, unmanaged_list, domain],
-                 ):
+                 ), \
+                 mock.patch.object(fleet, "verify_loaded_snapshot", return_value={}):
                 value = fleet.fleet_readiness(*args, participating=True, pool_state="on")
             self.assertFalse(value["fleet_ready"])
-            self.assertEqual(value["verified_running_supervisors"], 0)
+            self.assertEqual(value["verified_running_supervisors"], 1)
             self.assertEqual(value["expected_supervisors"], 2)
             self.assertEqual(
                 {problem["code"] for problem in value["problems"]},
                 {"unloaded_service", "orphaned_supervisor"},
+            )
+            self.assertIn(
+                {"code": "unloaded_service", "label": "two"},
+                value["problems"],
             )
 
             with mock.patch.object(fleet, "verify_receipt", return_value=receipt), \
@@ -1341,8 +1370,13 @@ class MacosFleetLaneTests(unittest.TestCase):
                     self.assertEqual(
                         sorted(path.name for path in Path(td).glob("*.tart-runner-linux-fleet.*.plist")),
                         (["com.danielraffel.tartci.tart-runner-linux-fleet."
+                          "m5studio.fleet-handbook-ci.plist",
+                          "com.danielraffel.tartci.tart-runner-linux-fleet."
+                          "m5studio.fleet-handbook-ci.slot2.plist"]
+                         if host_id == "m5studio" else
+                         [f"com.danielraffel.tartci.tart-runner-linux-fleet."
                           f"{host_id}.fleet-handbook-ci.plist"]
-                         if host_id in ("m5", "m5studio") else []),
+                         if host_id == "m5" else []),
                     )
                     receipt_dirs = {
                         value["EnvironmentVariables"]["TARTCI_DISK_DENIAL_RECEIPT_DIR"]
@@ -4696,6 +4730,44 @@ class VerifyReceiptFleetSourceTests(unittest.TestCase):
                     self.assert_source_verified(error)
                     self.assertTrue(roots, "verify_receipt resolved no source")
                     self.assertEqual(roots[-1], self.support.resolve())
+
+
+class FleetHandbookLaneRedundancyTests(unittest.TestCase):
+    """fleet-handbook CI is served from more than one host, so one host leaving
+    the pool (drain, self-update, disk pressure) does not stop it."""
+
+    LABELS = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
+    PLIST_MARK = ".tart-runner-linux-fleet."
+
+    @staticmethod
+    def lane(data: dict) -> dict:
+        return next(lane for lane in data["linux_lane"] if lane["id"] == "fleet-handbook-ci")
+
+    def fh_plists(self, data: dict) -> list[str]:
+        return sorted(name for name in fleet.rendered_plists(data)
+                      if self.PLIST_MARK in name and ".fleet-handbook-ci" in name)
+
+    def test_two_hosts_serve_the_same_label_and_runner_group(self) -> None:
+        enabled = {}
+        for host in ("m5", "m5studio"):
+            lane = self.lane(fleet.load(HOST_CONFIGS[host]))
+            self.assertEqual(lane["labels"], self.LABELS, host)
+            self.assertTrue(lane["enabled"], host)
+            enabled[host] = lane["runner_group_id"]
+        self.assertEqual(len(set(enabled.values())), 1, "both hosts register in one runner group")
+
+    def test_a_host_that_stops_serving_the_lane_leaves_the_other_rendering_it(self) -> None:
+        m5 = fleet.load(HOST_CONFIGS["m5"])
+        studio = fleet.load(HOST_CONFIGS["m5studio"])
+        # Control: with both serving, each renders its own plist.
+        self.assertEqual(len(self.fh_plists(m5)), 1)
+        self.assertGreaterEqual(len(self.fh_plists(studio)), 1)
+        # One host out: it renders no fleet-handbook plist, the other is untouched.
+        self.lane(studio)["enabled"] = False
+        self.assertEqual(self.fh_plists(studio), [])
+        self.assertEqual(len(self.fh_plists(m5)), 1)
+        self.lane(m5)["enabled"] = False
+        self.assertEqual(self.fh_plists(m5), [])
 
 
 if __name__ == "__main__":

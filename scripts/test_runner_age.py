@@ -778,14 +778,14 @@ PY
                               env=env, capture_output=True, text=True)
 
     def test_a_floor_block_recorded_after_the_read_only_lookup_holds_linux_boot(self):
-        blocked = b'{"state":"closed","streak":[],"deprecated_blocks":{"g#floor-2.338.2":{}}}'
+        blocked = b'{"state":"closed","streak":[],"deprecated_blocks":{"g#floor-2.338.2":{"version":"2.338.2","at":"2026-12-09T00:00:00Z"}}}'
         with tempfile.TemporaryDirectory() as tmp:
             out = self.linux_admission(Path(tmp), next_state=blocked)
             self.assertEqual(out.returncode, 75, out.stderr)
             self.assertIn("breaker is holding the Linux lane", out.stderr)
 
     def test_locked_write_failure_does_not_let_a_linux_lane_boot(self):
-        blocked = b'{"state":"closed","streak":[],"deprecated_blocks":{"g":{}}}'
+        blocked = b'{"state":"closed","streak":[],"deprecated_blocks":{"g":{"version":"2.338.2","at":"2026-12-09T00:00:00Z"}}}'
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp)
             out = self.linux_admission(scratch, next_state=blocked, fail_replace=True)
@@ -820,8 +820,8 @@ PY
                 self.assertEqual((scratch / "breaker.json").read_bytes(), raw)
 
     def test_floor_block_applies_only_when_golden_checks_are_configured(self):
-        floor = b'{"state":"closed","streak":[],"deprecated_blocks":{"g#floor-2.338.2":{}}}'
-        retired = b'{"state":"closed","streak":[],"deprecated_blocks":{"g":{}}}'
+        floor = b'{"state":"closed","streak":[],"deprecated_blocks":{"g#floor-2.338.2":{"version":"2.338.2","at":"2026-12-09T00:00:00Z"}}}'
+        retired = b'{"state":"closed","streak":[],"deprecated_blocks":{"g":{"version":"2.338.2","at":"2026-12-09T00:00:00Z"}}}'
         # Exercise floor selection in the read-only lookup and under the lock.
         for after_lookup in (False, True):
             for checks, state, expected in (("", floor, 0), ("fleet-ci", floor, 75), ("", retired, 75)):

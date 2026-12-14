@@ -1323,9 +1323,9 @@ def usage(all_records: list[dict[str, Any]], cfg: dict[str, int]) -> dict[str, A
     total_mem = int(cfg.get("total_mem_mb", 0))
     if total_mem > 0:
         per_job_mem = int(cfg.get("per_job_mem_mb", host_profile.PER_COMPILE_JOB_MEM_MB))
-        # A check lease is free on cores but not on memory: later admissions
-        # must see it, or a build and a gate could together overrun RAM.
-        mem_records = records + [record for record in floor_records_all if is_check(record)]
+        # A check or floor lease is free on cores but not on memory: later
+        # admissions must see it, or a build and a gate could together overrun RAM.
+        mem_records = records + floor_records_all
         used_mem = sum(record_mem_mb(record, per_job_mem) for record in mem_records)
         legacy = any(not record_has_explicit_mem(record) for record in mem_records)
         reserved_mem = int(cfg.get("reserved_gate_mem_mb", 0))
@@ -1413,9 +1413,15 @@ def floor_grant(
 #   * equal priority is not ranked, so ties stay first-come (the first acquire);
 #   * work-conserving: a waiter that cannot fit now anyway blocks nobody, and a
 #     lease that leaves room for the waiter is never deferred;
-#   * VM leases are ranked against other VM leases. A new build lease also
-#     yields to a waiting vm-class lease when the VM fits before the build and
-#     not after it. Builds never register as waiters.
+#   * VM leases are ranked against other VM leases. A new non-interactive
+#     build lease also yields to a waiting vm-class lease that would fit once
+#     the running builds end and does not fit with this build: the builds
+#     holding the non-gate cap drain toward the runner instead of handing each
+#     freed core to the next build. Running builds are never preempted, a
+#     build that may take a floor lease gets one instead of waiting, and an
+#     interactive build yields only when the runner fits now (it may borrow
+#     idle gate cores a non-gate runner cannot use). Builds never register as
+#     waiters.
 #   * a waiter counts only while its owner process is alive and it was refreshed
 #     within waiter_fresh_secs, so a dead or wandering lane blocks nothing.
 #
@@ -1535,6 +1541,7 @@ def blocking_waiter(
     since: Any = 0,
     vm_slot_cap: int = 0,
     fair_share_hold: str = "",
+    drain_builds: bool = False,
 ) -> dict[str, Any] | None:
     """The highest-ranked waiter this grant would displace, or None.
 
@@ -1587,12 +1594,34 @@ def blocking_waiter(
             continue
         cores = record_int(waiter, "lease_size_cores")
         mem = record_int(waiter, "lease_size_mem_mb")
-        if not admits(cfg, before, waiter_priority, cores, mem):
+        # With `drain_builds` (a new non-interactive build), a build yields to
+        # a waiting vm-class runner that would fit once the running builds
+        # end, not only to one that fits now: otherwise builds that already
+        # hold the non-gate cap hand freed cores to the next build and the
+        # runner never fits. An interactive build keeps the fits-now rule: it
+        # may borrow idle gate cores that a non-gate runner could never use.
+        fit_base = (
+            without_builds(before) if ranks_vm_ahead_of_build and drain_builds else before
+        )
+        if not admits(cfg, fit_base, waiter_priority, cores, mem):
             continue
         if admits(cfg, after, waiter_priority, cores, mem):
             continue
         return waiter
     return None
+
+
+def without_builds(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`records` without the build-class leases a waiting runner may drain.
+
+    Floor leases stay: they are charged to nobody, so removing them frees
+    nothing a runner could use.
+    """
+    return [
+        record for record in records
+        if is_floor(record)
+        or normalize_priority_class(record.get("priority_class"), record.get("priority")) != "build"
+    ]
 
 
 def waiter_summary(waiter: dict[str, Any]) -> dict[str, Any]:
@@ -1624,6 +1653,7 @@ def rank_check(
     since: Any = 0,
     vm_slot_cap: int = 0,
     fair_share_hold: str = "",
+    drain_builds: bool = False,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Called under the store lock. Prunes expired waiters; returns the blocker."""
     if not waiters_enabled(cfg) or (
@@ -1637,6 +1667,7 @@ def rank_check(
     return blocking_waiter(
         cfg, live, before, after, kind, priority, priority_class, waiter_id,
         repo=repo, since=since, vm_slot_cap=vm_slot_cap, fair_share_hold=fair_share_hold,
+        drain_builds=drain_builds,
     ), problems
 
 
@@ -2223,8 +2254,19 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 since=fair_since,
                 vm_slot_cap=int(getattr(args, "vm_slot_cap", 0) or 0),
                 fair_share_hold=str(getattr(args, "fair_share_hold", "") or ""),
+                drain_builds=build_class != "interactive",
             )
             problems.extend(waiter_problems)
+            if blocker is not None and build_class != "interactive":
+                # A build yielding to a runner may still run at floor QoS:
+                # floor leases are charged against neither the runner nor the
+                # gate, so this keeps the build moving without taking the
+                # cores the runner waits for.
+                floor = floor_grant(args, cfg, active, priority, lease_size, req_mem)
+                if floor is not None:
+                    blocker = None
+                    requested_cores = lease_size
+                    lease_size, req_mem = floor
             if blocker is not None:
                 write_records(store_dir, active)
                 settle_waiter(store_dir, cfg, waiter_id, granted=False)

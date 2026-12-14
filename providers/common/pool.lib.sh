@@ -124,13 +124,16 @@ tartci_pool_runner_breaker() {
     2>/dev/null || true
 }
 
-# 0 when the runner breaker is holding this host (open, probing, or an
-# unconnected streak), so `pool undrain` has something to reset.
+# 0 when the runner breaker is holding this host (open, probing, an
+# unconnected streak, or a state file it cannot read), so `pool undrain` has something to reset.
 tartci_pool_runner_breaker_held() {
   local python script
   script="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../scripts" 2>/dev/null && pwd)/runner_breaker.py"
   [ -f "$script" ] || return 1
   python="$(tartci_pool_python 2>/dev/null)" || return 1
+  # A malformed state file holds keyed admission and `status` refuses it, so
+  # `validate` failing counts as held: undrain is the reset that repairs it.
+  "$python" "$script" validate >/dev/null 2>&1; [ "$?" != 2 ] || return 0
   "$python" "$script" status --json 2>/dev/null | "$python" -c '
 import json, sys
 try:

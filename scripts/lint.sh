@@ -28,8 +28,9 @@ bad()  { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; fail=1; }
 # ── 1. Shell scripts ────────────────────────────────────────────────────────
 # Discover tracked *.sh plus extensionless tracked shell scripts under
 # scripts/ and providers/.
-sh_files=()
-while IFS= read -r f; do sh_files+=("$f"); done < <(
+# A function, not an inline command substitution: /bin/bash 3.2 mis-parses the
+# unparenthesised case patterns inside $( ... ) and refuses the whole script.
+discover_shell_files() {
   {
     git ls-files '*.sh'
     git ls-files scripts providers | while IFS= read -r f; do
@@ -44,7 +45,9 @@ while IFS= read -r f; do sh_files+=("$f"); done < <(
       esac
     done
   } | sort
-)
+}
+sh_files=()
+while IFS= read -r f; do sh_files+=("$f"); done < <(discover_shell_files)
 
 note "Shell scripts: ${#sh_files[@]}"
 have_shellcheck=1
