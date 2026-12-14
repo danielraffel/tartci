@@ -767,6 +767,7 @@ class QueueAlarmTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
         self.sent: list = []
+        self.alarm_mod.SHORT_READ_PAUSE_SECS = 0
 
     def stamp(self, age: float) -> str:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.NOW - age))
@@ -831,6 +832,70 @@ class QueueAlarmTests(unittest.TestCase):
         out = self.alarm([self.job(2400)], total=500)
         self.assertIn("m5studio/fleet-handbook-ci", out["failed"])
         self.assertEqual(self.sent, [])
+
+    def test_a_short_page_that_agrees_on_the_second_read_is_not_a_failure(self) -> None:
+        reads = {"n": 0}
+        base = self.fake_run([self.job(2400)])
+
+        def flaky(argv, **kwargs):
+            if "status=queued" in argv[2]:
+                reads["n"] += 1
+                rows = [{"id": 7, "name": "ci"}]
+                total = 3 if reads["n"] == 1 else 1
+                return subprocess.CompletedProcess(argv, 0, json.dumps(
+                    {"total_count": total, "workflow_runs": rows}), "")
+            return base(argv, **kwargs)
+
+        out = self.alarm_mod.alert_pass(
+            now=self.NOW, lanes=[self.LANE], run=flaky, sleep=lambda _: None,
+            notify=lambda state, key, text: self.sent.append((key, text)) or {"sent": True},
+            state_dir=self.state)
+        self.assertEqual(out["failed"], {})
+        self.assertEqual(len(self.sent), 1, "the overdue job is still reported")
+
+    def test_a_short_page_that_never_agrees_is_a_failed_read_naming_the_counts(self) -> None:
+        out = self.alarm([self.job(2400)], total=11)
+        self.assertIn("short read: GitHub listed 2 of 11", out["failed"]["m5studio/fleet-handbook-ci"])
+
+    def test_failures_alternating_with_good_passes_tell_the_owner_once_per_episode(self) -> None:
+        # Fail every other pass for six hours: the window slides many times.
+        for n in range(36):
+            self.alarm([], fail=(n % 2 == 0), now=self.NOW + n * 600)
+        blind = [key for key, text in self.sent if key.startswith("readfail:") and "BLIND" in text]
+        self.assertGreaterEqual(len(blind), 1)
+        self.assertEqual(len(set(blind)), 1, "one key for the whole episode")
+        # A quiet window ends the episode; the next burst is a new one.
+        later = self.NOW + 36 * 600 + 2 * self.alarm_mod.FAIL_WINDOW_SECS
+        for n in range(3):
+            self.alarm([], now=later + n * 400)
+        for n in range(3):
+            self.alarm([], fail=True, now=later + 3 * 400 + n * 400)
+        keys = {key for key, _ in self.sent if key.startswith("readfail:")}
+        self.assertEqual(len(keys), 2)
+
+    def test_an_episode_does_not_outlive_a_gap_with_no_passes(self) -> None:
+        for n in range(3):
+            self.alarm([], fail=True, now=self.NOW + n * 400)
+        first = {key for key, _ in self.sent if key.startswith("readfail:")}
+        later = self.NOW + 3 * self.alarm_mod.FAIL_WINDOW_SECS
+        for n in range(3):
+            self.alarm([], fail=True, now=later + n * 400)
+        both = {key for key, _ in self.sent if key.startswith("readfail:")}
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(both), 2, "the new burst is a new episode, not suppressed by the old key")
+
+    def test_a_garbled_episode_start_in_the_stamp_does_not_stop_the_check(self) -> None:
+        (self.state / self.alarm_mod.STATE_NAME).write_text(json.dumps(
+            {"read_at": 0, "failures": 5, "failing_since": 1, "recent_failures": [self.NOW - 10],
+             "episode_start": "soon"}))
+        out = self.alarm([], fail=True)
+        self.assertIn("consecutive_failures", out)
+
+    def test_widely_spaced_failures_do_not_alarm(self) -> None:
+        for n in range(4):
+            self.alarm([], fail=True, now=self.NOW + n * 2 * self.alarm_mod.FAIL_WINDOW_SECS)
+            self.alarm([], now=self.NOW + n * 2 * self.alarm_mod.FAIL_WINDOW_SECS + 400)
+        self.assertEqual([k for k, _ in self.sent if k.startswith("readfail:")], [])
 
     def test_three_failed_passes_tell_the_owner_once(self) -> None:
         for n in range(5):
