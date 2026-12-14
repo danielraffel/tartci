@@ -104,22 +104,91 @@ _REDIRECT_ONLY = re.compile(r"^\d*(?:<<-|<<<|>>|>&|<&|<>|[<>])$")
 
 
 def _substitution_bodies(command: str) -> list[str]:
-    """Outermost `$(...)` (balanced) and backtick bodies; callers recurse."""
-    if command.count("`") % 2:
+    """Return substitutions, respecting shell quotes and escaped delimiters."""
+    bodies: list[str] = []
+
+    def dollar_end(start: int) -> int:
+        depth, quote, escaped = 1, None, False
+        index = start + 2
+        while index < len(command):
+            char = command[index]
+            if escaped:
+                escaped = False
+            elif quote == "'":
+                if char == "'":
+                    quote = None
+            elif quote == '"':
+                if char == '"':
+                    quote = None
+                elif char == "\\":
+                    escaped = True
+            elif char in "'\"":
+                quote = char
+            elif char == "\\":
+                escaped = True
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    return index
+            index += 1
+        raise ValueError("unterminated command substitution")
+
+    def backtick_end(start: int) -> int:
+        escaped = False
+        index = start + 1
+        while index < len(command):
+            char = command[index]
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == "`":
+                return index
+            index += 1
         raise ValueError("unterminated backtick substitution")
-    bodies = re.findall(r"`([^`]*)`", command)
-    index = command.find("$(")
-    while index != -1:
-        depth, end = 0, index + 1
-        while end < len(command):
-            depth += {"(": 1, ")": -1}.get(command[end], 0)
-            if depth == 0:
-                break
-            end += 1
-        if depth != 0:
-            raise ValueError("unterminated command substitution")
-        bodies.append(command[index + 2 : end])
-        index = command.find("$(", end)
+
+    quote, escaped = None, False
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if escaped:
+            escaped = False
+        elif quote == "'":
+            if char == "'":
+                quote = None
+        elif quote == '"':
+            if char == '"':
+                quote = None
+            elif char == "\\":
+                escaped = True
+            elif char == "`":
+                end = backtick_end(index)
+                bodies.append(command[index + 1 : end])
+                index = end
+            elif char == "$" and index + 1 < len(command) and command[index + 1] == "(":
+                end = dollar_end(index)
+                bodies.append(command[index + 2 : end])
+                index = end
+        elif char in "'\"":
+            quote = char
+        elif char == "\\":
+            escaped = True
+        elif char == "`":
+            end = backtick_end(index)
+            bodies.append(command[index + 1 : end])
+            index = end
+        elif char == "$" and index + 1 < len(command) and command[index + 1] == "(":
+            end = dollar_end(index)
+            bodies.append(command[index + 2 : end])
+            index = end
+        index += 1
+    if quote == "'" or quote == '"' or escaped:
+        # shlex supplies the precise diagnostic for ordinary unterminated
+        # quotes; this guard only prevents a substitution scan from silently
+        # accepting one while looking for nested commands.
+        raise ValueError("unterminated quoted substitution")
     return bodies
 
 

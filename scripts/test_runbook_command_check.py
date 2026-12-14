@@ -99,6 +99,10 @@ class RunbookCommandCheckTests(unittest.TestCase):
         findings, _ = self.run_check("tartci flat --json && tartci flat --nope | cat", "echo $(tartci flat --nope2)")
         self.assertEqual(2, len(findings), findings)
 
+    def test_parentheses_inside_quoted_substitutions_are_not_shell_syntax(self) -> None:
+        findings, _ = self.run_check("tartci flat \"$(printf '(')\"")
+        self.assertEqual([], findings)
+
     def test_malformed_shell_fails_closed(self) -> None:
         findings, _ = self.run_check(
             "tartci flat --json 'unterminated", "tartci flat `unterminated",
