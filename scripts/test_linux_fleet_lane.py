@@ -873,6 +873,24 @@ class QueueAlarmTests(unittest.TestCase):
         keys = {key for key, _ in self.sent if key.startswith("readfail:")}
         self.assertEqual(len(keys), 2)
 
+    def test_an_episode_does_not_outlive_a_gap_with_no_passes(self) -> None:
+        for n in range(3):
+            self.alarm([], fail=True, now=self.NOW + n * 400)
+        first = {key for key, _ in self.sent if key.startswith("readfail:")}
+        later = self.NOW + 3 * self.alarm_mod.FAIL_WINDOW_SECS
+        for n in range(3):
+            self.alarm([], fail=True, now=later + n * 400)
+        both = {key for key, _ in self.sent if key.startswith("readfail:")}
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(both), 2, "the new burst is a new episode, not suppressed by the old key")
+
+    def test_a_garbled_episode_start_in_the_stamp_does_not_stop_the_check(self) -> None:
+        (self.state / self.alarm_mod.STATE_NAME).write_text(json.dumps(
+            {"read_at": 0, "failures": 5, "failing_since": 1, "recent_failures": [self.NOW - 10],
+             "episode_start": "soon"}))
+        out = self.alarm([], fail=True)
+        self.assertIn("consecutive_failures", out)
+
     def test_widely_spaced_failures_do_not_alarm(self) -> None:
         for n in range(4):
             self.alarm([], fail=True, now=self.NOW + n * 2 * self.alarm_mod.FAIL_WINDOW_SECS)

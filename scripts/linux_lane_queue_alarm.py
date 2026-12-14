@@ -284,8 +284,14 @@ def alert_pass(now: Optional[float] = None, *, lanes: Optional[list] = None,
     # its start is the dedup key, so the owner hears of it once however the
     # failures interleave with good passes.
     episode = saved.get("episode_start")
+    if type(episode) not in (int, float):
+        episode = None
     recent = [t for t in (saved.get("recent_failures") or [])
               if isinstance(t, (int, float)) and 0 <= now - t < FAIL_WINDOW_SECS]
+    if not recent:
+        # Nothing failed in a whole window, whatever ran in between (a host that
+        # was off included): the old episode is over.
+        episode = None
     if result["failed"]:
         failures += 1
         since = since or now
