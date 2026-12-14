@@ -59,10 +59,17 @@ def _dispatcher_commands(source: str) -> set[str]:
 
 
 def _shell_functions(source: str) -> dict[str, str]:
-    return {
+    functions = {
         m.group(1): m.group("body")
         for m in re.finditer(r"^([a-z_][a-z0-9_]*)\(\) \{(?P<body>[^\n]*[ ;]\}[ \t]*\n|.*?(?=^}\n|^[a-z_][a-z0-9_]*\(\) \{|\Z))", source, re.M | re.S)
     }
+    # Bash also permits `function name { ... }`; forwarding through that form
+    # must receive the same case-arm analysis as the `name() { ... }` form.
+    for match in re.finditer(
+            r"^function\s+([a-z_][a-z0-9_]*)\s*\{(?P<body>.*?(?=^}\n|\Z))",
+            source, re.M | re.S):
+        functions.setdefault(match.group(1), match.group("body"))
+    return functions
 
 
 def _read_script(root: Path, ref: str) -> str:
@@ -365,6 +372,77 @@ def _argparse_registered(node: _Node) -> set[str]:
 class _Spec(NamedTuple):
     flags: set[str]    # options mentioned in the command's shell and script text
     tree: _Node        # parsers of the command's Python scripts, plus shell subcommands
+    branch_flags: dict[str, set[str]]  # options owned by a shell-dispatched branch
+
+
+def _shell_case_partition(text: str) -> tuple[list[str], list[tuple[list[str], str]]]:
+    """Split a shell function into text outside cases and their arm bodies.
+
+    The scanner only needs the static command surface, so a small line-oriented
+    case parser is preferable to treating every option in a function as global.
+    Nested cases remain part of their enclosing arm; their own arm labels are
+    not mistaken for sibling commands.
+    """
+    outside: list[str] = []
+    arms: list[tuple[list[str], str]] = []
+    depth = 0
+    labels: list[str] | None = None
+    body: list[str] = []
+    arm_re = re.compile(r"^\s*([A-Za-z0-9_.*?+/-]+(?:\|[A-Za-z0-9_.*?+/-]+)*)\)\s*(.*)$")
+
+    def finish() -> None:
+        if labels is not None:
+            arms.append((labels, "\n".join(body)))
+
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        starts_case = bool(re.search(r"\bcase\b.*\bin\b", stripped))
+        starts_esac = bool(re.match(r"^esac\b", stripped))
+        if depth == 0:
+            if starts_case:
+                depth = 1
+                labels = None
+                body = []
+            else:
+                outside.append(raw)
+            continue
+        if depth == 1:
+            match = arm_re.match(raw)
+            if match:
+                finish()
+                labels = [value.strip().strip("\"'") for value in match.group(1).split("|")]
+                body = [match.group(2)]
+                continue
+            if starts_esac:
+                finish()
+                depth = 0
+                labels = None
+                body = []
+                continue
+            body.append(raw)
+            if starts_case:
+                depth += 1
+            continue
+        # Inside a nested case: preserve it in the outer arm while tracking
+        # depth so nested `esac` cannot close the enclosing case.
+        body.append(raw)
+        if starts_case:
+            depth += 1
+        elif starts_esac:
+            depth -= 1
+    if depth:
+        finish()
+    return outside, arms
+
+
+def _shell_case_labels(arms: list[tuple[list[str], str]]) -> list[tuple[str, str]]:
+    """Return valid command-word labels and bodies from parsed shell arms."""
+    result: list[tuple[str, str]] = []
+    for labels, body in arms:
+        for label in labels:
+            if _NAME.fullmatch(label):
+                result.append((label, body))
+    return result
 
 
 def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
@@ -380,6 +458,7 @@ def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
         texts = [arm]
         seen_functions: set[str] = set()
         seen_scripts: set[str] = set()
+        function_bodies: dict[str, str] = {}
         pending = [arm]
         own_function = f"cmd_{name.replace('-', '_')}"
         shell_words: set[str] = set()
@@ -399,23 +478,42 @@ def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
                 continue
             seen_functions.add(fn)
             body = functions[fn]
+            function_bodies[fn] = body
             texts.append(body)
             pending.append(body)
             queue.extend(re.findall(r"\b([a-z_][a-z0-9_]*)\b", _forwarded(body)))
-            if fn == own_function:
-                for case in re.finditer(r"^\s*([^\n]+)\)\s", body, re.M):
-                    for value in case.group(1).split("|"):
-                        value = value.strip().strip('"')
-                        if re.fullmatch(r"[a-z][a-z0-9-]*", value):
-                            shell_words.add(value)
+        # A case arm selects the parser that receives the remaining "$@".
+        # Keep those parsers and shell-only flags on that branch instead of
+        # merging every sibling into one permissive root tree.
+        branch_scripts: dict[str, set[str]] = {}
+        branch_texts: dict[str, list[str]] = {}
+        root_texts = [arm]
+        for body in function_bodies.values():
+            outside, arms = _shell_case_partition(body)
+            root_texts.append("\n".join(outside))
+            for label, arm_body in _shell_case_labels(arms):
+                shell_words.add(label)
+                branch_texts.setdefault(label, []).append(arm_body)
+                # The script may be called with a literal argument list rather
+                # than `"$@"`; it is still owned by this shell branch.  A
+                # conservative branch association is safer than merging it
+                # into every sibling.
+                refs = re.findall(_SCRIPT_REF, arm_body)
+                branch_scripts.setdefault(label, set()).update(refs)
+        # A script referenced outside a case is common to every shell branch;
+        # one referenced only in an arm belongs to that arm.
+        branch_refs = set().union(*branch_scripts.values()) if branch_scripts else set()
+        root_refs = set(seen_scripts) - branch_refs
         flags: set[str] = set()
-        script_bodies = {_read_script(root, ref) for ref in seen_scripts}
-        for text in texts:
-            if text not in script_bodies:
-                flags.update(re.findall(_FLAG, text))
-                flags.update(re.findall(_SHORT, text))
-        tree = _Node()
-        for ref in sorted(seen_scripts):
+        for text in root_texts:
+            flags.update(re.findall(_FLAG, text))
+            flags.update(re.findall(_SHORT, text))
+        branch_flags: dict[str, set[str]] = {
+            label: set(re.findall(_FLAG, "\n".join(parts))) | set(re.findall(_SHORT, "\n".join(parts)))
+            for label, parts in branch_texts.items()
+        }
+
+        def parse_script(ref: str) -> tuple[_Node, set[str]]:
             script = _read_script(root, ref)
             if not (root / ref).is_file():
                 # A missing parser script is not an empty parser.  Its
@@ -426,8 +524,40 @@ def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
             else:
                 parsed = _parse_argparse(script) if ref.endswith(".py") else _Node()
             registered = _argparse_registered(parsed)
-            flags.update((set(re.findall(_FLAG, script)) | set(re.findall(_SHORT, script))) - registered)
+            unregistered = (set(re.findall(_FLAG, script)) | set(re.findall(_SHORT, script))) - registered
+            return parsed, unregistered
+
+        tree = _Node()
+        for ref in sorted(root_refs):
+            parsed, unregistered = parse_script(ref)
+            flags.update(unregistered)
             tree.merge(parsed)
+        for label, refs in branch_scripts.items():
+            child = tree.children.setdefault(label, _Node())
+            branch_parts = branch_texts.get(label, [])
+            selector_forward = any(
+                re.search(r'"\$[A-Za-z_][A-Za-z0-9_]*"\s+"\$@', part)
+                for part in branch_parts
+            )
+            direct_forward = any('"$@"' in part for part in branch_parts) and not selector_forward
+            for ref in sorted(refs):
+                parsed, unregistered = parse_script(ref)
+                branch_flags.setdefault(label, set()).update(unregistered)
+                # A dispatcher arm may pass its selector explicitly
+                # (`script "$sub" "$@"`), in which case that selector is
+                # the parser's own subcommand and the branch owns that child,
+                # not the parser root.  Direct `script "$@"` arms keep the
+                # complete parser at the branch.
+                if label in parsed.children:
+                    child.merge(parsed.children[label])
+                elif direct_forward:
+                    child.merge(parsed)
+                else:
+                    # A branch-local script that is not visibly fed the
+                    # caller's arguments has no statically attributable parser
+                    # surface.  Keep the branch conservative rather than
+                    # making a sibling's options valid by guesswork.
+                    child.dynamic = True
         # Usage text the command itself carries: `tartci <name> <a|b>`.
         usage = r"\btartci\s+" + re.escape(name) + r"\s+<?([a-z][a-z0-9-]*(?:\|[a-z][a-z0-9-]*)*)"
         for text in texts:
@@ -435,11 +565,11 @@ def _command_specs(root: Path, source: str) -> dict[str, _Spec]:
                 shell_words.update(match.group(1).split("|"))
         for word in shell_words:
             if word not in tree.children:
-                # A subcommand only the shell names: the script behind it parses
-                # its options with the parser above, so they apply after it too.
+                # A subcommand only the shell names: when a common parser is
+                # invoked after the dispatch, its root options apply there.
                 opaque = tree.children[word] = _Node()
                 opaque.options = {flag: set(kinds) for flag, kinds in tree.options.items()}
-        specs[name] = _Spec(flags, tree)
+        specs[name] = _Spec(flags, tree, branch_flags)
     return specs
 
 
@@ -620,9 +750,9 @@ def _positionals(tokens: list[str], node: _Node, *, strict: bool) -> list[tuple[
 
 
 def _bad_options(tokens: list[str], node: _Node, spec: _Spec, *, after_subcommand: bool,
-                 unresolved: dict[str, set[str]]) -> list[str]:
+                 unresolved: dict[str, set[str]], branch: str | None) -> list[str]:
     """Unknown long and short options among `tokens`, which belong to `node`."""
-    known = set(spec.flags) | set(node.options) | _IMPLICIT
+    known = set(spec.flags) | spec.branch_flags.get(branch, set()) | set(node.options) | _IMPLICIT
     if after_subcommand:
         known |= set(unresolved)
     bad: list[str] = []
@@ -666,6 +796,7 @@ def _check_command(args: list[str], specs: dict[str, _Spec]) -> list[str]:
     tokens = args[1:args.index("--")] if "--" in args[1:] else args[1:]
     node = spec.tree
     unresolved = spec.tree.unresolved
+    branch: str | None = None
     depth = 0
     while True:
         # A subcommand is named by a positional token, never by an option's
@@ -678,22 +809,35 @@ def _check_command(args: list[str], specs: dict[str, _Spec]) -> list[str]:
         chosen = next((i for i, t in lenient if t in node.children and (i, t) in strict), -1)
         if chosen >= 0:
             errors += [f"unknown tartci flag {flag!r} for {top!r}" for flag in _bad_options(
-                tokens[:chosen], node, spec, after_subcommand=depth > 0, unresolved=unresolved)]
+                tokens[:chosen], node, spec, after_subcommand=depth > 0, unresolved=unresolved,
+                branch=branch)]
+            branch = tokens[chosen] if depth == 0 else branch
             node = node.children[tokens[chosen]]
             tokens = tokens[chosen + 1:]
             depth += 1
             continue
         errors += [f"unknown tartci flag {flag!r} for {top!r}" for flag in _bad_options(
             tokens, node, spec, after_subcommand=depth > 0 or first in words,
-            unresolved=unresolved)]
+            unresolved=unresolved, branch=branch)]
         if node.dynamic and first:
             errors.append(
                 f"cannot validate subcommand {first!r} for {top!r}: its parser creates "
                 "subcommands or positional choices at run time")
-        elif words and first and first not in words and re.fullmatch(r"[A-Za-z][A-Za-z0-9_./:-]*", first) \
-                and not re.match(r"^[A-Z_][A-Z0-9_/-]*$", first):
+        elif words and first and _unknown_positional(first, words):
             errors.append(f"unknown tartci subcommand {first!r} for {top!r}")
         return errors
+
+
+def _unknown_positional(token: str, words: set[str]) -> bool:
+    """Whether a positional token is outside a finite parser word set.
+
+    Angle and square bracket forms are the runbook's explicit placeholders;
+    every other token, including uppercase text, is checked against argparse's
+    declared choices or shell-dispatched subcommands.
+    """
+    if token in words:
+        return False
+    return not re.fullmatch(r"(?:<[^>]+>|\[[^]]+\])", token)
 
 
 def _path_candidates(text: str):

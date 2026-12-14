@@ -79,6 +79,70 @@ tartci doctor --renamed-flag
         self.assertEqual(1, len(messages), messages)
         self.assertIn("unknown tartci subcommand 'bogus' for 'pos'", messages[0])
 
+    def test_uppercase_positional_choices_are_validated(self) -> None:
+        root = self.pos_fixture(
+            "```sh\ntartci pos BOGUS\n```\n",
+            "p.add_argument('action', choices=['good'])\n",
+        )
+        messages = self.messages(root)
+        self.assertEqual(["unknown tartci subcommand 'BOGUS' for 'pos'"], messages)
+
+    def test_shell_branch_parser_options_stay_on_their_branch(self) -> None:
+        root = self.fixture(
+            "```sh\n"
+            "tartci branch a --a-only\n"
+            "tartci branch a --b-only\n"
+            "tartci branch b --b-only\n"
+            "tartci branch b --a-only\n"
+            "```\n"
+        )
+        (root / "tartci").write_text(
+            """#!/bin/sh
+cmd_branch() {
+  local branch="${1:-}"; shift || true
+  case "$branch" in
+    a) python3 "$HERE/scripts/a.py" "$@" ;;
+    b) python3 "$HERE/scripts/b.py" "$@" ;;
+  esac
+}
+case "${1:-help}" in
+  branch) shift; cmd_branch "$@" ;;
+  *) exit 2 ;;
+esac
+"""
+        )
+        (root / "scripts" / "a.py").write_text(
+            "import argparse\np = argparse.ArgumentParser()\np.add_argument('--a-only')\n"
+        )
+        (root / "scripts" / "b.py").write_text(
+            "import argparse\np = argparse.ArgumentParser()\np.add_argument('--b-only')\n"
+        )
+        self.assertEqual(
+            ["unknown tartci flag '--b-only' for 'branch'",
+             "unknown tartci flag '--a-only' for 'branch'"],
+            self.messages(root),
+        )
+
+    def test_delegated_shell_case_arms_define_subcommands(self) -> None:
+        root = self.fixture("```sh\ntartci branch a\ntartci branch bogus\n```\n")
+        (root / "tartci").write_text(
+            """#!/bin/sh
+dispatch_branch() {
+  case "$1" in
+    a) : ;;
+    b) : ;;
+  esac
+}
+cmd_branch() { dispatch_branch "$@"; }
+case "${1:-help}" in
+  branch) shift; cmd_branch "$@" ;;
+  *) exit 2 ;;
+esac
+"""
+        )
+        messages = self.messages(root)
+        self.assertEqual(["unknown tartci subcommand 'bogus' for 'branch'"], messages)
+
     def test_flags_and_subcommands_are_scoped_to_their_command(self) -> None:
         root = self.fixture(
             """```sh
