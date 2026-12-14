@@ -258,7 +258,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   libxfixes-dev libxi-dev libxinerama-dev libxkbcommon-dev libxrandr-dev \
   libxrender-dev libxss-dev libxtst-dev libwayland-dev wayland-protocols \
   libicu-dev \
-  cmake ninja-build clang lld ccache git git-lfs python3 curl \
+  cmake ninja-build clang lld ccache git git-lfs python3 curl shellcheck \
   gcc-x86-64-linux-gnu g++-x86-64-linux-gnu \
   qemu-user-static binfmt-support
 

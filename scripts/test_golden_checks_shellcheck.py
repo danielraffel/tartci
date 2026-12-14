@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
 from test_linux_fleet_lane import GuestScriptTests
 
@@ -26,6 +27,11 @@ class GoldenShellcheckTests(unittest.TestCase):
         result = self.run_golden()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotIn("FAIL", result.stdout)
+
+    def test_bake_recipe_installs_shellcheck(self) -> None:
+        recipe = (Path(__file__).resolve().parent.parent / "providers/tart-linux/provision.sh").read_text()
+        install = recipe.split("apt-get install -y \\\n  libasound2-dev", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("shellcheck", install.split())
 
 
 if __name__ == "__main__":
