@@ -90,6 +90,19 @@ class AnywhereTests(unittest.TestCase):
             self.assertEqual(len(set(paths)), 2)
             self.assertTrue(all(not path.startswith(str(tmp)) for path in paths))
 
+    def test_ssh_calls_state_their_stdin(self):
+        seen = []
+        run = lambda argv, **kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0, "", "")
+        anywhere.ssh("h", "true", runner=run)
+        self.assertIn("-n", seen[-1], "a captured probe must not forward the caller's stdin")
+        with mock.patch.object(anywhere.sys.stdin, "isatty", return_value=False):
+            anywhere.ssh_stream("h", "true", runner=run)
+        self.assertIn("-n", seen[-1])
+        with mock.patch.object(anywhere.sys.stdin, "isatty", return_value=True):
+            anywhere.ssh_stream("h", "true", runner=run)
+        self.assertIn("-tt", seen[-1])
+        self.assertNotIn("-n", seen[-1], "a terminal is forwarded so an interrupt reaches the build")
+
     def test_commit_must_be_a_hex_sha(self):
         for bad in ("$(touch x)", "main", "abc;rm", "`id`", ""):
             with self.assertRaises(ValueError):

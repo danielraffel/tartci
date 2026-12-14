@@ -50,7 +50,7 @@ PROBE_WAIT_SECS = 60
 def ssh(host: str, command: str, *, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> subprocess.CompletedProcess[str]:
     """Run a short remote command and capture its output."""
     return runner(
-        ["ssh", "-o", "BatchMode=yes", host, command],
+        ["ssh", "-n", "-o", "BatchMode=yes", host, command],
         text=True,
         capture_output=True,
         check=False,
@@ -60,7 +60,8 @@ def ssh(host: str, command: str, *, runner: Callable[..., subprocess.CompletedPr
 def ssh_stream(host: str, command: str, *, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> subprocess.CompletedProcess[str]:
     """Run the build with output streaming. With a local terminal the remote gets
     a tty, so an interrupt reaches the build and its cleanup trap."""
-    flags = ["-tt"] if sys.stdin.isatty() else []
+    flags = ["-tt"] if sys.stdin.isatty() else ["-n"]
+    # ssh-stdin: a local terminal is forwarded on purpose so an interrupt reaches the build; without one, -n
     return runner(["ssh", "-o", "BatchMode=yes", *flags, host, command], text=True, check=False)
 
 
