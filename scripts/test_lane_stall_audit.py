@@ -75,5 +75,15 @@ class IncidentAndCapacityTests(unittest.TestCase):
             self.assertTrue([row for row in unknown if "capacity unreadable" in row])
 
 
+    def test_a_full_host_with_a_stale_lease_is_not_idle_capacity(self):
+        data = fixture("lease_denied")
+        lease = {"command_kind": "tart-macos-vm", "heartbeat_at": "2026-12-13T11:59:30Z"}
+        data["host_leases"] = {"m3": {"pids": [1, 2], "leases": [
+            dict(lease, pid=1), dict(lease, pid=2),
+            {"command_kind": "tart-macos-vm", "heartbeat_at": "2026-12-13T08:00:00Z", "pid": 3}]}}
+        findings, _, _ = audit.audit(data["hosts"], data["repos"], NOW, data["host_leases"])
+        self.assertFalse([row for row in findings if row.startswith("QUEUED-IDLE")])
+
+
 if __name__ == "__main__":
     unittest.main()

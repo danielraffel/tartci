@@ -174,8 +174,9 @@ def audit(hosts: dict[str, Any], repos: dict[str, Any], now: dt.datetime,
                 # reported as unknown rather than as a queued-idle finding.
                 unknown.append(f"UNKNOWN host={host} lane={lane} reason=host capacity unreadable")
                 continue
-            reason = (f"stale_hold={capacity['stale']}" if capacity["stale"] else
-                      f"free_slot={HOST_VM_CAP - capacity['live']}" if capacity["live"] < HOST_VM_CAP else None)
+            reason = (None if capacity["live"] >= HOST_VM_CAP else
+                      f"stale_hold={capacity['stale']}" if capacity["stale"] else
+                      f"free_slot={HOST_VM_CAP - capacity['live']}")
             if state["live_vms"] or reason is None:
                 continue
             matching = [(repo, job) for repo, jobs in queues.items()
