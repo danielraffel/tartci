@@ -168,6 +168,19 @@ class PrepushMatchesCiTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "CI command changed"):
             self.assert_ci_commands_are_invoked(workflow, self.lines)
 
+    def test_hook_git_environment_is_dropped_before_any_test_runs(self):
+        # A hook inherits GIT_DIR; tests that `git init` a temp repo then wrote
+        # into the checkout being pushed. The unset must precede every stage.
+        text = open(PREPUSH).read()
+        unset = text.index("unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE")
+        self.assertLess(unset, text.index("stage "))
+        stmt = text[unset:text.index("\n\n", unset)].replace("\\\n", " ")
+        probe = subprocess.run(
+            ["bash", "-c", stmt + '; echo "${GIT_DIR-dropped}"'],
+            env={**os.environ, "GIT_DIR": "/nonexistent"},
+            capture_output=True, text=True)
+        self.assertEqual(probe.stdout.strip(), "dropped", probe.stderr)
+
     def test_python39_gate_puts_39_first_on_path(self):
         # CI puts 3.9 first on PATH so subprocesses calling python3 get it.
         self.assertTrue(any(l.startswith("launch_py39() { PATH=") and "$logdir/bin39:$PATH" in l and '"$PY39" -m unittest' in l
