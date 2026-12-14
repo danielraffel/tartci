@@ -5188,9 +5188,20 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         return defer(cfg, me if "me" in locals() else "", target, str(exc), now,
                      aside=exc.aside)
     except SteppedAside as exc:
+        # A host that held a published ticket gives its turn up here, and the
+        # peers that yielded to it would wait for their next scheduled tick
+        # (up to 32 min: m5studio waited 78 min after m3 stepped aside on
+        # 2026-12-14). Start their attempt now, once, when the ticket goes.
+        held_a_ticket = (cfg.state_dir / "waiting.json").exists()
         step_aside(cfg, me, target, str(exc), now)
         receipt.step("refused", str(exc), ok=False)
         receipt.value["stepped_aside"] = True
+        if held_a_ticket and apply and me:
+            try:
+                kick_waiting_peers(cfg, sys_, me, receipt)
+            except Exception as kick_error:  # noqa: BLE001 - best effort
+                print(f"self-update: handoff-kick skipped: {type(kick_error).__name__}: "
+                      f"{kick_error}")
         receipt.finish("refused", str(exc))
         print(f"self-update: STEPPED ASIDE {exc}", file=sys.stderr)
         return EXIT_DEFERRED if exc.quiet else EXIT_REFUSED

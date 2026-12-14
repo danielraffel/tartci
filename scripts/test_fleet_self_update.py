@@ -1573,6 +1573,9 @@ class HandoffKickTests(Base):
     def test_no_kick_on_a_deferred_refused_or_planned_run(self) -> None:
         self.sys.peers["m5"] = {"state": "draining", "participating": False}
         self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        # The deferral published a ticket; giving that up is the one refusal
+        # that kicks (SteppedAsideHandoffTests), so this control holds none.
+        (self.cfg.state_dir / "waiting.json").unlink()
         self.sys.peers["m5"] = {"state": "on", "participating": True}
         self.sys.floor = {"allowed": False, "reason": "capacity_unknown", "findings": []}
         self.assertEqual(self.apply(), su.EXIT_REFUSED)
@@ -6000,6 +6003,44 @@ class PeerSshDestinationTests(Base):
         self.assertEqual((covered, missing), ({"mac": ["studio"]}, []))
         argv = self.ssh_calls()[0]
         self.assertEqual(argv[argv.index("--") + 1], "m3")
+
+
+class SteppedAsideHandoffTests(Base):
+    """A host that gives its published ticket up hands the turn on at once."""
+
+    def last_server(self) -> None:
+        self.sys.floor = {"allowed": False, "reason": "last_serving_host", "findings": [
+            {"repo": "Generous-Corp/pulp", "label": "pulp-build-pr-head",
+             "verdict": "last_serving_host"}]}
+
+    def test_withdrawing_a_published_ticket_kicks_the_peers_once(self) -> None:
+        su._write_json(self.cfg.state_dir / "waiting.json",
+                       {"host_id": "m1", "target": T_OLD, "since": NOW - 3600, "ts": NOW - 600})
+        self.last_server()
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertFalse((self.cfg.state_dir / "waiting.json").exists())
+        self.assertEqual(sorted(peer for peer, _, _ in self.sys.kicks), ["m3", "m5"])
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        self.assertTrue(any(s["step"] == "handoff-kick"
+                            for s in json.loads(newest.read_text())["steps"]))
+        # The next poll holds no ticket to give up: no second kick.
+        self.sys.kicks.clear()
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.kicks, [])
+
+    def test_stepping_aside_with_no_published_ticket_kicks_nobody(self) -> None:
+        self.last_server()
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.kicks, [])
+
+    def test_a_failed_kick_does_not_change_the_step_aside(self) -> None:
+        su._write_json(self.cfg.state_dir / "waiting.json",
+                       {"host_id": "m1", "target": T_OLD, "since": NOW - 3600, "ts": NOW - 600})
+        self.last_server()
+        self.sys.kick_rc.update({"m3": 255, "m5": 255})
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertIsNotNone(su.waiting_ticket(self.cfg))
 
 
 class AtomicCloneTests(Base):
