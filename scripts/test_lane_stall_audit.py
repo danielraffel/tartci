@@ -62,6 +62,8 @@ class IncidentAndCapacityTests(unittest.TestCase):
             findings, _, _ = audit.audit(data["hosts"], data["repos"], NOW, data["host_leases"])
             self.assertTrue([row for row in findings if row.startswith("LANE-INCIDENT")
                              and "last_incident=" + name in row], msg=name)
+            self.assertTrue([row for row in findings if row.startswith("QUEUED-IDLE")],
+                            msg=name + " must not make its VM look live")
 
     def test_unreadable_capacity_is_unknown_not_queued_idle(self):
         for leases in (None, {"pids": []}, {"pids": [], "leases": "bad"}):
