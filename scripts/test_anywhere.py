@@ -90,6 +90,28 @@ class AnywhereTests(unittest.TestCase):
             self.assertEqual(len(set(paths)), 2)
             self.assertTrue(all(not path.startswith(str(tmp)) for path in paths))
 
+    def test_commit_must_be_a_hex_sha(self):
+        for bad in ("$(touch x)", "main", "abc;rm", "`id`", ""):
+            with self.assertRaises(ValueError):
+                anywhere.remote_build("/repo", bad, ["true"])
+
+    def test_the_hosts_own_repo_variable_overrides_the_default_checkout(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("local path", "host-repo"):
+                (root / name).mkdir()
+                subprocess.run(["git", "init", "-q", str(root / name)], check=True)
+            script = anywhere.remote_build(str(root / "local path"), "0123456789ab", ["true"])
+            out = subprocess.run(
+                ["sh", "-c", script.split("git -C")[0] + 'printf %s "$repo"'],
+                env={**os.environ, "TARTCI_ANYWHERE_REPO": str(root / "host-repo")},
+                capture_output=True, text=True, check=True).stdout
+            self.assertEqual(out, str(root / "host-repo"))
+            out = subprocess.run(["sh", "-c", script.split("git -C")[0] + 'printf %s "$repo"'],
+                                 env={k: v for k, v in os.environ.items() if k != "TARTCI_ANYWHERE_REPO"},
+                                 capture_output=True, text=True, check=True).stdout
+            self.assertEqual(out, str(root / "local path"))
+
     def test_remote_command_removes_the_worktree_and_keeps_the_exit_code(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

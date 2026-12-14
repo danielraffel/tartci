@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -66,13 +67,15 @@ def ssh_stream(host: str, command: str, *, runner: Callable[..., subprocess.Comp
 def remote_build(repo: str, commit: str, command: list[str], wait_secs: int | None = None) -> str:
     """The shell script a host runs: an exact-commit worktree, unique to this
     invocation and outside $TMPDIR (Pulp refuses to configure there), removed on
-    exit. The commit must already be on `origin`."""
-    remote_repo = os.environ.get("TARTCI_ANYWHERE_REPO", repo)
+    exit. The commit must already be on `origin`. Each host's own
+    TARTCI_ANYWHERE_REPO overrides the checkout path."""
+    if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
+        raise ValueError(f"commit must be a hex SHA, got {commit!r}")
     root = '${TARTCI_ANYWHERE_WORKTREES:-${PULP_WORKTREES_ROOT:-$(dirname "$repo")}}'
     wait = f"--wait-secs {int(wait_secs)} " if wait_secs is not None else ""
     quoted_cmd = shlex.join(command)
     return (
-        f"set -eu; repo={shlex.quote(remote_repo)}; wt=\"{root}/tartci-anywhere-{commit[:12]}-$$\"; "
+        f"set -eu; repo=${{TARTCI_ANYWHERE_REPO:-{shlex.quote(repo)}}}; wt=\"{root}/tartci-anywhere-{commit[:12]}-$$\"; "
         f"git -C \"$repo\" fetch --quiet origin {shlex.quote(commit)}; "
         f"git -C \"$repo\" worktree add --detach \"$wt\" {shlex.quote(commit)}; "
         f"trap 'git -C \"$repo\" worktree remove --force \"$wt\" >/dev/null 2>&1 || true' EXIT; "
