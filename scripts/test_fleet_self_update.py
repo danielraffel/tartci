@@ -6002,6 +6002,42 @@ class PeerSshDestinationTests(Base):
         self.assertEqual(argv[argv.index("--") + 1], "m3")
 
 
+class UndeclaredLaneRemovalTests(Base):
+    """The target profile may not drop an installed lane unannounced: refused
+    before the drain, as m5's rolled-back updates of 2026-12-06 were not."""
+
+    def target_profile(self) -> Path:
+        return next((self.cfg.checkout / "profiles").glob("*m1-macos-fleet.toml"))
+
+    def drop_lane(self, lane: str, declare: bool) -> None:
+        path = self.target_profile()
+        text = path.read_text()
+        head, _, rest = text.partition(f'[[lane]]\nid = "{lane}"\n')
+        self.assertTrue(rest)
+        tail = rest.split("[[lane]]\n", 1)
+        text = head + ("[[lane]]\n" + tail[1] if len(tail) == 2 else "")
+        if declare:
+            text = text.replace('[host]\nid = "m1"\n', f'[host]\nid = "m1"\nremoved_lanes = ["{lane}"]\n', 1)
+        path.write_text(text)
+
+    def test_an_undeclared_removal_is_refused_before_the_drain(self) -> None:
+        self.drop_lane("spectr-gate", declare=False)
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.mutations(), [])
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        error = json.loads(newest.read_text())["error"]
+        self.assertIn("spectr-gate", error)
+        self.assertIn("removed_lanes", error)
+
+    def test_a_declared_removal_updates(self) -> None:
+        self.drop_lane("spectr-gate", declare=True)
+        self.assertUpdated(self.apply())
+
+    def test_a_profile_that_keeps_every_lane_updates(self) -> None:
+        self.assertUpdated(self.apply())
+
+
 class AtomicCloneTests(Base):
     def test_a_failed_clone_leaves_no_checkout(self) -> None:
         shutil.rmtree(self.cfg.checkout)

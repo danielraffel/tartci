@@ -107,7 +107,7 @@ HOST_KEYS = {
     "home_volume_floor_mode",
     "vm_dhcp_breaker", "runner_breaker",
     "overflow", "overflow_min_queued_age_seconds", "mobile",
-    "external_root", "external_only_mode",
+    "external_root", "external_only_mode", "removed_lanes",
 }
 # An overflow host (`host.overflow = true`) takes only jobs that have already
 # waited this long, unless a lane asks for longer: m1's Vellum lane's 20 min.
@@ -770,6 +770,14 @@ def load(path: Path) -> dict:
     if python is not None and (not isinstance(python, str) or not python.startswith("/")
                                or '"' in python or "\n" in python):
         fail("host.python must be the absolute path of this host's pinned interpreter")
+    removed = host.get("removed_lanes", [])
+    if (not isinstance(removed, list)
+            or not all(isinstance(item, str) and SAFE_ID.fullmatch(item) for item in removed)
+            or len(set(removed)) != len(removed)):
+        fail("host.removed_lanes must be a list of unique lane ids")
+    still_defined = sorted(set(removed) & {lane.get("id") for lane in lanes if isinstance(lane, dict)})
+    if still_defined:
+        fail(f"host.removed_lanes names lanes the profile still defines: {still_defined}")
     if "published" in host and type(host["published"]) is not bool:
         fail("host.published must be a boolean")
     github_api_timeout = host.get("github_api_timeout_seconds")
@@ -2009,6 +2017,21 @@ def unmanaged_rendered_names(rendered: Iterable[str]) -> list[str]:
     """Rendered plist names no managed family covers (the receipt would refuse them)."""
     return sorted(name for name in rendered
                   if not any(fnmatch.fnmatchcase(name, pattern) for pattern in MANAGED_PLIST_GLOBS))
+
+
+def undeclared_lane_removals(installed: dict, target: dict) -> list[str]:
+    """Lane ids the installed profile serves that the target profile drops
+    without naming them in `host.removed_lanes`.
+
+    A lane that vanishes from a profile is left out of `pool on`, and the
+    update that did it rolled back three times on m5 and halted the host for
+    6.1 days (fleet-ssh e2f8adb0, 2026-12-06). Dropping a lane on purpose is
+    one line: `removed_lanes = ["<id>"]` in the target's [host] table.
+    """
+    declared = set(target["host"].get("removed_lanes", []))
+    kept = {lane["id"] for lane in target.get("lane", [])}
+    dropped = {lane["id"] for lane in installed.get("lane", [])} - kept
+    return sorted(dropped - declared)
 
 
 def replacements(data: dict) -> list[str]:
