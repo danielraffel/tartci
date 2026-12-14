@@ -3,532 +3,189 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
-import runbook_command_check
+import runbook_command_check as check
 
 
 DISPATCHER = """#!/bin/sh
-cmd_doctor() {
-  case \"$1\" in
-    fleet) : ;;
-  esac
-  [ \"$2\" = --doc-only ]
-}
-cmd_one() { [ \"$1\" = --one-only ]; }
-echo --leaky-top-level
-cmd_setup() {
-  cmd_doctor
-}
-cmd_up() {
-  case \"$1\" in
-    warm) : ;;
-  esac
-  [ \"$2\" = --only-up ]
-}
 case \"${1:-help}\" in
-  doctor) shift; cmd_doctor \"$@\" ;;
-  one) shift; cmd_one \"$@\" ;;
+  flat) shift; tartci_verified_python_run \"$HERE/scripts/flat.py\" \"$@\" ;;
+  other) shift; tartci_verified_python_run \"$HERE/scripts/other.py\" \"$@\" ;;
+  nested) shift; tartci_verified_python_run \"$HERE/scripts/nested.py\" \"$@\" ;;
+  known) shift; tartci_verified_python_run \"$HERE/scripts/known.py\" \"$@\" ;;
+  chosen) shift; tartci_verified_python_run \"$HERE/scripts/chosen.py\" \"$@\" ;;
+  computed) shift; tartci_verified_python_run \"$HERE/scripts/computed.py\" \"$@\" ;;
+  parents) shift; tartci_verified_python_run \"$HERE/scripts/parents.py\" \"$@\" ;;
+  broken) shift; tartci_verified_python_run \"$HERE/scripts/broken.py\" \"$@\" ;;
+  bare) shift; tartci_verified_python_run \"$HERE/scripts/bare.py\" \"$@\" ;;
+  gone) shift; tartci_verified_python_run \"$HERE/scripts/gone.py\" \"$@\" ;;
+  escape) shift; tartci_verified_python_run \"$HERE/scripts/../../outside.py\" \"$@\" ;;
+  link) shift; tartci_verified_python_run \"$HERE/scripts/link.py\" \"$@\" ;;
+  shellfn) shift; cmd_shellfn \"$@\" ;;
   setup) cmd_setup ;;
-  up) shift; cmd_up \"$@\" ;;
+  -h) usage ;;
   *) exit 2 ;;
 esac
 """
+
+SCRIPTS = {
+    "flat.py": "p.add_argument('--json', action='store_true')\np.add_argument('-q', '--quiet')\np.add_argument('target')\n",
+    "other.py": "p.add_argument('--only-other')\n",
+    "nested.py": "s = p.add_subparsers()\ns.add_parser('a').add_argument('--deep')\n",
+    "known.py": "p.parse_known_args()\np.add_argument('--json')\n",
+    "chosen.py": "p.add_argument('action', choices=['good', 'other'])\np.add_argument('--json')\n",
+    "computed.py": "for name in NAMES:\n    p.add_argument(name)\n",
+    "parents.py": "p = argparse.ArgumentParser(parents=[base])\np.add_argument('--json')\n",
+    "broken.py": "def (:\n",
+    "bare.py": "from helpers import build\nparser = build()\n",
+}
 
 
 class RunbookCommandCheckTests(unittest.TestCase):
     def fixture(self, body: str) -> Path:
-        root = Path(tempfile.mkdtemp(prefix="runbook-check-"))
-        (root / "docs").mkdir()
+        base = Path(tempfile.mkdtemp(prefix="runbook-check-"))
+        root = base / "checkout"
+        (root / "docs").mkdir(parents=True)
         (root / "scripts").mkdir()
-        (root / "providers").mkdir()
         (root / "tartci").write_text(DISPATCHER)
-        (root / "scripts" / "real.py").write_text("parser.add_argument('--json')\n")
-        (root / "docs" / "fixture.md").write_text(body)
+        for name, text in SCRIPTS.items():
+            (root / "scripts" / name).write_text(text)
+        (base / "outside.py").write_text("p.add_argument('--outside-only')\n")
+        (base / "outside.txt").write_text("secret\n")
+        os.symlink(base / "outside.py", root / "scripts" / "link.py")
         (root / "AGENTS.md").write_text("")
+        (root / "docs" / "fixture.md").write_text(body)
         return root
 
-    def test_current_tree_is_clean(self) -> None:
-        root = Path(__file__).resolve().parents[1]
-        self.assertEqual([], runbook_command_check.validate(root))
+    def run_check(self, *commands: str) -> tuple[list[str], list[str]]:
+        body = "```sh\n" + "\n".join(commands) + "\n```\n"
+        findings, unverified = check.scan(self.fixture(body))
+        return [str(f) for f in findings], [str(u) for u in unverified]
 
-    def test_broken_flag_and_path_are_negative_controls(self) -> None:
-        root = self.fixture(
-            """```sh
-tartci doctor --json
-tartci doctor --renamed-flag
-```
+    def test_current_tree_has_no_findings(self) -> None:
+        findings, _ = check.scan(Path(__file__).resolve().parents[1])
+        self.assertEqual([], [str(f) for f in findings])
 
-`scripts/does-not-exist.py`
-"""
-        )
-        findings = runbook_command_check.validate(root)
-        messages = "\n".join(str(finding) for finding in findings)
-        self.assertIn("unknown tartci flag '--renamed-flag'", messages)
-        self.assertIn("path does not exist: scripts/does-not-exist.py", messages)
+    def test_options_of_a_flat_parser_are_validated(self) -> None:
+        findings, unverified = self.run_check(
+            "tartci flat --json -q x target", "tartci flat --quiet=1 -- --anything", "tartci flat -h",
+            "tartci flat --quiet -5 target")
+        self.assertEqual([], findings + unverified)
+        findings, _ = self.run_check("tartci flat --renamed", "tartci flat -z", "tartci flat --js")
+        self.assertEqual(3, len(findings), findings)
+        self.assertIn("unknown tartci option '--renamed' for 'tartci flat'", findings[0])
+        self.assertIn("unknown tartci option '-z'", findings[1])
+        self.assertIn("'--js'", findings[2])
 
-    def test_positional_choices_define_subcommands(self) -> None:
-        root = self.fixture("```sh\ntartci pos good\ntartci pos bogus\n```\n")
-        (root / "tartci").write_text(
-            DISPATCHER.replace("  *) exit 2", "  pos) shift; python3 \"$HERE/scripts/pos.py\" \"$@\" ;;\n  *) exit 2")
-        )
-        (root / "scripts" / "pos.py").write_text("p.add_argument('action', choices=['good', 'other'])\n")
-        messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(1, len(messages), messages)
-        self.assertIn("unknown tartci subcommand 'bogus' for 'pos'", messages[0])
+    def test_options_are_scoped_to_their_command(self) -> None:
+        findings, _ = self.run_check("tartci flat --only-other", "tartci other --json", "tartci other --only-other")
+        self.assertEqual(2, len(findings), findings)
 
-    def test_uppercase_positional_choices_are_validated(self) -> None:
-        root = self.pos_fixture(
-            "```sh\ntartci pos BOGUS\n```\n",
-            "p.add_argument('action', choices=['good'])\n",
-        )
-        messages = self.messages(root)
-        self.assertEqual(["unknown tartci subcommand 'BOGUS' for 'pos'"], messages)
-
-    def test_shell_branch_parser_options_stay_on_their_branch(self) -> None:
-        root = self.fixture(
-            "```sh\n"
-            "tartci branch a --a-only\n"
-            "tartci branch a --b-only\n"
-            "tartci branch b --b-only\n"
-            "tartci branch b --a-only\n"
-            "```\n"
-        )
-        (root / "tartci").write_text(
-            """#!/bin/sh
-cmd_branch() {
-  local branch="${1:-}"; shift || true
-  case "$branch" in
-    a) python3 "$HERE/scripts/a.py" "$@" ;;
-    b) python3 "$HERE/scripts/b.py" "$@" ;;
-  esac
-}
-case "${1:-help}" in
-  branch) shift; cmd_branch "$@" ;;
-  *) exit 2 ;;
-esac
-"""
-        )
-        (root / "scripts" / "a.py").write_text(
-            "import argparse\np = argparse.ArgumentParser()\np.add_argument('--a-only')\n"
-        )
-        (root / "scripts" / "b.py").write_text(
-            "import argparse\np = argparse.ArgumentParser()\np.add_argument('--b-only')\n"
-        )
-        self.assertEqual(
-            ["unknown tartci flag '--b-only' for 'branch'",
-             "unknown tartci flag '--a-only' for 'branch'"],
-            self.messages(root),
-        )
-
-    def test_delegated_shell_case_arms_define_subcommands(self) -> None:
-        root = self.fixture("```sh\ntartci branch a\ntartci branch bogus\n```\n")
-        (root / "tartci").write_text(
-            """#!/bin/sh
-dispatch_branch() {
-  case "$1" in
-    a) : ;;
-    b) : ;;
-  esac
-}
-cmd_branch() { dispatch_branch "$@"; }
-case "${1:-help}" in
-  branch) shift; cmd_branch "$@" ;;
-  *) exit 2 ;;
-esac
-"""
-        )
-        messages = self.messages(root)
-        self.assertEqual(["unknown tartci subcommand 'bogus' for 'branch'"], messages)
-
-    def test_flags_and_subcommands_are_scoped_to_their_command(self) -> None:
-        root = self.fixture(
-            """```sh
-tartci up --only-up
-tartci up warm
-tartci doctor --only-up
-tartci doctor warm
-tartci one --one-only
-tartci one --only-up
-tartci one --one-only -- --passthrough
-tartci setup --doc-only
-tartci one --leaky-top-level
-tartci one warm
-```
-"""
-        )
-        messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(5, len(messages), messages)
-        self.assertIn("unknown tartci flag '--only-up' for 'doctor'", messages[0])
-        self.assertIn("unknown tartci subcommand 'warm' for 'doctor'", messages[1])
-        self.assertIn("unknown tartci flag '--only-up' for 'one'", messages[2])
-        self.assertIn("unknown tartci flag '--doc-only' for 'setup'", messages[3])
-        self.assertIn("unknown tartci flag '--leaky-top-level' for 'one'", messages[4])
+    def test_top_level_names_and_options(self) -> None:
+        findings, _ = self.run_check("tartci bogus", "tartci --bogus", "tartci --help", "tartci -V", "tartci help")
+        self.assertEqual(3, len(findings), findings)
+        self.assertIn("unknown tartci command 'bogus'", findings[0])
+        self.assertIn("unknown tartci option '--bogus'", findings[1])
 
     def test_every_invocation_on_a_line_is_checked(self) -> None:
-        root = self.fixture(
-            """```sh
-tartci doctor && tartci bogus
-tartci doctor; tartci up --nope
-tartci doctor | tee out.txt || tartci doctor --nope2
-(tartci doctor) && sudo tartci bogus2
-tartci doctor > out.txt 2>&1
-tartci up 2>/dev/null
-echo `tartci bogus3`
-echo "$(tartci bogus4)"
-echo "$(tartci bogus5 "$(tartci doctor)")"
-```
-"""
-        )
-        messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(7, len(messages), messages)
-        self.assertIn("unknown tartci command 'bogus'", messages[0])
-        self.assertIn("unknown tartci flag '--nope' for 'up'", messages[1])
-        self.assertIn("unknown tartci flag '--nope2' for 'doctor'", messages[2])
-        self.assertIn("unknown tartci command 'bogus2'", messages[3])
-        self.assertIn("'bogus3'", messages[4])
-        self.assertIn("'bogus4'", messages[5])
-        self.assertIn("'bogus5'", messages[6])
+        findings, _ = self.run_check("tartci flat --json && tartci flat --nope | cat", "echo $(tartci flat --nope2)")
+        self.assertEqual(2, len(findings), findings)
 
     def test_malformed_shell_fails_closed(self) -> None:
-        root = self.fixture("```sh\ntartci doctor --json 'unterminated\n```\n".replace("\\n", "\n"))
-        messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(1, len(messages), messages)
-        self.assertIn("malformed shell command", messages[0])
-        for body in ("tartci doctor $(printf x", "tartci doctor `printf x"):
-            root = self.fixture(f"```sh\n{body}\n```\n")
-            messages = [str(f) for f in runbook_command_check.validate(root)]
-            self.assertEqual(1, len(messages), messages)
-            self.assertIn("malformed shell command", messages[0])
+        findings, _ = self.run_check("tartci flat --json 'unterminated", "tartci flat `unterminated")
+        self.assertEqual(2, len(findings), findings)
+        self.assertTrue(all("malformed shell" in f for f in findings), findings)
 
-    def test_option_choices_do_not_whitelist_subcommands(self) -> None:
-        root = self.fixture("```sh\ntartci pos good\ntartci pos evil\ntartci pos evil2\n```\n".replace("\\n", "\n"))
-        (root / "tartci").write_text(
-            DISPATCHER.replace("  *) exit 2", "  pos) shift; python3 \"$HERE/scripts/pos.py\" \"$@\" ;;\n  *) exit 2")
-        )
-        (root / "scripts" / "pos.py").write_text(
-            "p.add_argument('action', help=f('x'), choices=['good'])\n"
-            "p.add_argument('--mode', choices=['evil'])\n"
-            "p.add_argument('x', '--opt', choices=['evil2'])\n"
-        )
-        messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(2, len(messages), messages)
-        self.assertIn("'evil' for 'pos'", messages[0])
-        self.assertIn("'evil2' for 'pos'", messages[1])
+    def assert_unverified_not_accepted(self, command: str, reason: str) -> None:
+        findings, unverified = self.run_check(command)
+        self.assertEqual([], findings, command)
+        self.assertEqual(1, len(unverified), (command, unverified))
+        self.assertIn(reason, unverified[0])
 
-    def test_unknown_top_level_option_is_rejected(self) -> None:
-        root = self.fixture("```sh\ntartci --bogus\ntartci --help\ntartci -V\ntartci --version\n```\n".replace("\\n", "\n"))
-        messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(1, len(messages), messages)
-        self.assertIn("unknown tartci option '--bogus'", messages[0])
+    def test_nested_subcommands_are_reported_not_accepted(self) -> None:
+        self.assert_unverified_not_accepted("tartci nested a --bogus", "its parser has subcommands")
+        self.assert_unverified_not_accepted("tartci nested bogus", "its parser has subcommands")
 
-    def test_global_options_match_the_real_dispatcher(self) -> None:
-        source = (Path(__file__).resolve().parent.parent / "tartci").read_text()
-        for option in runbook_command_check._GLOBAL_OPTIONS:
-            self.assertRegex(source, r"(?m)^\s+[A-Za-z|-]*" + option + r"[|)]", option)
+    def test_pass_through_parsers_are_reported(self) -> None:
+        self.assert_unverified_not_accepted("tartci known --anything", "passes unknown arguments through")
 
-    def test_option_aliased_dispatcher_arms_are_known_commands(self) -> None:
-        root = self.fixture("```sh\ntartci version\ntartci help\ntartci bogus\n```\n".replace("\\n", "\n"))
-        (root / "tartci").write_text(
-            DISPATCHER.replace("  *) exit 2", "  version|--version|-V) shift; echo v ;;\n  help|-h|--help) usage ;;\n  *) exit 2")
-        )
-        messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(1, len(messages), messages)
-        self.assertIn("unknown tartci command 'bogus'", messages[0])
+    def test_positional_choices_are_reported(self) -> None:
+        self.assert_unverified_not_accepted("tartci chosen BOGUS", "takes positional choices")
 
-    def pos_fixture(self, body: str, script: str) -> Path:
-        root = self.fixture(body)
-        (root / "tartci").write_text(
-            DISPATCHER.replace("  *) exit 2", "  pos) shift; python3 \"$HERE/scripts/pos.py\" \"$@\" ;;\n  *) exit 2")
-        )
-        (root / "scripts" / "pos.py").write_text(script)
-        return root
+    def test_computed_option_names_are_reported(self) -> None:
+        self.assert_unverified_not_accepted("tartci computed --x", "computed name")
 
-    def messages(self, root: Path) -> list[str]:
-        return [str(f).split(": ", 1)[1] for f in runbook_command_check.validate(root)]
+    def test_inherited_parsers_are_reported(self) -> None:
+        self.assert_unverified_not_accepted("tartci parents --x", "inherits or redefines")
 
-    def test_an_option_value_equal_to_a_subcommand_does_not_choose_it(self) -> None:
-        script = (
-            "p = argparse.ArgumentParser()\n"
-            "p.add_argument('--parent-opt')\n"
-            "p.add_argument('--verbose', action='store_true')\n"
-            "sub = p.add_subparsers()\n"
-            "g = sub.add_parser('good')\n"
-            "g.add_argument('--child-only')\n"
-        )
-        root = self.pos_fixture(
-            "```sh\n"
-            "tartci pos --parent-opt good --child-only\n"  # `good` is --parent-opt's value
-            "tartci pos --parent-opt=good --child-only\n"  # joined value: `--child-only` has no subcommand
-            "tartci pos good --child-only\n"  # control: the subcommand is named
-            "tartci pos --verbose good --child-only\n"  # control: a boolean option takes no value
-            "tartci pos --parent-opt x good --child-only\n"  # control: value consumed, then named
-            "```\n", script)
-        self.assertEqual(
-            ["unknown tartci flag '--child-only' for 'pos'"] * 2, self.messages(root))
+    def test_unparsable_and_optionless_scripts_are_reported(self) -> None:
+        self.assert_unverified_not_accepted("tartci broken --x", "does not parse")
+        self.assert_unverified_not_accepted("tartci bare --x", "no argparse options were found")
 
-    def test_a_flag_with_no_identifiable_parser_is_not_a_parent_option(self) -> None:
-        script = (
-            "p = argparse.ArgumentParser()\n"
-            "p.add_argument('--parent-opt')\n"
-            "sub = p.add_subparsers()\n"
-            "def add_common(parser):\n"
-            "    parser.add_argument('--common-only')\n"
-            "o = sub.add_parser('a')\n"
-            "o.add_argument('--a-only')\n"
-            "o = sub.add_parser('b')\n"
-            "o.add_argument('--b-only')\n"
-        )
-        root = self.pos_fixture(
-            "```sh\n"
-            "tartci pos --common-only\n"
-            "tartci pos --a-only\n"
-            "tartci pos a --a-only\n"  # control: the owner names it
-            "tartci pos b --b-only\n"  # control: reused variable keeps its own owner
-            "tartci pos b --a-only\n"  # sibling
-            "tartci pos a --b-only\n"  # sibling
-            "tartci pos a --common-only\n"  # an unidentified parser's flag is valid after a subcommand
-            "tartci pos --parent-opt\n"  # control: the root parser's flag
-            "```\n", script)
-        self.assertEqual(
-            ["unknown tartci flag '--common-only' for 'pos'",
-             "unknown tartci flag '--a-only' for 'pos'",
-             "unknown tartci flag '--a-only' for 'pos'",
-             "unknown tartci flag '--b-only' for 'pos'"], self.messages(root))
+    def test_missing_scripts_and_shell_dispatch_are_reported(self) -> None:
+        self.assert_unverified_not_accepted("tartci gone --x", "is missing")
+        self.assert_unverified_not_accepted("tartci shellfn sub --x", "shell code")
 
-    def test_a_single_parser_script_with_a_helper_keeps_its_flags_on_the_command(self) -> None:
-        script = (
-            "p = argparse.ArgumentParser()\n"
-            "def add_common(parser):\n"
-            "    parser.add_argument('--common')\n"
-        )
-        root = self.pos_fixture("```sh\ntartci pos --common\n```\n", script)
-        self.assertEqual([], self.messages(root))
+    def test_short_clusters_are_reported(self) -> None:
+        self.assert_unverified_not_accepted("tartci flat -qabc", "short option cluster")
 
-    def test_subcommands_created_at_run_time_fail_closed(self) -> None:
-        body = "```sh\ntartci pos anything\ntartci pos --flag\n```\n"
-        for script in (
-            "for name in names():\n    sub.add_parser(name)\n",
-            "sub.add_parser(make_name())\n",
-            "for name in ('a', other()):\n    sub.add_parser(name)\n",
-            "p.add_argument('action', choices=ACTIONS)\n",
-            "p.add_argument('action', choices=list_actions())\n",
-        ):
-            with self.subTest(script=script):
-                root = self.pos_fixture(body, "p = argparse.ArgumentParser()\np.add_argument('--flag')\n"
-                                        "sub = p.add_subparsers()\n" + script)
-                messages = self.messages(root)
-                self.assertEqual(1, len(messages), messages)
-                self.assertIn("cannot validate subcommand 'anything' for 'pos'", messages[0])
+    def test_a_bare_known_command_has_nothing_to_leave_unverified(self) -> None:
+        findings, unverified = self.run_check("tartci shellfn", "tartci nested", "tartci setup")
+        self.assertEqual([], findings + unverified)
 
-    def test_static_subcommands_and_a_reused_loop_name_still_validate(self) -> None:
-        # Control: literal loops (including a name reused by an unrelated loop
-        # and a tuple-unpacked one) are static, so a bogus positional is the
-        # ordinary unknown-subcommand finding.
-        script = (
-            "p = argparse.ArgumentParser()\n"
-            "sub = p.add_subparsers()\n"
-            "for name in names():\n    print(name)\n"
-            "for name, func in (('x', 1), ('y', 2)):\n    sub.add_parser(name)\n"
-        )
-        root = self.pos_fixture("```sh\ntartci pos x\ntartci pos bogus\n```\n", script)
-        self.assertEqual(["unknown tartci subcommand 'bogus' for 'pos'"], self.messages(root))
+    def test_a_script_reference_that_leaves_the_checkout_is_a_finding(self) -> None:
+        findings, unverified = self.run_check("tartci escape --outside-only")
+        self.assertEqual(1, len(findings), findings)
+        self.assertIn("leaves the checkout", findings[0])
+        self.assertEqual([], unverified)
 
-    def test_a_multi_value_option_can_swallow_a_subcommand_name(self) -> None:
-        script = (
-            "p = argparse.ArgumentParser()\n"
-            "p.add_argument('--files', nargs='+')\n"
-            "p.add_argument('--maybe', nargs='?')\n"
-            "p.add_argument('--rest', nargs=2)\n"
-            "sub = p.add_subparsers()\n"
-            "g = sub.add_parser('good')\n"
-            "g.add_argument('--child-only')\n"
-        )
-        root = self.pos_fixture(
-            "```sh\n"
-            "tartci pos --files a good --child-only\n"  # `good` may be a second --files value
-            "tartci pos --maybe good --child-only\n"  # `good` may be --maybe's value
-            "tartci pos --rest a good --child-only\n"
-            "tartci pos good --child-only\n"  # control
-            "tartci pos --files a -- good\n"  # control: nothing after -- is parsed
-            "```\n", script)
-        self.assertEqual(["unknown tartci flag '--child-only' for 'pos'"] * 3, self.messages(root))
+    def test_a_symlinked_script_that_leaves_the_checkout_is_not_read(self) -> None:
+        findings, unverified = self.run_check("tartci link --outside-only", "tartci link --json")
+        self.assertEqual(2, len(findings), findings)
+        self.assertTrue(all("leaves the checkout" in f for f in findings), findings)
 
-    def test_short_options_are_validated(self) -> None:
-        script = (
-            "p = argparse.ArgumentParser()\n"
-            "p.add_argument('-v', '--verbose', action='store_true')\n"
-            "p.add_argument('-q', action='store_true')\n"
-            "p.add_argument('-n', '--num')\n"
-            "sub = p.add_subparsers()\n"
-            "g = sub.add_parser('good')\n"
-            "g.add_argument('-c', '--child')\n"
-        )
-        root = self.pos_fixture(
-            "```sh\n"
-            "tartci pos -x\n"
-            "tartci pos -v -q -h\n"  # controls: known, boolean, help
-            "tartci pos -vq\n"  # control: a cluster of known booleans
-            "tartci pos -vx\n"  # a bad member of a cluster
-            "tartci pos -n5\n"  # control: an attached value
-            "tartci pos -n 5 good -c\n"  # control: value consumed, child option after the subcommand
-            "tartci pos -c good\n"  # a child option before its subcommand
-            "tartci pos good -x\n"
-            "tartci pos good -v\n"  # a parent option after the subcommand
-            "tartci doctor -z\n"  # a shell-dispatched command
-            "tartci doctor -h\n"
-            "```\n", script)
-        self.assertEqual(
-            ["unknown tartci flag '-x' for 'pos'",
-             "unknown tartci flag '-x' for 'pos'",
-             "unknown tartci flag '-c' for 'pos'",
-             "unknown tartci flag '-x' for 'pos'",
-             "unknown tartci flag '-v' for 'pos'",
-             "unknown tartci flag '-z' for 'doctor'"], self.messages(root))
-
-    def test_add_subparsers_without_a_discoverable_parser_fails_closed(self) -> None:
-        for script in ("sub = p.add_subparsers()\n",
-                       "sub = p.add_subparsers()\nsub.add_parser(make())\n",
-                       "def build(s):\n    s.add_parser('hidden')\nsub = p.add_subparsers()\nbuild(sub)\n"):
-            with self.subTest(script=script):
-                root = self.pos_fixture("```sh\ntartci pos bogus\n```\n",
-                                        "p = argparse.ArgumentParser()\n" + script)
-                messages = self.messages(root)
-                self.assertEqual(1, len(messages), messages)
-                self.assertIn("cannot validate subcommand 'bogus'", messages[0])
-
-    def test_add_subparsers_on_an_unresolved_receiver_fails_closed(self) -> None:
-        root = self.pos_fixture(
-            "```sh\ntartci pos bogus\n```\n",
-            "def build(parser):\n"
-            "    parser.add_subparsers()\n"
-            "p = argparse.ArgumentParser()\n",
-        )
-        messages = self.messages(root)
-        self.assertEqual(1, len(messages), messages)
-        self.assertIn("cannot validate subcommand 'bogus'", messages[0])
-
-    def test_unresolved_nested_subparsers_fail_closed_for_child_parsers(self) -> None:
-        root = self.pos_fixture(
-            "```sh\ntartci pos child arbitrary\n```\n",
-            "p = argparse.ArgumentParser()\n"
-            "sub = p.add_subparsers()\n"
-            "child = sub.add_parser('child')\n"
-            "def add_nested(parser):\n"
-            "    parser.add_subparsers()\n",
-        )
-        messages = self.messages(root)
-        self.assertEqual(1, len(messages), messages)
-        self.assertIn("cannot validate subcommand 'arbitrary'", messages[0])
-
-    def test_non_string_choices_do_not_leave_the_command_unchecked(self) -> None:
-        for choices in ("[1]", "['a', 2]", "(None,)"):
-            with self.subTest(choices=choices):
-                root = self.pos_fixture(
-                    "```sh\ntartci pos bogus\n```\n",
-                    f"p = argparse.ArgumentParser()\np.add_argument('action', choices={choices})\n")
-                self.assertIn("cannot validate subcommand 'bogus'", self.messages(root)[0])
-        # Control: all-string choices are a static word list.
-        root = self.pos_fixture(
-            "```sh\ntartci pos good\ntartci pos bogus\n```\n",
-            "p = argparse.ArgumentParser()\np.add_argument('action', choices=['good'])\n")
-        self.assertEqual(["unknown tartci subcommand 'bogus' for 'pos'"], self.messages(root))
-
-    def test_unrelated_loops_do_not_register_subcommands(self) -> None:
-        script = (
-            "p = argparse.ArgumentParser()\n"
-            "sub = p.add_subparsers()\n"
-            "sub.add_parser('good')\n"
-            "for label in ('evil', 'worse'):\n    print(label)\n"
-            "for label in ('good-loop',):\n    other.add_parser(label)\n"
-        )
-        root = self.pos_fixture("```sh\ntartci pos good\ntartci pos evil\ntartci pos good-loop\n```\n", script)
-        self.assertEqual(["unknown tartci subcommand 'evil' for 'pos'",
-                          "unknown tartci subcommand 'good-loop' for 'pos'"], self.messages(root))
-
-    def test_nested_parsers_keep_their_hierarchy(self) -> None:
-        script = (
-            "p = argparse.ArgumentParser()\n"
-            "sub = p.add_subparsers()\n"
-            "grp = sub.add_parser('grp')\n"
-            "grp.add_argument('--grp-only')\n"
-            "inner = grp.add_subparsers()\n"
-            "leaf = inner.add_parser('leaf')\n"
-            "leaf.add_argument('--leaf-only')\n"
-        )
-        root = self.pos_fixture(
-            "```sh\n"
-            "tartci pos grp leaf --leaf-only\n"  # control
-            "tartci pos grp --grp-only leaf\n"  # control
-            "tartci pos leaf\n"  # a grandchild named at the root
-            "tartci pos grp bogus\n"  # an invalid child positional
-            "tartci pos grp --leaf-only\n"  # a grandchild option before its subcommand
-            "tartci pos grp leaf --grp-only\n"  # a child option after its subcommand
-            "```\n", script)
-        self.assertEqual(["unknown tartci subcommand 'leaf' for 'pos'",
-                          "unknown tartci subcommand 'bogus' for 'pos'",
-                          "unknown tartci flag '--leaf-only' for 'pos'",
-                          "unknown tartci flag '--grp-only' for 'pos'"], self.messages(root))
-
-    def test_a_parser_script_that_does_not_parse_fails_closed(self) -> None:
-        root = self.pos_fixture("```sh\ntartci pos bogus\n```\n",
-                                "p = argparse.ArgumentParser(\np.add_argument('action', choices=['good'])\n")
-        self.assertIn("cannot validate subcommand 'bogus'", self.messages(root)[0])
-
-    def test_missing_parser_script_fails_closed(self) -> None:
-        root = self.fixture("```sh\ntartci pos bogus\n```\n")
-        (root / "tartci").write_text(
-            DISPATCHER.replace(
-                "  *) exit 2",
-                "  pos) shift; python3 \"$HERE/scripts/missing.py\" \"$@\" ;;\n  *) exit 2",
-            )
-        )
-        messages = self.messages(root)
-        self.assertEqual(1, len(messages), messages)
-        self.assertIn("cannot validate subcommand 'bogus'", messages[0])
-
-    def test_parser_scanner_uses_python_39_compatible_ast_types(self) -> None:
-        root = self.pos_fixture("```sh\ntartci pos\n```\n", "p = argparse.ArgumentParser()\n")
-        self.assertEqual([], self.messages(root))
-
-    def test_nested_subcommand_flags_belong_to_that_subcommand(self) -> None:
+    def test_documented_paths_cannot_reach_outside_the_checkout(self) -> None:
         root = self.fixture(
-            "```sh\n"
-            "tartci pos --parent-opt\n"
-            "tartci pos --child-only\n"
-            "tartci pos --child-only good\n"
-            "tartci pos good --child-only\n"
-            "tartci pos good --parent-opt\n"
-            "tartci pos other --child-only\n"
-            "tartci pos other --other-opt\n"
-            "```\n"
-        )
-        (root / "tartci").write_text(
-            DISPATCHER.replace("  *) exit 2", "  pos) shift; python3 \"$HERE/scripts/pos.py\" \"$@\" ;;\n  *) exit 2")
-        )
-        (root / "scripts" / "pos.py").write_text(
-            "p = argparse.ArgumentParser()\n"
-            "p.add_argument('--parent-opt')\n"
-            "sub = p.add_subparsers()\n"
-            "g = sub.add_parser('good')\n"
-            "g.add_argument('--child-only')\n"
-            "for name in ('other',):\n"
-            "    o = sub.add_parser(name)\n"
-            "    o.add_argument('--other-opt')\n"
-        )
-        messages = [str(f) for f in runbook_command_check.validate(root)]
-        self.assertEqual(
-            [
-                "unknown tartci flag '--child-only' for 'pos'",
-                "unknown tartci flag '--child-only' for 'pos'",
-                "unknown tartci flag '--parent-opt' for 'pos'",  # a parent option after the subcommand
-                "unknown tartci flag '--child-only' for 'pos'",
-            ],
-            [m.split(": ", 1)[1] for m in messages],
-            messages,
-        )
+            "See `scripts/../../outside.txt` and `scripts/link.py` and `docs/missing.md`.\n")
+        messages = [str(f) for f in check.scan(root)[0]]
+        self.assertEqual(3, len(messages), messages)
+        self.assertIn("path leaves the checkout: scripts/../../outside.txt", messages[0])
+        self.assertIn("path leaves the checkout: scripts/link.py", messages[1])
+        self.assertIn("path does not exist: docs/missing.md", messages[2])
+
+    def test_a_symlinked_prose_file_outside_the_checkout_is_not_read(self) -> None:
+        root = self.fixture("")
+        os.symlink(root.parent / "outside.txt", root / "docs" / "linked.md")
+        messages = [str(f) for f in check.scan(root)[0]]
+        self.assertEqual(1, len(messages), messages)
+        self.assertIn("resolves outside the checkout", messages[0])
+
+    def test_existing_in_checkout_paths_pass(self) -> None:
+        root = self.fixture("See `scripts/flat.py` and `scripts/*.py`.\n")
+        self.assertEqual([], check.scan(root)[0])
+
+    def test_scanner_uses_python_39_compatible_ast_checks(self) -> None:
+        source = Path(check.__file__).read_text()
+        self.assertNotIn("ast.Attribute |", source)
+        self.assertNotIn("ast.Name |", source)
+
+    def test_main_prints_unverified_only_on_request(self) -> None:
+        root = self.fixture("```sh\ntartci nested a\n```\n")
+        import contextlib
+        import io
+        quiet = io.StringIO()
+        with contextlib.redirect_stdout(quiet):
+            self.assertEqual(0, check.main([str(root)]))
+        self.assertIn("1 unverified", quiet.getvalue())
+        self.assertNotIn("not checked", quiet.getvalue())
+        loud = io.StringIO()
+        with contextlib.redirect_stdout(loud):
+            check.main([str(root), "--list-unverified"])
+        self.assertIn("arguments after `tartci nested` are not checked", loud.getvalue())
 
 
 if __name__ == "__main__":
