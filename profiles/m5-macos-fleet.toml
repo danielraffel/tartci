@@ -350,13 +350,12 @@ runner_group_id = 8
 # label is the same, so GitHub hands a queued job to whichever host has a free
 # VM. One 2-core VM within this host's non-gate budget of 6 cores; never a
 # macOS slot and never gate cores.
-# Declared disabled: the host needs three steps only the owner can take before
-# the supervisor will start (the root-owned setuid Softnet copy, the bootpd
-# lease record, and the `fleet-handbook-linux-build` golden). Set enabled = true
-# in the change that follows them (docs/runbook.md, Isolated Linux lanes).
+# Enabled after the owner steps on this host: the root-owned setuid Softnet
+# copy and the bootpd lease record (marker `.absent-pre-softnet`, 2026-12-14),
+# and the `fleet-handbook-linux-build` golden. Rollback: enabled = false.
 [[linux_lane]]
 id = "fleet-handbook-ci"
-enabled = false
+enabled = true
 repo = "danielraffel/fleet-handbook"
 workflow = "ci"
 labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
