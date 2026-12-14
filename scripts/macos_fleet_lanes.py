@@ -2787,19 +2787,24 @@ def verify_loaded_snapshot(
     agents_dir: Path,
     support_root: Path,
     outputs: dict[str, str],
+    allow_subset: bool = False,
 ) -> dict[str, str]:
     receipt = verify_receipt(receipt_path, config, agents_dir, support_root)
     expected = {
         name: (agents_dir / name).read_bytes()
         for name in receipt["plists"]
     }
-    if set(outputs) != {name.removesuffix(".plist") for name in expected}:
+    expected_labels = {name.removesuffix(".plist") for name in expected}
+    if (set(outputs) - expected_labels) or (
+        not allow_subset and set(outputs) != expected_labels
+    ):
         fail("loaded LaunchAgent snapshot does not match the receipt service set")
     return {
         name: _verify_loaded_output(
             name, payload, outputs[name.removesuffix(".plist")], agents_dir
         )
         for name, payload in expected.items()
+        if name.removesuffix(".plist") in outputs
     }
 
 
@@ -3337,10 +3342,11 @@ def fleet_readiness(
 
     verified_running = 0
     persistent_verified = 0
-    if admission_open and len(loaded_outputs) == len(labels):
+    if admission_open and loaded_outputs:
         try:
             verify_loaded_snapshot(
-                receipt_path, config, agents_dir, support_root, loaded_outputs
+                receipt_path, config, agents_dir, support_root, loaded_outputs,
+                allow_subset=True,
             )
         except (OSError, ValueError) as exc:
             problems.append({"code": "loaded_receipt_mismatch", "detail": str(exc)})

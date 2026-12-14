@@ -866,14 +866,19 @@ class MacosFleetLaneTests(unittest.TestCase):
                  mock.patch.object(
                      fleet.subprocess, "run",
                      side_effect=[running_one, missing, process_table, unmanaged_list, domain],
-                 ):
+                 ), \
+                 mock.patch.object(fleet, "verify_loaded_snapshot", return_value={}):
                 value = fleet.fleet_readiness(*args, participating=True, pool_state="on")
             self.assertFalse(value["fleet_ready"])
-            self.assertEqual(value["verified_running_supervisors"], 0)
+            self.assertEqual(value["verified_running_supervisors"], 1)
             self.assertEqual(value["expected_supervisors"], 2)
             self.assertEqual(
                 {problem["code"] for problem in value["problems"]},
                 {"unloaded_service", "orphaned_supervisor"},
+            )
+            self.assertIn(
+                {"code": "unloaded_service", "label": "two"},
+                value["problems"],
             )
 
             with mock.patch.object(fleet, "verify_receipt", return_value=receipt), \
