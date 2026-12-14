@@ -272,6 +272,39 @@ linux_heartbeat(){
   tartci_write_vm_state tart-linux "$LINUX_HEARTBEAT_RUNNER" "" "$phase" persistent "$LINUX_HEARTBEAT_STATE_DIR"
 }
 
+# A job can run for most of an hour with no supervisor step between its start
+# and its end, and a ready lane needs a heartbeat younger than five minutes. So
+# while run_one owns a VM, a background child re-writes the persistent heartbeat
+# with the `job-active` phase every TARTCI_LINUX_HEARTBEAT_KEEPALIVE_SECS (30;
+# 0 = off). It stops when run_one returns and by itself once the supervisor is
+# gone, so a killed supervisor cannot look alive. The per-VM state keeps the
+# job's own phase; readiness reads the freshest heartbeat the supervisor wrote.
+LINUX_KEEPALIVE_PID=""
+linux_job_keepalive_stop(){
+  [ -n "$LINUX_KEEPALIVE_PID" ] || return 0
+  kill -TERM "$LINUX_KEEPALIVE_PID" 2>/dev/null || true
+  wait "$LINUX_KEEPALIVE_PID" 2>/dev/null || true
+  LINUX_KEEPALIVE_PID=""
+}
+linux_job_keepalive_start(){
+  local interval="${TARTCI_LINUX_HEARTBEAT_KEEPALIVE_SECS:-30}" owner="$$"
+  linux_job_keepalive_stop
+  case "$interval" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$interval" -gt 0 ] || return 0
+  (
+    sleeper=""
+    trap '[ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null; exit 0' TERM
+    while :; do
+      sleep "$interval" & sleeper=$!
+      wait "$sleeper" 2>/dev/null || true
+      sleeper=""
+      kill -0 "$owner" 2>/dev/null || exit 0
+      linux_heartbeat job-active || true
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  LINUX_KEEPALIVE_PID=$!
+}
+
 MAX_JOB_SECS="${TARTCI_LINUX_MAX_JOB_SECS:-}"
 MAX_LOG_BYTES=""
 case "${TARTCI_LINUX_MAX_LOG_MB:-}" in
@@ -946,7 +979,13 @@ if [ "$LOOP" = 1 ]; then
     hh=0
     [ "${q:-0}" -gt 0 ] && hh="$(tartci_host_health_yield)"
     if [ "${q:-0}" -gt 0 ] && [ "${hh:-0}" -eq 0 ]; then
-      i=$((i+1)); note "[$i] queued=$q host_health_yield=$hh → booting ephemeral Linux VM"; run_one "$i" || { linux_runner_breaker_cancel pre_launch; linux_heartbeat waiting-lease || true; sleep "$POLL"; }
+      i=$((i+1)); note "[$i] queued=$q host_health_yield=$hh → booting ephemeral Linux VM"
+      linux_job_keepalive_start
+      if run_one "$i"; then
+        linux_job_keepalive_stop; linux_heartbeat waiting || true
+      else
+        linux_job_keepalive_stop; linux_runner_breaker_cancel pre_launch; linux_heartbeat waiting-lease || true; sleep "$POLL"
+      fi
     elif [ "${q:-0}" -gt 0 ]; then
       note "host saturated (host_health_yield=1) — deferring boot ${POLL}s (queued=$q)"; linux_runner_breaker_cancel host_saturated; linux_heartbeat waiting-lease || true; sleep "$POLL"
     else

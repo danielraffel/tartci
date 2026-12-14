@@ -32,10 +32,13 @@
 set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
 
-# git hands a hook GIT_DIR (and friends) for the checkout it is pushing from. The
-# tests below run git in temp repos with this environment inherited, so without
-# this their commits land in the real checkout's branch instead.
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX
+# Git exports GIT_DIR (and in a linked worktree GIT_INDEX_FILE and friends) to a
+# hook. The tests build throwaway repositories with plain `git` calls, so an
+# inherited GIT_DIR made them commit into this checkout instead (26 stray
+# commits and a replaced index in one worktree). The script runs from the
+# repository root, so discovery finds the right repository without them.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
 
 # Tests commit in temp repos; a commit forks a detached `git maintenance run
 # --auto` that races the test's temp-dir cleanup. Mirrors env: in ci.yml.

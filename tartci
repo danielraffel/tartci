@@ -1835,6 +1835,21 @@ SERVINGPY
 
 usage() { awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
+# --describe is intercepted before dispatch so even commands whose normal
+# entrypoint changes state can expose their grammar without executing it.
+describe_requested=0
+for arg in "$@"; do
+  [ "$arg" = -- ] && break
+  [ "$arg" = --describe ] && describe_requested=1
+done
+if [ "$describe_requested" = 1 ]; then
+  describe_args=()
+  for arg in "$@"; do
+    [ "$arg" = --describe ] || describe_args+=("$arg")
+  done
+  exec /usr/bin/python3 "$HERE/scripts/tartci_describe.py" "$HERE" ${describe_args[@]+"${describe_args[@]}"}
+fi
+
 # These commands have no --help of their own: asked for help, they would run
 # (setup installs packages, up/serve/prepare/windows start VMs). Print their
 # lines from the usage above instead, and nothing else.
