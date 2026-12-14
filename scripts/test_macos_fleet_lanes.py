@@ -34,7 +34,6 @@ HOST_CONFIGS = {
 # The Pulp gate classes each host's pulp-gate serves.
 GATE_CLASSES = {
     "m1": ["pulp-build-pr-head"],
-    "m5": ["pulp-build-pr-head"],
 }
 BOTH_GATE_CLASSES = ["pulp-build-merge-group", "pulp-build-pr-head"]
 
@@ -1326,7 +1325,7 @@ class MacosFleetLaneTests(unittest.TestCase):
                     120 if host_id == "m1" else None,
                 )
                 self.assertEqual("pulp-gate-fast" in pulp_labels, expected[host_id][2])
-                # Release classes are absent from the m5 PR-only profile.
+                # Release classes are absent from the m5 profile.
                 release_tiers = [] if host_id == "m5" else [
                     "pulp-release-tagged", "pulp-release-tagged", "pulp-release-pr-gate"
                 ]
@@ -1547,7 +1546,7 @@ class MacosFleetLaneTests(unittest.TestCase):
                             host_id == "m5"
                             and env["TARTCI_RUNNER_REPO"] == "Generous-Corp/pulp"
                             and env.get("TARTCI_RUNNER_WORKFLOW_TIERS", "").startswith(
-                                "pulp-build-pr-head")
+                                "pulp-build-merge-group")
                         )
                         self.assertEqual(
                             (env.get("TARTCI_MACOS_VM_CORES_FROM"),
@@ -4169,12 +4168,13 @@ replaces_launchd_labels=REPLACEMENT
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
-    def test_m5_serves_pr_classes_and_no_release_lane(self) -> None:
+    def test_m5_serves_gate_classes_and_no_release_lane(self) -> None:
         data = fleet.load(HOST_CONFIGS["m5"])
         lanes = {lane["id"]: lane for lane in data["lane"]}
         self.assertNotIn("pulp-release", lanes)
-        self.assertEqual(lanes["pulp-gate"]["v2_gate_classes"], ["pulp-build-pr-head"])
-        self.assertEqual([tier["label"] for tier in lanes["pulp-gate"]["tier"]], ["pulp-build-pr-head"])
+        self.assertNotIn("v2_gate_classes", lanes["pulp-gate"])
+        self.assertEqual([tier["label"] for tier in lanes["pulp-gate"]["tier"]],
+                         ["pulp-build-merge-group", "pulp-build-pr-head"])
         self.assertEqual(
             [tier["label"] for tier in lanes["vellum-gate"]["tier"]],
             ["vellum-sterile-consumer", "vellum-build-macos"],
@@ -4184,9 +4184,9 @@ replaces_launchd_labels=REPLACEMENT
         for name, body in fleet.rendered_plists(data).items():
             env = plistlib.loads(body)["EnvironmentVariables"]
             if ".pulp-gate." in name:
-                self.assertEqual(env["TARTCI_ASSIGNMENT_V2_CLASS_LABELS"], "pulp-build-pr-head")
-                self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_TIERS"], "pulp-build-pr-head|Build and Test")
-                self.assertNotIn("pulp-build-merge-group", env["TARTCI_RUNNER_WORKFLOW_TIERS"])
+                self.assertEqual(env["TARTCI_ASSIGNMENT_V2_CLASS_LABELS"],
+                                 "pulp-build-merge-group,pulp-build-pr-head")
+                self.assertIn("pulp-build-merge-group|Build and Test", env["TARTCI_RUNNER_WORKFLOW_TIERS"])
                 self.assertNotIn("pulp-release", env["TARTCI_RUNNER_WORKFLOW_TIERS"])
             if ".vellum-gate." in name:
                 self.assertNotIn("vellum-build-macos-merge-group", env["TARTCI_RUNNER_WORKFLOW_TIERS"])
