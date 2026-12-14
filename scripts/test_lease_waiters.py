@@ -157,6 +157,9 @@ class RaceTests(WaiterTestCase):
              "--cores", "3", "--priority", "build", "--kind", "shipyard-local",
              "--class", "interactive", "--pid", str(os.getpid()),
              "--dynamic-lending", "on", "--gate-prompt-reserve-cores", "0",
+             # Pin the host: the interactive share is clamped to the host core count, so a
+             # small CI runner would otherwise shrink it below this build.
+             "--host-cores", "64",
              "--store-dir", str(self.store), "--capacity", str(CAPACITY),
              "--reserved-gate-cores", str(RESERVED), "--capacity-mem-mb", "0",
              "--agent-floor-cores", "0", "--json"],
