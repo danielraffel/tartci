@@ -56,6 +56,7 @@ import argparse
 import dataclasses
 import datetime as dt
 import hashlib
+import math
 import json
 import os
 import re
@@ -3673,6 +3674,8 @@ def read_peer_place(sys_: System, host_id: str, target: str) -> tuple[float | No
             active_ts = float(active.get("ts", 0))
         except (TypeError, ValueError):
             return None, f"{host_id} update marker unreadable"
+        if not math.isfinite(active_ts):
+            return None, f"{host_id} update marker unreadable"
         if clock - active_ts < ACTIVE_MARKER_TTL:
             return None, f"{host_id} is self-updating"
     sinces = []
@@ -3683,8 +3686,18 @@ def read_peer_place(sys_: System, host_id: str, target: str) -> tuple[float | No
             ticket = json.loads(text)
         except json.JSONDecodeError:
             return None, f"{host_id} waiting ticket unreadable"
-        if isinstance(ticket, dict) and isinstance(ticket.get("since"), (int, float)):
-            sinces.append(float(ticket["since"]))
+        if not isinstance(ticket, dict):
+            return None, f"{host_id} waiting ticket unreadable"
+        since = ticket.get("since")
+        if isinstance(since, bool) or not isinstance(since, (int, float)):
+            return None, f"{host_id} waiting ticket unreadable"
+        try:
+            since_value = float(since)
+        except (TypeError, ValueError):
+            return None, f"{host_id} waiting ticket unreadable"
+        if not math.isfinite(since_value):
+            return None, f"{host_id} waiting ticket unreadable"
+        sinces.append(since_value)
     return (min(sinces) if sinces else None), None
 
 

@@ -6107,6 +6107,14 @@ class LastServerTieBreakTests(Base):
         self.sys.peer_places["m5"] = {"active": ["malformed"]}
         self.assertRefusedWithoutMutation("last server")
 
+    def test_a_malformed_waiting_ticket_keeps_the_refusal(self) -> None:
+        self.sys.peer_places["m5"] = {"aside": {"since": "not-a-timestamp"}}
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_a_non_finite_waiting_ticket_keeps_the_refusal(self) -> None:
+        self.sys.peer_places["m5"] = {"aside": {"since": float("nan")}}
+        self.assertRefusedWithoutMutation("last server")
+
 
 class AtomicCloneTests(Base):
     def test_a_failed_clone_leaves_no_checkout(self) -> None:
