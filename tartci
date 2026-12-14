@@ -1846,7 +1846,7 @@ if [ "$describe_requested" = 1 ]; then
   for arg in "$@"; do
     [ "$arg" = --describe ] || describe_args+=("$arg")
   done
-  exec /usr/bin/python3 "$HERE/scripts/tartci_describe.py" "$HERE" "${describe_args[@]}"
+  exec /usr/bin/python3 "$HERE/scripts/tartci_describe.py" "$HERE" ${describe_args[@]+"${describe_args[@]}"}
 fi
 
 # These commands have no --help of their own: asked for help, they would run
