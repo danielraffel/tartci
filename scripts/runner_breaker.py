@@ -340,8 +340,13 @@ def read_state(path: Optional[pathlib.Path] = None, *, strict: bool = False) -> 
 
 
 @contextlib.contextmanager
-def locked(*, strict: bool = True) -> Iterator[Dict[str, Any]]:
-    """Read-modify-write the breaker under an exclusive lock."""
+def locked(*, strict: bool = True, repair: bool = False) -> Iterator[Dict[str, Any]]:
+    """Read-modify-write the breaker under an exclusive lock.
+
+    A malformed file raises when `strict`. Otherwise the caller sees a closed
+    state and the file is left untouched, so a lenient reader never destroys
+    evidence the strict readers hold; `repair` (the operator reset) overwrites it.
+    """
     if fcntl is None:
         raise OSError("runner breaker requires fcntl")
     directory = breaker_dir()
@@ -349,8 +354,17 @@ def locked(*, strict: bool = True) -> Iterator[Dict[str, Any]]:
     with (directory / "breaker.lock").open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
-            state = read_state(strict=strict)
+            held = False
+            try:
+                state = read_state(strict=True)
+            except (OSError, ValueError):
+                if strict:
+                    raise
+                state = closed_state()
+                held = not repair
             yield state
+            if held:
+                return
             tmp = directory / f"breaker.json.{os.getpid()}.tmp"
             tmp.write_text(json.dumps(state, indent=2, sort_keys=True, allow_nan=False) + "\n",
                            encoding="utf-8")
@@ -442,8 +456,8 @@ def validate() -> int:
     """Return 0 for missing state or state that passes the strict decoder and
     renders in both status formats. Return 2 on read, decode, or render errors.
 
-    Recovery checks this before taking inventory because status can read
-    malformed state as closed. Keyed admission uses the same strict decoder.
+    Recovery checks this before taking inventory. `status` and keyed admission
+    use the same strict decoder.
     """
     path = breaker_path()
     try:
@@ -665,7 +679,9 @@ def drained(rc: int, output: str) -> Dict[str, Any]:
 
 def operator(action: str, self_call: bool) -> Dict[str, Any]:
     events: List[Event] = []
-    with locked(strict=True) as state:
+    # `pool undrain` is the documented reset: it recovers a malformed file.
+    reset = action == "undrain" and not self_call
+    with locked(strict=not reset, repair=reset) as state:
         before = state.get("state")
         if action == "undrain" and self_call:
             # The breaker's own undrain at the end of a cooldown: it stays

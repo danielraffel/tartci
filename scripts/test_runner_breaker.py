@@ -319,6 +319,37 @@ class TripTests(BreakerTestCase):
                     rb.record("runner_not_deprecated", "lane", "vm", None, golden="g")
                 self.assertEqual(path.read_text(), raw)
 
+    def test_unkeyed_check_reads_malformed_state_as_closed_without_rewriting_it(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        raw = json.dumps({"state": "closed", "trips": [{"at": 1.0}],
+                          "deprecated_blocks": {"g": {"version": "1"}}})
+        path.write_text(raw)
+        self.assertEqual(rb.validate(), 2)
+        result = rb.check("lane")
+        self.assertEqual(result["action"], "boot")
+        self.assertEqual(path.read_text(), raw)
+
+    def test_connectivity_writers_refuse_malformed_state_and_keep_it(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        raw = json.dumps({"state": "open", "evidence": [{"vm": "v"}]})
+        path.write_text(raw)
+        for call in (lambda: rb.tick("draining"), lambda: rb.drained(0, "ok"),
+                     lambda: rb.operator("on", False), lambda: rb.operator("undrain", True)):
+            with self.assertRaises(ValueError):
+                call()
+        self.assertEqual(path.read_text(), raw)
+
+    def test_pool_undrain_resets_a_malformed_state_file(self) -> None:
+        path = self.tmp / "b" / "breaker.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"state": "open", "evidence": [{"vm": "v"}]}))
+        self.assertEqual(rb.validate(), 2)
+        rb.operator("undrain", False)
+        self.assertEqual(rb.validate(), 0)
+        self.assertEqual(rb.read_state()["state"], "closed")
+
     def test_status_rejects_malformed_nested_state_like_other_readers(self) -> None:
         path = self.tmp / "b" / "breaker.json"
         path.parent.mkdir()
