@@ -108,6 +108,10 @@ MAX_TOP = 5
 MAX_ROOTS = 6
 FREE_TIMEOUT_S = 10.0
 GIB = 1024 ** 3
+BURN_RATE_GIB_PER_DAY = 20.0
+BURN_MIN_WINDOW_S = 6 * 3600.0  # long enough that a clone or cache fill that is later freed does not read as a burn
+BURN_SAMPLE_GAP_S = 900.0
+BURN_KEEP_S = 7 * 24 * 3600.0
 PROBE_MARKER = "--tartci-disk-probe"
 LOG_PREDICATE = ('sender == "apfs" OR subsystem BEGINSWITH "com.apple.apfs" '
                  'OR process == "kernel"')
@@ -882,6 +886,32 @@ def read_free_gib(path: str, on_stuck: Optional[Callable[[int], None]] = None) -
     return None if value is None else value / GIB
 
 
+def burn_rate(samples: Sequence[Tuple[float, float]], now: float,
+              free_gib: float) -> Optional[float]:
+    """GiB/day lost from the newest sample at least BURN_MIN_WINDOW_S old."""
+    eligible = [(float(ts), float(free)) for ts, free in samples
+                if now - float(ts) >= BURN_MIN_WINDOW_S]
+    if not eligible:
+        return None
+    ts, free = max(eligible)
+    elapsed = now - ts
+    if elapsed <= 0:
+        return None
+    return max(0.0, (free - free_gib) / elapsed * 86400.0)
+
+
+def burn_alert_text(host: str, target: str, floor: Dict[str, Any], free_gib: float,
+                    rate_gib_per_day: float, hours_to_full: float, since: str) -> Tuple[str, str]:
+    title = (f"[tartci] {host}: {floor['path']} losing {rate_gib_per_day:.1f} GiB/day, "
+             f"projected full in {hours_to_full:.1f} hours")
+    body = (f"{host}: {floor['path']} has {free_gib:.1f} GiB free and is losing "
+            f"{rate_gib_per_day:.1f} GiB/day. At this rate the volume is projected "
+            f"to be full in {hours_to_full:.1f} hours.\n"
+            f"Run: ssh {target} 'tartci disk status'\n\n"
+            f"The burn-rate episode started at {since}. Nothing is deleted by this alarm.")
+    return title, body
+
+
 def free_alert_text(host: str, target: str, floor: Dict[str, Any], free_gib: float,
                     since: str, top: Dict[str, Any], stuck_since: Optional[str] = None) -> Tuple[str, str]:
     lines = [f"{host}: {floor['path']} has {free_gib:.1f} GiB free; the fleet manifest's "
@@ -941,6 +971,30 @@ def watch_free(directory: pathlib.Path, now: float, *, issue: Any = None, close:
             if found:
                 state["outstanding"] = {"pid": found[0], "started": now,
                                         "since": _iso(now)}
+        samples = []
+        saved_samples = state.get("samples")
+        for row in saved_samples if isinstance(saved_samples, list) else []:
+            try:
+                if isinstance(row, list) and len(row) == 2:
+                    timestamp, value = float(row[0]), float(row[1])
+                    if now - timestamp <= BURN_KEEP_S:
+                        samples.append((timestamp, value))
+            except (TypeError, ValueError):
+                continue
+        rate = burn_rate(samples, now, float(free)) if free is not None else None
+        if free is not None and (not samples or now - max(samples)[0] >= BURN_SAMPLE_GAP_S):
+            samples.append((now, float(free)))
+        state["samples"] = samples
+        hours_to_full = (float(free) / (rate / 24.0)
+                          if free is not None and rate and rate > 0 else None)
+        burn_active = rate is not None and rate >= BURN_RATE_GIB_PER_DAY
+        burn_since = state.get("burn_since")
+        if burn_active:
+            burn_since = burn_since or _iso(now)
+            state["burn_since"] = burn_since
+        elif free is not None:
+            burn_since = None
+            state.pop("burn_since", None)
         need = floor["floor_gb"] * (1 + FREE_MARGIN)
         if free is None:
             status = "unknown"
@@ -982,6 +1036,25 @@ def watch_free(directory: pathlib.Path, now: float, *, issue: Any = None, close:
                                        (state.get("outstanding") or {}).get("since")),
             issue=issue, close=close,
             issues_enabled=switched_on and (issue is not None or not _scratch(directory)))
+        def raise_burn_event() -> None:
+            host_off.event(directory, "disk_free_burn_rate",
+                           f"{host}: {path} losing {rate:.1f} GiB/day, full in {hours_to_full:.1f} hours",
+                           {"path": path, "free_gib": round(float(free), 1),
+                            "rate_gib_per_day": round(float(rate), 1),
+                            "hours_to_full": round(float(hours_to_full), 1),
+                            "since": burn_since}, now)
+
+        # An unreadable pass is not a reading: it neither opens nor resolves a
+        # burn episode, so a probe timeout cannot close an alert and let the next
+        # good sample open a duplicate.
+        burn_out: Dict[str, Any] = {} if free is None else host_off.episode_alert(
+            directory / f"alert-burn-{_key(path)}.json",
+            active=burn_active, resolved=not burn_active, since=burn_since,
+            raise_event=raise_burn_event,
+            render=lambda: burn_alert_text(host, target, floor, float(free), float(rate),
+                                            float(hours_to_full), str(burn_since)),
+            issue=issue, close=close,
+            issues_enabled=switched_on and (issue is not None or not _scratch(directory)))
         if out.get("closed"):
             host_off.event(directory, "disk_free_recovered",
                            f"{host}: {path} back above its floor",
@@ -992,12 +1065,17 @@ def watch_free(directory: pathlib.Path, now: float, *, issue: Any = None, close:
         state["last"] = {"at": _iso(now), "path": path, "status": status,
                          "free_gib": None if free is None else round(free, 1),
                          "floor_gib": floor["floor_gb"],
-                         "probe_stuck_since": (state.get("outstanding") or {}).get("since")}
+                         "probe_stuck_since": (state.get("outstanding") or {}).get("since"),
+                         "burn_rate_gib_per_day": None if rate is None else round(rate, 1),
+                         "hours_to_full": None if hours_to_full is None else round(hours_to_full, 1)}
         host_off._write_json(state_path, state)
         volumes.append({"path": path, "status": status, "free_gib": state["last"]["free_gib"],
                         "floor_gib": floor["floor_gb"], "episode_since": state.get("since"),
                         "probe_stuck_since": state["last"]["probe_stuck_since"],
-                        **out})
+                        "burn_rate_gib_per_day": state["last"]["burn_rate_gib_per_day"],
+                        "hours_to_full": state["last"]["hours_to_full"],
+                        "burn_episode_since": state.get("burn_since"), **out,
+                        **{f"burn_{k}": v for k, v in burn_out.items()}})
     return {"disabled": None, "volumes": volumes}
 
 
