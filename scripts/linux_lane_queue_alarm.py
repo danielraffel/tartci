@@ -175,8 +175,7 @@ def _valid_lane(lane: object) -> bool:
     The renderer (macos_fleet_lanes, 3.11+) is the authority; this runs under
     the watchdog's interpreter too, so it reads the table itself and skips a
     lane it cannot read rather than importing the renderer. A DISABLED lane is
-    still checked: once a workflow names its label, a disabled lane means its
-    jobs queue unserved, which is exactly what this alarm reports.
+    still read when no enabled lane serves the same label (alarmed_lanes).
     """
     return (isinstance(lane, dict) and type(lane.get("enabled")) is bool
             and isinstance(lane.get("id"), str) and isinstance(lane.get("repo"), str)
@@ -204,6 +203,24 @@ def declared_lanes(profiles: Optional[list] = None) -> list:
             if _valid_lane(lane):
                 lanes.append(dict(lane, host=host))
     return lanes
+
+
+def _served_key(lane: dict) -> tuple:
+    return (lane["repo"], lane["workflow"], tuple(sorted(label.lower() for label in lane["labels"])))
+
+
+def alarmed_lanes(lanes: list) -> list:
+    """The declared lanes worth reading, one per label that has nobody serving it.
+
+    A lane declared but disabled on one host (the second host's copy, waiting
+    for its owner steps) is not a lane that is down when another host enabled
+    for the same label serves it: that label is the enabled host's to alarm,
+    and every other host's watchdog would otherwise page about a lane nobody
+    expects to run. When no host serves a label, its disabled lanes are still
+    read, because queued jobs for it are then truly unserved.
+    """
+    serving = {_served_key(lane) for lane in lanes if lane["enabled"]}
+    return [lane for lane in lanes if lane["enabled"] or _served_key(lane) not in serving]
 
 
 def _read_stamp(stamp: Path) -> dict:
@@ -263,7 +280,7 @@ def alert_pass(now: Optional[float] = None, *, lanes: Optional[list] = None,
         if isinstance(sent, dict) and not sent.get("sent") and not sent.get("skipped"):
             result["notify_failed"][label] = sent.get("detail", "")
 
-    for lane in lanes:
+    for lane in alarmed_lanes(lanes):
         key = f"{lane['host']}/{lane['id']}"
         try:
             found = classify(lane_jobs(lane, run, sleep), lane, now)
