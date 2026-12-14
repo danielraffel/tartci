@@ -32,6 +32,11 @@
 set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
 
+# git hands a hook GIT_DIR (and friends) for the checkout it is pushing from. The
+# tests below run git in temp repos with this environment inherited, so without
+# this their commits land in the real checkout's branch instead.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX
+
 # Tests commit in temp repos; a commit forks a detached `git maintenance run
 # --auto` that races the test's temp-dir cleanup. Mirrors env: in ci.yml.
 export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=maintenance.auto GIT_CONFIG_VALUE_0=false \

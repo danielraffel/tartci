@@ -135,3 +135,14 @@ class PrePushHookTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PrepushScrubsGitEnvironmentTests(unittest.TestCase):
+    """A hook's GIT_DIR must not reach the tests prepush.sh runs: they commit in
+    temp repos and would otherwise move the pushing checkout's own branch."""
+
+    def test_git_env_is_unset_before_any_stage_runs(self):
+        text = (Path(__file__).resolve().parent / "prepush.sh").read_text()
+        unset = text.index("unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE")
+        first_stage = text.index("stage ")
+        self.assertLess(unset, first_stage)
