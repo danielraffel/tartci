@@ -9,7 +9,7 @@
       "profiles/m5-macos-fleet.toml",
       "profiles/m5studio-macos-fleet.toml"
     ],
-    "profiles_sha256": "b0ed81215d4eeb288547c6824bd628934d9104e289b9a326b1fa64e0ed86e1d4"
+    "profiles_sha256": "8a9ae9676b1cd5ba21d26fcef7ebab15c3525705f5663325118e4db6eae4651c"
   },
   "registrations": [
     {
@@ -369,6 +369,25 @@
       ],
       "workflows": [
         "Locked macOS GPU proof"
+      ]
+    },
+    {
+      "profile": "m5-macos-fleet",
+      "host_id": "m5",
+      "lane": "pulp-gate",
+      "repo": "Generous-Corp/pulp",
+      "assignment_mode": "event-class-v2",
+      "class_label": "pulp-build-merge-group",
+      "labels": [
+        "self-hosted",
+        "macOS",
+        "ARM64",
+        "pulp-build",
+        "pulp-build-vm",
+        "pulp-build-merge-group"
+      ],
+      "workflows": [
+        "Build and Test"
       ]
     },
     {
