@@ -133,5 +133,78 @@ class PrePushHookTests(unittest.TestCase):
         self.assertNotIn("fast gate", result.stdout)
 
 
+    def commit(self, name):
+        (self.repo / name).write_text(name)
+        self.git("add", name)
+        self.git("commit", "-qm", name)
+
+    def test_rebased_branch_push_is_refused(self):
+        self.install()
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit("one")
+        self.assertEqual(self.push("topic").returncode, 0)
+        published = self.git("ls-remote", "origin", "refs/heads/topic").split()[0]
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.commit("one-rewritten")
+        for args in (("topic",), ("--force", "topic")):
+            with self.subTest(args=args):
+                result = self.command("git", "push", "origin", *args, check=False)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                if "--force" in args:
+                    self.assertIn("next_action: git fetch origin && git merge origin/topic", result.stderr)
+                self.assertEqual(self.git("ls-remote", "origin", "refs/heads/topic").split()[0], published)
+
+    def test_merge_and_fast_forward_pushes_are_allowed(self):
+        self.install()
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit("one")
+        self.assertEqual(self.push("topic").returncode, 0)
+        self.git("checkout", "-q", "main")
+        self.commit("main-two")
+        self.git("checkout", "-q", "topic")
+        self.git("merge", "-q", "--no-edit", "main")
+        result = self.push("topic")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/topic").split()[0],
+                         self.git("rev-parse", "topic"))
+
+    def test_remote_head_missing_locally_is_refused(self):
+        self.install()
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit("one")
+        self.assertEqual(self.push("topic").returncode, 0)
+        self.git("checkout", "-q", "-b", "other", "main")
+        self.commit("unrelated")
+        self.git("update-ref", "-d", "refs/heads/topic")
+        self.git("reflog", "expire", "--expire=now", "--all")
+        self.git("prune", "--expire=now")
+        result = self.command("git", "push", "--force", "origin", "other:topic", check=False)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refusing to rewrite refs/heads/topic", result.stderr)
+
+    def test_guard_applies_without_the_gate_script(self):
+        self.install()
+        older = lambda *a: self.command("git", *a, cwd=self.older)
+        self.assertEqual(self.push("HEAD:refs/heads/older", cwd=self.older).returncode, 0)
+        (self.older / "late").write_text("late")
+        older("add", "late")
+        older("commit", "-qm", "late")
+        self.assertEqual(self.push("HEAD:refs/heads/older", cwd=self.older).returncode, 0)
+        older("commit", "-q", "--amend", "-m", "late rewritten")
+        result = self.command("git", "push", "--force", "origin", "HEAD:refs/heads/older",
+                              cwd=self.older, check=False)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refusing to rewrite", result.stderr)
+
+    def test_tags_and_deletions_are_not_treated_as_rewrites(self):
+        self.install()
+        self.git("tag", "v1")
+        self.assertEqual(self.command("git", "push", "origin", "v1", check=False).returncode, 0)
+        self.commit("later")
+        self.git("tag", "-f", "v1")
+        self.assertEqual(self.command("git", "push", "--force", "origin", "v1", check=False).returncode, 0)
+        self.assertEqual(self.push(":obsolete").returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
