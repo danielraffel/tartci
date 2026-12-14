@@ -151,6 +151,16 @@ class FreeFloorTests(unittest.TestCase):
         self.assertEqual(len(f.opened), 2)
         self.assertNotEqual(second, first)
 
+    def test_the_burn_alert_does_not_overwrite_the_floor_alert_result(self) -> None:
+        f = Fakes(self)
+        f.data(500)
+        f.now += 24 * 3600
+        f.data(450)
+        row = f.data(150)["volumes"][0]
+        self.assertEqual(row["status"], "low")
+        self.assertIsNotNone(row["issue"])
+        self.assertNotEqual(row["issue"], row["burn_issue"])
+
     def test_a_flat_free_space_series_does_not_open_a_burn_alert(self) -> None:
         f = Fakes(self)
         f.data(500)

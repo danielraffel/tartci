@@ -1073,7 +1073,8 @@ def watch_free(directory: pathlib.Path, now: float, *, issue: Any = None, close:
                         "probe_stuck_since": state["last"]["probe_stuck_since"],
                         "burn_rate_gib_per_day": state["last"]["burn_rate_gib_per_day"],
                         "hours_to_full": state["last"]["hours_to_full"],
-                        "burn_episode_since": state.get("burn_since"), **out, **burn_out})
+                        "burn_episode_since": state.get("burn_since"), **out,
+                        **{f"burn_{k}": v for k, v in burn_out.items()}})
     return {"disabled": None, "volumes": volumes}
 
 
