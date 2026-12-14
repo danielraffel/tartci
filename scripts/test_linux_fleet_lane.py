@@ -857,11 +857,21 @@ class QueueAlarmTests(unittest.TestCase):
         out = self.alarm([self.job(2400)], total=11)
         self.assertIn("short read: GitHub listed 2 of 11", out["failed"]["m5studio/fleet-handbook-ci"])
 
-    def test_failures_alternating_with_good_passes_still_tell_the_owner(self) -> None:
-        for n in range(6):
-            self.alarm([], fail=(n % 2 == 0), now=self.NOW + n * 400)
+    def test_failures_alternating_with_good_passes_tell_the_owner_once_per_episode(self) -> None:
+        # Fail every other pass for six hours: the window slides many times.
+        for n in range(36):
+            self.alarm([], fail=(n % 2 == 0), now=self.NOW + n * 600)
         blind = [key for key, text in self.sent if key.startswith("readfail:") and "BLIND" in text]
         self.assertGreaterEqual(len(blind), 1)
+        self.assertEqual(len(set(blind)), 1, "one key for the whole episode")
+        # A quiet window ends the episode; the next burst is a new one.
+        later = self.NOW + 36 * 600 + 2 * self.alarm_mod.FAIL_WINDOW_SECS
+        for n in range(3):
+            self.alarm([], now=later + n * 400)
+        for n in range(3):
+            self.alarm([], fail=True, now=later + 3 * 400 + n * 400)
+        keys = {key for key, _ in self.sent if key.startswith("readfail:")}
+        self.assertEqual(len(keys), 2)
 
     def test_widely_spaced_failures_do_not_alarm(self) -> None:
         for n in range(4):

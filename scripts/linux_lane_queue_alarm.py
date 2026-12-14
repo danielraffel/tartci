@@ -280,6 +280,10 @@ def alert_pass(now: Optional[float] = None, *, lanes: Optional[list] = None,
 
     failures = int(saved.get("failures", 0) or 0)
     since = saved.get("failing_since")
+    # One failure episode lasts until a whole window passes with no failed read;
+    # its start is the dedup key, so the owner hears of it once however the
+    # failures interleave with good passes.
+    episode = saved.get("episode_start")
     recent = [t for t in (saved.get("recent_failures") or [])
               if isinstance(t, (int, float)) and 0 <= now - t < FAIL_WINDOW_SECS]
     if result["failed"]:
@@ -287,22 +291,24 @@ def alert_pass(now: Optional[float] = None, *, lanes: Optional[list] = None,
         since = since or now
         recent.append(now)
         if failures >= FAIL_PASSES or len(recent) >= FAIL_PASSES:
+            episode = episode or recent[0]
             detail = "; ".join(f"{k}: {v}" for k, v in sorted(result["failed"].items()))
-            first = since if failures >= FAIL_PASSES else recent[0]
-            span = ("in a row" if failures >= FAIL_PASSES
-                    else f"within {FAIL_WINDOW_SECS // 60} min")
-            tell(state_dir / "linux-lane-queue-alarm-readfail.json", f"readfail:{first}",
-                 f"[tartci] Linux lane queue check is BLIND: it has failed "
-                 f"{max(failures, len(recent))} passes {span} since "
-                 f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(first))}, so a "
-                 f"stuck lane would go unreported: {detail}"[:480], "readfail")
+            tell(state_dir / "linux-lane-queue-alarm-readfail.json", f"readfail:{episode}",
+                 f"[tartci] Linux lane queue check is BLIND: reads have failed repeatedly "
+                 f"since {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(episode))} "
+                 f"({failures} in a row, {len(recent)} in the last "
+                 f"{FAIL_WINDOW_SECS // 60} min), so a stuck lane would go unreported: "
+                 f"{detail}"[:480], "readfail")
     else:
         failures, since = 0, None
+        if not recent:
+            episode = None
     result["consecutive_failures"] = failures
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         stamp.write_text(json.dumps({"read_at": now, "failures": failures,
-                                     "failing_since": since, "recent_failures": recent}))
+                                     "failing_since": since, "recent_failures": recent,
+                                     "episode_start": episode}))
     except OSError:
         pass
     return result
