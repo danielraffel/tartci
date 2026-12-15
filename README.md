@@ -62,7 +62,10 @@ For ordered fleet placement, use `tartci place --class cxx-build --config
 PATH -- CMD...`. The TOML file maps each class to an ordered host list and
 sets each host's load cap, lease slots, VM policy, and blocker files. The
 command probes every host before it waits, so an available lower-preference
-host starts the job immediately. See `docs/examples/placement.toml`.
+host starts the job immediately. When no allowed host has room within
+`max_wait` seconds it exits 75 and runs nothing. The command runs in the chosen
+host's login directory unless `--workdir DIR` names a directory there. See
+`docs/examples/placement.toml`.
 
 - **macOS and Linux** guests run on [Tart](https://github.com/openai/tart)
   (Apple Virtualization).

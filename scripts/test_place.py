@@ -72,6 +72,53 @@ class PlaceTests(unittest.TestCase):
         self.assertEqual(runs, ["m3"])
         self.assertEqual(sleeps, [2.0])
 
+    def test_waits_only_until_max_wait_then_runs_nothing(self):
+        busy = {n: {"load": 1, "leases": [{"id": "x"}], "capacity": {"available_cores": 0}} for n in self.rules}
+        clock = {"t": 0.0}
+        sleeps, runs, logs = [], [], []
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock["t"] += seconds
+        cfg = place.PlacementConfig({"cxx-build": (self.rules["m5"], self.rules["m3"])}, 5)
+        result = place.place(cfg, "cxx-build", ["true"],
+                             probe=lambda rule: subprocess.CompletedProcess([], 0, json.dumps(busy[rule.name]), ""),
+                             execute=lambda h, c: runs.append(h), sleep=sleep, now=lambda: clock["t"],
+                             log=logs.append)
+        self.assertEqual(result, place.EX_TEMPFAIL)
+        self.assertEqual(runs, [])
+        self.assertEqual(sleeps, [2.0, 2.0, 2.0])
+        self.assertIn("host=none", logs[-1])
+
+    def test_probe_adapter_reports_load_and_flags_on_this_host(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "tartci"
+            stub.write_text('#!/bin/sh\necho \'{"leases": [], "capacity": {"available_cores": 2}}\'\n')
+            stub.chmod(0o755)
+            flag = Path(tmp) / "QUIET"
+            flag.touch()
+            rule = place.HostRule("local", 99, 1, False, (str(flag), str(Path(tmp) / "absent")))
+            result = subprocess.run(["sh", "-c", place.probe_command(rule)], text=True, capture_output=True,
+                                    env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertIsInstance(status["load"], float)
+        self.assertEqual(status["flags"], [str(flag)])
+        self.assertIsNone(place.skip_reason(rule, {**status, "flags": []}))
+        self.assertEqual(place.skip_reason(rule, status), f"blocker {flag}")
+
+    def test_default_execute_streams_and_enters_the_workdir(self):
+        statuses = {n: {"load": 1, "leases": [], "capacity": {"available_cores": 2}} for n in self.rules}
+        cfg = place.PlacementConfig({"cxx-build": (self.rules["m5"],)}, 10)
+        sent = []
+        with mock.patch.object(place, "ssh_stream", side_effect=lambda host, cmd: sent.append((host, cmd))
+                               or subprocess.CompletedProcess([], 7)):
+            result = place.place(cfg, "cxx-build", ["make", "a b"], workdir="/work/tree",
+                                 probe=lambda rule: subprocess.CompletedProcess([], 0, json.dumps(statuses[rule.name]), ""),
+                                 log=lambda _: None)
+        self.assertEqual(result, 7)
+        self.assertEqual(sent, [("m5", "cd /work/tree && leased-build -- make 'a b'")])
+
     def test_unknown_class_and_empty_class_refuse_without_execution(self):
         cfg = place.PlacementConfig({}, 10)
         with self.assertRaisesRegex(ValueError, "unknown job class"):

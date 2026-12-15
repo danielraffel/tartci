@@ -13,10 +13,16 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from anywhere import ssh, ssh_stream
+
 try:
     import tomllib
 except ImportError:  # pragma: no cover - tartci requires a TOML-capable helper.
     tomllib = None  # type: ignore[assignment]
+
+
+EX_TEMPFAIL = 75  # no allowed host had room within max_wait; nothing was run
+POLL_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -85,15 +91,11 @@ def probe_command(rule: HostRule) -> str:
         "tartci leases status --json | python3 -c "
         + shlex.quote(
             "import json,os,subprocess,sys; d=json.load(sys.stdin); "
-            "d['load']=float((subprocess.check_output(['sysctl','-n','vm.loadavg'],text=True).split() or ['0'])[0]) if sys.platform == 'darwin' else os.getloadavg()[0]; "
+            "d['load']=os.getloadavg()[0]; "
             f"d['flags']=[p for p in {flags} if os.path.exists(p)]; "
             "print(json.dumps(d))"
         )
     )
-
-
-def ssh(host: str, command: str, *, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> subprocess.CompletedProcess[str]:
-    return runner(["ssh", "-n", "-o", "BatchMode=yes", host, command], text=True, capture_output=True, check=False)
 
 
 def skip_reason(rule: HostRule, status: dict[str, Any]) -> str | None:
@@ -136,6 +138,7 @@ def place(
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], float] = time.monotonic,
     log: Callable[[str], None] = print,
+    workdir: str | None = None,
 ) -> int:
     rules = config.classes.get(job_class)
     if not rules:
@@ -143,7 +146,8 @@ def place(
     if not command:
         raise ValueError("a command is required after --")
     probe = probe or (lambda rule: ssh(rule.name, probe_command(rule)))
-    execute = execute or (lambda host, cmd: ssh(host, "leased-build -- " + shlex.join(cmd)))
+    prefix = f"cd {shlex.quote(workdir)} && " if workdir else ""
+    execute = execute or (lambda host, cmd: ssh_stream(host, prefix + "leased-build -- " + shlex.join(cmd)))
     started = now()
     while True:
         reasons: list[str] = []
@@ -164,8 +168,11 @@ def place(
                 return execute(rule.name, command).returncode
             reasons.append(f"{rule.name}: {reason}")
         waited = max(0, now() - started)
+        if waited >= config.max_wait:
+            log(f"placement host=none skipped={';'.join(reasons)} wait={waited:.1f}s max_wait={config.max_wait:g}s")
+            return EX_TEMPFAIL
         log(f"placement host=waiting skipped={';'.join(reasons)} wait={waited:.1f}s")
-        sleep(min(2.0, max(0.1, config.max_wait - waited)) if config.max_wait else 0.1)
+        sleep(POLL_SECONDS)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -174,6 +181,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--config", default=os.environ.get(
         "TARTCI_PLACEMENT_CONFIG", os.path.expanduser("~/.config/tartci/placement.toml")
     ))
+    parser.add_argument("--workdir", help="directory on the chosen host to run the command in (default: its login directory)")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return parser.parse_args(argv)
 
@@ -182,7 +190,7 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     try:
-        return place(load_config(args.config), args.job_class, command)
+        return place(load_config(args.config), args.job_class, command, workdir=args.workdir)
     except ValueError as exc:
         print(f"tartci place: {exc}", file=sys.stderr)
         return 2
