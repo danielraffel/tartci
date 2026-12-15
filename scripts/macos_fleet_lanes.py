@@ -108,7 +108,7 @@ HOST_KEYS = {
     "home_volume_floor_mode",
     "vm_dhcp_breaker", "runner_breaker",
     "overflow", "overflow_min_queued_age_seconds", "mobile",
-    "external_root", "external_only_mode",
+    "external_root", "external_only_mode", "removed_lanes",
     "lead_relay_command",
 }
 # An overflow host (`host.overflow = true`) takes only jobs that have already
@@ -735,6 +735,15 @@ def validate_disk_probe_volumes(host: dict, lanes: list) -> None:
         )
 
 
+def defined_lane_ids(data: dict) -> set[str]:
+    """Ids of every lane the profile renders: macOS `lane` entries and enabled `linux_lane` entries."""
+    ids = {lane.get("id") for lane in data.get("lane") or [] if isinstance(lane, dict)}
+    ids |= {lane.get("id") for lane in data.get("linux_lane") or []
+            if isinstance(lane, dict) and lane.get("enabled") is True}
+    ids.discard(None)
+    return ids
+
+
 def load(path: Path) -> dict:
     with path.open("rb") as handle:
         data = tomllib.load(handle)
@@ -772,6 +781,14 @@ def load(path: Path) -> dict:
     if python is not None and (not isinstance(python, str) or not python.startswith("/")
                                or '"' in python or "\n" in python):
         fail("host.python must be the absolute path of this host's pinned interpreter")
+    removed = host.get("removed_lanes", [])
+    if (not isinstance(removed, list)
+            or not all(isinstance(item, str) and SAFE_ID.fullmatch(item) for item in removed)
+            or len(set(removed)) != len(removed)):
+        fail("host.removed_lanes must be a list of unique lane ids")
+    still_defined = sorted(set(removed) & defined_lane_ids(data))
+    if still_defined:
+        fail(f"host.removed_lanes names lanes the profile still defines: {still_defined}")
     if "published" in host and type(host["published"]) is not bool:
         fail("host.published must be a boolean")
     github_api_timeout = host.get("github_api_timeout_seconds")
@@ -2041,6 +2058,19 @@ def unmanaged_rendered_names(rendered: Iterable[str]) -> list[str]:
     """Rendered plist names no managed family covers (the receipt would refuse them)."""
     return sorted(name for name in rendered
                   if not any(fnmatch.fnmatchcase(name, pattern) for pattern in MANAGED_PLIST_GLOBS))
+
+
+def undeclared_lane_removals(installed: dict, target: dict) -> list[str]:
+    """Lane ids the installed profile serves that the target profile drops
+    without naming them in `host.removed_lanes`.
+
+    A lane that vanishes from a profile is left out of `pool on`, and the
+    update that did it rolled back three times on m5 and halted the host for
+    6.1 days (fleet-ssh e2f8adb0, 2026-12-06). Dropping a lane on purpose is
+    one line: `removed_lanes = ["<id>"]` in the target's [host] table.
+    """
+    declared = set(target["host"].get("removed_lanes", []))
+    return sorted(defined_lane_ids(installed) - defined_lane_ids(target) - declared)
 
 
 def replacements(data: dict) -> list[str]:

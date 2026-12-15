@@ -6150,6 +6150,55 @@ class PeerSshDestinationTests(Base):
         self.assertEqual(argv[argv.index("--") + 1], "m3")
 
 
+class UndeclaredLaneRemovalTests(Base):
+    """The target profile may not drop an installed lane unannounced: refused
+    before the drain, as m5's rolled-back updates of 2026-12-06 were not."""
+
+    def target_profile(self) -> Path:
+        return next((self.cfg.checkout / "profiles").glob("*m1-macos-fleet.toml"))
+
+    def drop_lane(self, lane: str, declare: bool) -> None:
+        path = self.target_profile()
+        text = path.read_text()
+        head, _, rest = text.partition(f'[[lane]]\nid = "{lane}"\n')
+        self.assertTrue(rest)
+        tail = rest.split("[[lane]]\n", 1)
+        text = head + ("[[lane]]\n" + tail[1] if len(tail) == 2 else "")
+        if declare:
+            text = text.replace('[host]\nid = "m1"\n', f'[host]\nid = "m1"\nremoved_lanes = ["{lane}"]\n', 1)
+        path.write_text(text)
+
+    def test_an_undeclared_removal_is_refused_before_the_drain(self) -> None:
+        self.drop_lane("spectr-gate", declare=False)
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.mutations(), [])
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        error = json.loads(newest.read_text())["error"]
+        self.assertIn("spectr-gate", error)
+        self.assertIn("removed_lanes", error)
+
+    def test_an_installed_profile_that_fails_validation_is_refused(self) -> None:
+        installed = self.cfg.installed_profile
+        installed.write_text("bogus_top_level_key = 1\n" + installed.read_text())
+        refusal = su.undeclared_lane_removal_refusal(self.cfg, self.target_profile())
+        self.assertIsNotNone(refusal)
+        self.assertIn("installed profile", refusal)
+        self.assertIn("nothing stopped", refusal)
+
+    def test_a_target_profile_that_fails_validation_is_left_to_validation(self) -> None:
+        target = self.target_profile()
+        target.write_text("bogus_top_level_key = 1\n" + target.read_text())
+        self.assertIsNone(su.undeclared_lane_removal_refusal(self.cfg, target))
+
+    def test_a_declared_removal_updates(self) -> None:
+        self.drop_lane("spectr-gate", declare=True)
+        self.assertUpdated(self.apply())
+
+    def test_a_profile_that_keeps_every_lane_updates(self) -> None:
+        self.assertUpdated(self.apply())
+
+
 class SteppedAsideHandoffTests(Base):
     """A host that gives its published ticket up hands the turn on at once."""
 
@@ -6250,6 +6299,8 @@ class SteppedAsideHandoffTests(Base):
         detail = next(s["detail"] for s in json.loads(newest.read_text())["steps"]
                       if s["step"] == "handoff-kick")
         self.assertIn("kick failed (exit 255)", detail)
+
+
 class StuckAlarmTests(Base):
     """m5 sat HALTED 169.9 h and m5s PAUSED 159.4 h in December 2026 with no
     page. A host halted, paused or behind main for 6 h pages the lead, then

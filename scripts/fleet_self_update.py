@@ -4405,6 +4405,40 @@ def checked_in_profile(cfg: Config) -> Path:
     raise Refused(f"no checked-in profile named {name!r} at the target commit")
 
 
+def undeclared_lane_removal_refusal(cfg: Config, target_profile: Path) -> str | None:
+    """Why the target profile may not replace the installed one, or None.
+
+    Refused before the drain: a profile that drops an installed lane without
+    declaring it (`host.removed_lanes`) leaves `pool on` short of a lane and
+    rolls the update back after the host was drained. A profile either side
+    cannot parse is not judged here; validation reports it. The installed
+    profile is the baseline of the comparison, so one that cannot be read or
+    validated is refused: proceeding would skip the check.
+    """
+    if tomllib is None:
+        return None
+    # macos_fleet_lanes needs tomllib at import time, so it loads only once
+    # this interpreter is known to have it.
+    import macos_fleet_lanes
+    try:
+        installed = macos_fleet_lanes.load(cfg.installed_profile)
+    except Exception as exc:  # noqa: BLE001 - any load failure leaves nothing to compare against
+        return (f"cannot compare lanes: the installed profile {cfg.installed_profile} "
+                f"failed to load ({type(exc).__name__}: {exc}). Refused before drain, "
+                "nothing stopped")
+    try:
+        target = macos_fleet_lanes.load(target_profile)
+    except Exception as exc:  # noqa: BLE001 - an unreadable target is validation's to report
+        print(f"self-update: lane-removal check skipped: {type(exc).__name__}: {exc}")
+        return None
+    dropped = macos_fleet_lanes.undeclared_lane_removals(installed, target)
+    if not dropped:
+        return None
+    return (f"the target profile drops installed lane(s) {', '.join(dropped)} without declaring "
+            "them; add them to `removed_lanes` in its [host] table if that is intended, "
+            "or restore them. Refused before drain, nothing stopped")
+
+
 def relay_enabled(cfg: Config) -> bool:
     try:
         return bool((_toml(cfg.network_profile).get("http_connect_relay") or {}).get("enabled"))
@@ -5078,6 +5112,9 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         _checkout(cfg, sys_, target)
         receipt.step("checkout", f"{cfg.checkout} detached at {target}")
         profile = checked_in_profile(cfg)
+        removed = undeclared_lane_removal_refusal(cfg, profile)
+        if removed:
+            raise Refused(removed)
         canary_refusal = anchor_canary_reason(cfg, sys_, me, target, profile,
                                               override=anchor_override)
         if canary_refusal:

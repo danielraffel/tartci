@@ -4955,3 +4955,70 @@ class OverflowHostTests(unittest.TestCase):
             self.assertNotIn("TARTCI_HOST_OVERFLOW", env)
         with self.assertRaisesRegex(ValueError, "host.mobile must be a boolean"):
             self.profile('mobile = "yes"\n')
+
+
+class RemovedLaneTests(unittest.TestCase):
+    """A profile that drops an installed lane must say so (m5, 2026-12-06:
+    fleet-ssh e2f8adb0 dropped `pulp-release`; pool on left it out, the update
+    rolled back three times and the host halted for 6.1 days)."""
+
+    def profile(self, *, drop: str = "", declare: str = "", drop_linux: str = "") -> dict:
+        text = HOST_CONFIGS["m5"].read_text(encoding="utf-8")
+        if drop_linux:
+            head, _, rest = text.partition(f'[[linux_lane]]\nid = "{drop_linux}"\n')
+            self.assertTrue(rest, f"no linux_lane {drop_linux}")
+            tail = rest.split("[[linux_lane]]\n", 1)
+            text = head + ("[[linux_lane]]\n" + tail[1] if len(tail) == 2 else "")
+        if declare:
+            text = text.replace('[host]\nid = "m5"\n', f'[host]\nid = "m5"\nremoved_lanes = ["{declare}"]\n', 1)
+        if drop:
+            head, _, rest = text.partition(f'[[lane]]\nid = "{drop}"\n')
+            self.assertTrue(rest, f"no lane {drop}")
+            tail = rest.split("[[lane]]\n", 1)
+            text = head + ("[[lane]]\n" + tail[1] if len(tail) == 2 else "")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "m5-macos-fleet.toml"
+        path.write_text(text, encoding="utf-8")
+        return fleet.load(path)
+
+    def test_a_dropped_lane_is_reported(self) -> None:
+        installed = self.profile()
+        target = self.profile(drop="spectr-gate")
+        self.assertEqual(fleet.undeclared_lane_removals(installed, target), ["spectr-gate"])
+
+    def test_a_declared_removal_is_not(self) -> None:
+        installed = self.profile()
+        target = self.profile(drop="spectr-gate", declare="spectr-gate")
+        self.assertEqual(fleet.undeclared_lane_removals(installed, target), [])
+
+    def test_no_change_and_added_lanes_are_not_removals(self) -> None:
+        installed = self.profile()
+        self.assertEqual(fleet.undeclared_lane_removals(installed, installed), [])
+        self.assertEqual(fleet.undeclared_lane_removals(self.profile(drop="spectr-gate"), installed), [])
+
+    def test_declaring_a_lane_the_profile_still_defines_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "still defines"):
+            self.profile(declare="spectr-gate")
+
+    def test_a_dropped_enabled_linux_lane_is_reported_and_can_be_declared(self) -> None:
+        installed = self.profile()
+        self.assertIn("fleet-handbook-ci", fleet.defined_lane_ids(installed))
+        target = self.profile(drop_linux="fleet-handbook-ci")
+        self.assertEqual(fleet.undeclared_lane_removals(installed, target), ["fleet-handbook-ci"])
+        declared = self.profile(drop_linux="fleet-handbook-ci", declare="fleet-handbook-ci")
+        self.assertEqual(fleet.undeclared_lane_removals(installed, declared), [])
+
+    def test_declaring_a_linux_lane_the_profile_still_defines_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "still defines"):
+            self.profile(declare="fleet-handbook-ci")
+
+    def test_a_malformed_declaration_is_refused(self) -> None:
+        text = HOST_CONFIGS["m5"].read_text(encoding="utf-8").replace(
+            '[host]\nid = "m5"\n', '[host]\nid = "m5"\nremoved_lanes = "spectr-gate"\n', 1)
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "m5-macos-fleet.toml"
+        path.write_text(text, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "removed_lanes"):
+            fleet.load(path)
