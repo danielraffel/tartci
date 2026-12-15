@@ -16,6 +16,7 @@ import os
 import posixpath
 import plistlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -108,6 +109,7 @@ HOST_KEYS = {
     "vm_dhcp_breaker", "runner_breaker",
     "overflow", "overflow_min_queued_age_seconds", "mobile",
     "external_root", "external_only_mode",
+    "lead_relay_command",
 }
 # An overflow host (`host.overflow = true`) takes only jobs that have already
 # waited this long, unless a lane asks for longer: m1's Vellum lane's 20 min.
@@ -839,6 +841,15 @@ def load(path: Path) -> dict:
                                      or not 60 <= overflow_age <= 7200):
         fail("host.overflow_min_queued_age_seconds must be an integer from 60 through 7200, "
              "with host.overflow = true")
+    # The argv lead_relay pages through; unset (the committed default) means no relay.
+    relay_command = host.get("lead_relay_command")
+    if relay_command is not None:
+        if not isinstance(relay_command, str) or not relay_command.strip():
+            fail("host.lead_relay_command must be a non-empty string")
+        try:
+            shlex.split(relay_command)
+        except ValueError:
+            fail("host.lead_relay_command must be a shell-quoted argv")
     agent_floor_qos = host.get("agent_floor_qos")
     if agent_floor_qos is not None and agent_floor_qos not in ("utility", "background"):
         fail('host.agent_floor_qos must be "utility" or "background"')
@@ -3815,6 +3826,9 @@ def lane_plist(
     if "overflow_min_queued_age_seconds" in host:
         # The age `tartci host mode away` applies (runner default 1200).
         env["TARTCI_HOST_OVERFLOW_MIN_QUEUED_AGE_SECONDS"] = str(host["overflow_min_queued_age_seconds"])
+    if host.get("lead_relay_command"):
+        # The variable lead_relay.command() reads first.
+        env["TARTCI_LEAD_RELAY_COMMAND"] = host["lead_relay_command"]
     if lane.get("runtime_measure"):
         env["TARTCI_RUNTIME_MEASURE"] = "1"
         env["TARTCI_RUNTIME_STORE"] = f"{host['home']}/.tartci/runtime"

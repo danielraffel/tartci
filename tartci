@@ -20,6 +20,7 @@
 #   tartci run-in-vm --src DIR --owner NAME [--timeout S] [--patch-out F] -- CMD...
 #                                        # run CMD in a disposable credential-free VM (one per host)
 #   tartci run --anywhere -- CMD...      # place an agent build by lease headroom
+#   tartci place --class CLASS --config FILE -- CMD...  # ordered fleet placement
 #   tartci image-prune [--apply] [--json] # plan (default) or remove unreferenced Tart images
 #   tartci bench-prune [--apply] [--json] # plan (default) or remove expired marked bench clones
 #   tartci retention [--apply] [--json]   # plan (default) or prune old per-boot state + generations
@@ -1870,6 +1871,7 @@ case "${1:-help}" in
   scratch-vm) shift; tartci_verified_python_run "$HERE/scripts/scratch_vm.py" "$@" ;;
   run-in-vm) shift; tartci_verified_python_run "$HERE/scripts/run_in_vm.py" "$@" ;;
   run)       shift; tartci_verified_python_run "$HERE/scripts/anywhere.py" "$@" ;;
+  place)     shift; tartci_toml_exec "$HERE/scripts/place.py" "$@" ;;
   disk)    shift; cmd_disk "$@" ;;
   job-claim) shift; tartci_toml_exec_or_python3 "$HERE/scripts/job_claim.py" "$@" ;;
   image-prune) shift; tartci_toml_exec "$HERE/scripts/tart_image_prune.py" "$@" ;;

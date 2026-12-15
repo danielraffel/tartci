@@ -3328,7 +3328,10 @@ fleet`), and check GitHub's job history against it with
   `self_update_deferred_hours` in the status summary. Past 24 h, status and
   the doctor show `self-update: DEFERRED ... past the 24 h alarm`, and the
   lead is paged once a day while it lasts (`lead_relay`,
-  `self-update-deferred-lead-relay.json`). The issue alone was not enough:
+  `self-update-deferred-lead-relay.json`; the relay command is
+  `TARTCI_LEAD_RELAY_COMMAND`, else `[host] lead_relay_command` in the fleet
+  profile, which the installers render into the self-update and fleet-macos
+  plists; no committed profile sets it, so paging is off until a host does). The issue alone was not enough:
   m5studio's and m5's opened on 2026-12-07 and still read 2.8 h six days
   later. Status and the doctor also name a cause that keeps coming back:
   `self-update: RECURRING REFUSAL N of the last M attempts` when one refusal

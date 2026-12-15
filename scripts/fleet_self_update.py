@@ -4353,7 +4353,8 @@ def scheduled_pause(state_dir: Path, now: float | None = None) -> str | None:
     now = time.time() if now is None else now
     paused_at = value.get("paused_at") or value.get("at")
     if now >= _pause_expiry(value):
-        return (f"self-update EXPIRED-PAUSE (since {paused_at}, reason: {value['reason']})")
+        return (f"self-update expired pause (not blocking): paused {paused_at}, "
+                f"reason: {value['reason']}; updates are not held by it")
     expiry = _pause_expiry(value)
     expires = _iso(expiry) if expiry != float("inf") else "unknown"
     return (f"self-update PAUSED by operator at {paused_at}: {value['reason']} "
@@ -4827,6 +4828,8 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
     # The last measured skew, for the behind-main alert on the paths that
     # return before measuring it (blocked, interrupted, checkout refused).
     last_skew = _read_json(cfg.state_dir / "skew.json") or {}
+    if apply and scheduled:
+        stuck_alarm(cfg, now)
 
     def early_alert() -> None:
         if not apply or not scheduled:
@@ -7656,6 +7659,108 @@ def deferred_alarm_line(state_dir: Path, now: float | None = None) -> str | None
         return None
     return (f"self-update: DEFERRED {hours:.1f} h behind main, past the "
             f"{DEFERRED_ALARM_HOURS:g} h alarm")
+
+
+
+# A host whose self-update is halted, paused or behind main for this long pages
+# the lead, then once a day while it lasts (lead_relay's own daily fuse). m5
+# sat halted 169.9 h and m5s paused 159.4 h in December 2026 with only
+# hundreds of refusals in the log.
+STUCK_ALARM_SECONDS = 6 * 3600
+STUCK_KINDS = ("halted", "paused", "behind")
+# A saved skew older than this was not measured by the run that is asking.
+STUCK_SKEW_MAX_AGE_SECONDS = 3 * SKEW_REFRESH_S
+STUCK_COMMANDS = {
+    "halted": "tartci fleet-macos self-update --clear-halt",
+    "paused": "tartci fleet-macos self-update --resume",
+    "behind": "tartci fleet-macos self-update --plan",
+}
+RELAY_UNSET = ("self-update: STUCK ALARM NOT DELIVERED: TARTCI_LEAD_RELAY_COMMAND is not set "
+               "in this environment, so nobody was paged")
+
+
+def _stuck_state(state_dir: Path, kind: str) -> Path:
+    return state_dir / f"self-update-stuck-{kind}-lead-relay.json"
+
+
+def _trusted_skew(cfg: Config, skew: dict, now: float) -> dict:
+    """The saved skew when it is recent and was measured against the commit
+    this host runs now, else {}. An old behind reading must not page a host
+    that has since caught up, or whose post-apply skew write failed."""
+    measured = _ts(skew.get("measured_at"))
+    if not measured or not 0 <= now - measured <= STUCK_SKEW_MAX_AGE_SECONDS:
+        return {}
+    try:
+        running = installed_commit(cfg)[0]
+    except Exception:  # noqa: BLE001 - without proof of provenance, do not page
+        return {}
+    return skew if skew.get("installed") and skew["installed"] == running else {}
+
+
+def stuck_condition(cfg: Config, now: float) -> tuple[str, float, str] | None:
+    """(kind, since epoch, reason) for what holds this host's self-update, or None.
+
+    One condition at a time, the most direct cause first: a halt, then a
+    pause, then plain lag behind main (the last refusal is its reason).
+    """
+    state_dir = cfg.state_dir
+    halted = halt_reason(state_dir)
+    if halted:
+        cleared = _ts((_read_json(state_dir / "halt-cleared.json") or {}).get("at"))
+        failed = [_ts(v.get("started_at")) for _, v in _attempts(state_dir)
+                  if v.get("mode") == "apply" and v.get("status") in TERMINAL_STATUSES
+                  and v.get("status") != "succeeded" and _ts(v.get("started_at")) >= cleared]
+        return "halted", max(failed) if failed else now, halted
+    value = _pause_value(state_dir)
+    if value is not None and now < _pause_expiry(value):
+        since = _ts(value.get("paused_at") or value.get("at")) or now
+        return "paused", since, f"paused by operator: {value['reason']}"[:400]
+    skew = _trusted_skew(cfg, _read_json(state_dir / "skew.json") or {}, now)
+    behind = behind_main_seconds(skew, cfg.soak_seconds, now)
+    if behind is None:
+        behind = behind_main_seconds(
+            _trusted_skew(cfg, _read_json(state_dir / BEHIND_SKEW_NAME) or {}, now),
+            cfg.soak_seconds, now)
+    if behind is not None and behind > 0:
+        refusals = [v for _, v in _attempts(state_dir)
+                    if v.get("mode") == "apply" and v.get("status") != "succeeded"]
+        why = (str(refusals[-1].get("error") or refusals[-1].get("status") or "no attempt recorded")
+               if refusals else "no attempt recorded")
+        return "behind", now - behind, f"behind main; last attempt: {why}"[:400]
+    return None
+
+
+def stuck_alarm(cfg: Config, now: float, *, send=None) -> dict:
+    """Page the lead once a host has been stuck STUCK_ALARM_SECONDS, then daily.
+
+    Returns {"kind", "hours", "page"} for the open alarm, or {} when nothing is
+    stuck. A cleared condition tells the lead it cleared. Best effort: never
+    raises, and says so on stdout when no relay is configured.
+    """
+    try:
+        import lead_relay
+        host = self_host_id(cfg)
+        found = stuck_condition(cfg, now)
+        active = found[0] if found and now - found[1] >= STUCK_ALARM_SECONDS else None
+        for kind in STUCK_KINDS:
+            if kind != active:
+                lead_relay.clear(_stuck_state(cfg.state_dir, kind), host,
+                                 f"self_update_stuck_{kind}",
+                                 f"{host}: self-update is no longer {kind}.", send=send)
+        if active is None:
+            return {}
+        kind, since, reason = found
+        hours = (now - since) / 3600
+        text = (f"{host}: self-update {kind.upper()} for {hours:.1f} h (since {_iso(since)}). "
+                f"Reason: {reason}. Run on {host}: {STUCK_COMMANDS[kind]}")
+        page = lead_relay.page(_stuck_state(cfg.state_dir, kind), host,
+                               f"self_update_stuck_{kind}", text, now=now, send=send)
+        if page.get("skipped") == "disabled":
+            print(RELAY_UNSET, flush=True)
+        return {"kind": kind, "hours": round(hours, 1), "page": page, "text": text}
+    except Exception as exc:  # noqa: BLE001 - an alarm never fails the update
+        print(f"self-update: stuck alarm failed: {type(exc).__name__}: {exc}", flush=True)
+        return {}
 
 
 def signing_blocked(state_dir: Path) -> str | None:

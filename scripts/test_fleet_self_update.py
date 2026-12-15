@@ -786,7 +786,20 @@ class Base(unittest.TestCase):
         su._write_json(self.cfg.state_dir / "scheduled-pause.json",
                        {"paused_at": su._iso(paused), "reason": "old rollout"})
         self.assertIsNone(su.active_pause(self.cfg.state_dir, self.sys.now()))
-        self.assertIn("EXPIRED-PAUSE (since", su.scheduled_pause(self.cfg.state_dir, self.sys.now()))
+        line = su.scheduled_pause(self.cfg.state_dir, self.sys.now())
+        self.assertIn("expired pause (not blocking)", line)
+        self.assertIn("old rollout", line)
+        self.assertNotIn("EXPIRED-PAUSE", line)
+        # `pool status` prints status_lines; the wording must survive there.
+        rendered = "\n".join(su.status_lines(self.cfg.state_dir, self.sys))
+        self.assertIn("expired pause (not blocking)", rendered)
+        self.assertNotIn("EXPIRED-PAUSE", rendered)
+        # A live pause keeps its blocking wording.
+        su._write_json(self.cfg.state_dir / "scheduled-pause.json",
+                       {"paused_at": su._iso(self.sys.now()), "reason": "fresh rollout"})
+        live = su.scheduled_pause(self.cfg.state_dir, self.sys.now())
+        self.assertIn("PAUSED by operator", live)
+        self.assertNotIn("not blocking", live)
 
 
 class SkewTests(Base):
@@ -4222,6 +4235,32 @@ class AgentTemplateTests(unittest.TestCase):
         self.assertEqual(value["ProgramArguments"][-4:],
                          ["fleet-macos", "self-update", "--apply", "--scheduled"])
 
+    def test_installer_renders_the_relay_command_from_env_then_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profile = Path(td) / "profile.toml"
+            profile.write_text('[host]\nid = "x"\nlead_relay_command = "profile-relay"\n', encoding="utf-8")
+            base = {k: v for k, v in os.environ.items() if k != "TARTCI_LEAD_RELAY_COMMAND"}
+            base.update({"TARTCI_AGENTS_DIR": str(Path(td) / "agents"),
+                         "TARTCI_SELF_UPDATE_SKIP_PEERS": "1",
+                         "TARTCI_FLEET_PROFILE": str(profile)})
+            script = ROOT / "scripts/install_self_update_agent.sh"
+            # --plan prints nothing about the environment, so render through the
+            # same argv the installer builds by stubbing the renderer's output sink.
+            def rendered(env: dict) -> dict:
+                out = Path(td) / "out.plist"
+                shim = Path(td) / "bin"
+                shim.mkdir(exist_ok=True)
+                (shim / "plutil").write_text("#!/bin/sh\ncp \"$2\" " + str(out) + "\n")
+                (shim / "plutil").chmod(0o755)
+                subprocess.run(["bash", str(script)], env={**env, "PATH": f"{shim}:{env['PATH']}"},
+                               text=True, capture_output=True, check=True)
+                return plistlib.loads(out.read_bytes())["EnvironmentVariables"]
+            self.assertEqual(rendered(base)["TARTCI_LEAD_RELAY_COMMAND"], "profile-relay")
+            self.assertEqual(rendered({**base, "TARTCI_LEAD_RELAY_COMMAND": "env-relay"})
+                             ["TARTCI_LEAD_RELAY_COMMAND"], "env-relay")
+            profile.write_text('[host]\nid = "x"\n', encoding="utf-8")
+            self.assertNotIn("TARTCI_LEAD_RELAY_COMMAND", rendered(base))
+
     def test_private_source_environment_can_be_rendered_into_agent(self) -> None:
         rendered = subprocess.run(
             [sys.executable, str(ROOT / "scripts/render_launchd_template.py"),
@@ -6106,6 +6145,180 @@ class PeerSshDestinationTests(Base):
         self.assertEqual((covered, missing), ({"mac": ["studio"]}, []))
         argv = self.ssh_calls()[0]
         self.assertEqual(argv[argv.index("--") + 1], "m3")
+
+
+class StuckAlarmTests(Base):
+    """m5 sat HALTED 169.9 h and m5s PAUSED 159.4 h in December 2026 with no
+    page. A host halted, paused or behind main for 6 h pages the lead, then
+    once a day."""
+
+    HOURS = 3600
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sent: list[str] = []
+        self.rc = 0
+        patcher = mock.patch.dict(os.environ, {"TARTCI_LEAD_RELAY_COMMAND": "notify-lead"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+
+    def send(self, argv, text):
+        self.sent.append(text)
+        return self.rc, "ok"
+
+    def alarm(self, now: float) -> dict:
+        return su.stuck_alarm(self.cfg, now, send=self.send)
+
+    def halt(self, hours_ago: float) -> None:
+        for i in range(su.MAX_CONSECUTIVE_FAILURES):
+            at = NOW - hours_ago * self.HOURS + i * 60
+            su._write_json(self.cfg.state_dir / "attempts" / f"2027{i:04d}.json",
+                           {"mode": "apply", "status": "rolled_back", "target": "t" * 40,
+                            "started_at": su._iso(at)})
+
+    def pause(self, hours_ago: float, reason: str = "cutover build") -> None:
+        at = su._iso(NOW - hours_ago * self.HOURS)
+        su._write_json(self.cfg.state_dir / "scheduled-pause.json",
+                       {"at": at, "paused_at": at, "reason": reason,
+                        "expires_at": su._iso(NOW + 400 * self.HOURS)})
+
+    def behind(self, hours: float, error: str = "this host is the last server of x", *,
+               measured_ago: float = 60, installed: str | None = None) -> None:
+        su._write_json(self.cfg.state_dir / "skew.json",
+                       {"state": "behind", "behind": 3,
+                        "installed": installed or su.installed_commit(self.cfg)[0],
+                        "measured_at": su._iso(NOW - measured_ago),
+                        "oldest_undeployed": su._iso(NOW - hours * self.HOURS - self.cfg.soak_seconds)})
+        su._write_json(self.cfg.state_dir / "attempts" / "20270099.json",
+                       {"mode": "apply", "status": "refused", "error": error,
+                        "started_at": su._iso(NOW - 600)})
+
+    def test_a_halt_pages_after_six_hours_with_the_reason_and_the_clearing_command(self) -> None:
+        self.halt(7)
+        result = self.alarm(NOW)
+        self.assertEqual(result["kind"], "halted")
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("HALTED for 7.", self.sent[0])
+        self.assertIn("consecutive failed attempts", self.sent[0])
+        self.assertIn("tartci fleet-macos self-update --clear-halt", self.sent[0])
+
+    def test_a_halt_under_six_hours_does_not_page(self) -> None:
+        self.halt(5.9)
+        self.assertEqual(self.alarm(NOW), {})
+        self.assertEqual(self.sent, [])
+
+    def test_a_pause_pages_with_its_reason_and_the_resume_command(self) -> None:
+        self.pause(159.4, "cutover side-A build leased")
+        self.alarm(NOW)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("PAUSED for 159.4 h", self.sent[0])
+        self.assertIn("cutover side-A build leased", self.sent[0])
+        self.assertIn("tartci fleet-macos self-update --resume", self.sent[0])
+
+    def test_a_pause_under_six_hours_does_not_page(self) -> None:
+        self.pause(2)
+        self.alarm(NOW)
+        self.assertEqual(self.sent, [])
+
+    def test_behind_main_pages_with_the_last_refusal_and_the_plan_command(self) -> None:
+        self.behind(22, "this host is the last server of pulp-build-merge-group")
+        result = self.alarm(NOW)
+        self.assertEqual(result["kind"], "behind")
+        self.assertIn("BEHIND for 22.0 h", self.sent[0])
+        self.assertIn("last server of pulp-build-merge-group", self.sent[0])
+        self.assertIn("tartci fleet-macos self-update --plan", self.sent[0])
+
+    def test_behind_under_six_hours_does_not_page(self) -> None:
+        self.behind(5)
+        self.alarm(NOW)
+        self.assertEqual(self.sent, [])
+
+    def test_a_stale_measured_at_does_not_page_behind(self) -> None:
+        self.behind(22, measured_ago=3 * 3600 + 60)
+        self.assertEqual(self.alarm(NOW), {})
+        self.assertEqual(self.sent, [])
+
+    def test_a_missing_measured_at_does_not_page_behind(self) -> None:
+        self.behind(22)
+        path = self.cfg.state_dir / "skew.json"
+        value = json.loads(path.read_text())
+        del value["measured_at"]
+        su._write_json(path, value)
+        self.assertEqual(self.alarm(NOW), {})
+
+    def test_a_mismatched_installed_commit_does_not_page_behind(self) -> None:
+        self.behind(22, installed="9" * 40)
+        self.assertEqual(self.alarm(NOW), {})
+        self.assertEqual(self.sent, [])
+
+    def test_a_mismatched_behind_skew_fallback_does_not_page(self) -> None:
+        self.behind(22, installed="9" * 40)
+        skew = self.cfg.state_dir / "skew.json"
+        (self.cfg.state_dir / su.BEHIND_SKEW_NAME).write_text(skew.read_text())
+        skew.write_text(json.dumps({"state": "unknown", "measured_at": su._iso(NOW)}))
+        self.assertEqual(self.alarm(NOW), {})
+
+    def test_a_fresh_matching_behind_skew_still_pages_after_six_hours(self) -> None:
+        self.behind(7, measured_ago=3600)
+        self.assertEqual(self.alarm(NOW)["kind"], "behind")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_current_host_never_pages(self) -> None:
+        su._write_json(self.cfg.state_dir / "skew.json", {"state": "current"})
+        self.assertEqual(self.alarm(NOW), {})
+        self.assertEqual(self.sent, [])
+
+    def test_the_cause_is_paged_once_not_its_consequence(self) -> None:
+        self.halt(8)
+        self.behind(30)
+        self.alarm(NOW)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("HALTED", self.sent[0])
+
+    def test_then_once_a_day_while_it_lasts(self) -> None:
+        self.pause(7)
+        self.alarm(NOW)
+        self.alarm(NOW + 23 * self.HOURS)
+        self.assertEqual(len(self.sent), 1)
+        self.alarm(NOW + 25 * self.HOURS)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_a_cleared_condition_tells_the_lead_once(self) -> None:
+        self.pause(7)
+        self.alarm(NOW)
+        (self.cfg.state_dir / "scheduled-pause.json").unlink()
+        self.assertEqual(self.alarm(NOW + 60), {})
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("no longer paused", self.sent[1])
+        self.alarm(NOW + 120)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_an_unset_relay_says_nobody_was_paged(self) -> None:
+        self.pause(7)
+        with mock.patch.dict(os.environ, {"TARTCI_LEAD_RELAY_COMMAND": ""}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            su.stuck_alarm(self.cfg, NOW)
+        self.assertIn("nobody was paged", out.getvalue())
+
+    def test_a_failing_page_never_raises(self) -> None:
+        self.pause(7)
+        self.rc = 1
+        self.assertEqual(self.alarm(NOW)["kind"], "paused")
+
+    def test_a_scheduled_apply_runs_the_alarm_even_when_the_host_is_halted(self) -> None:
+        self.halt(7)
+        with mock.patch.object(su, "stuck_alarm") as alarm:
+            self.assertEqual(su.plan_or_apply(self.cfg, self.sys, apply=True,
+                                              target_ref="origin/main", scheduled=True),
+                             su.EXIT_REFUSED)
+        alarm.assert_called_once()
+
+    def test_an_operator_run_does_not_page(self) -> None:
+        self.halt(7)
+        with mock.patch.object(su, "stuck_alarm") as alarm:
+            su.plan_or_apply(self.cfg, self.sys, apply=True, target_ref="origin/main")
+        alarm.assert_not_called()
 
 
 class FloorReadAgainTests(Base):

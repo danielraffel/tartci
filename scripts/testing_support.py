@@ -35,6 +35,10 @@ def skip_module_without_tomllib() -> None:
         raise unittest.SkipTest(REASON)
 
 
+# lead_relay falls back to the installed fleet profile when this is unset; an
+# empty value keeps every test off a real relay on a host whose profile sets one.
+os.environ.setdefault("TARTCI_LEAD_RELAY_COMMAND", "")
+
 # disk_available caches its macOS reading in a state file: keep tests off the
 # real ~/.tartci state. (TARTCI_DISK_PURGEABLE=0 turns the reading off for a
 # test that wants raw numbers only.)
