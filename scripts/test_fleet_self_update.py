@@ -4235,6 +4235,32 @@ class AgentTemplateTests(unittest.TestCase):
         self.assertEqual(value["ProgramArguments"][-4:],
                          ["fleet-macos", "self-update", "--apply", "--scheduled"])
 
+    def test_installer_renders_the_relay_command_from_env_then_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            profile = Path(td) / "profile.toml"
+            profile.write_text('[host]\nid = "x"\nlead_relay_command = "profile-relay"\n', encoding="utf-8")
+            base = {k: v for k, v in os.environ.items() if k != "TARTCI_LEAD_RELAY_COMMAND"}
+            base.update({"TARTCI_AGENTS_DIR": str(Path(td) / "agents"),
+                         "TARTCI_SELF_UPDATE_SKIP_PEERS": "1",
+                         "TARTCI_FLEET_PROFILE": str(profile)})
+            script = ROOT / "scripts/install_self_update_agent.sh"
+            # --plan prints nothing about the environment, so render through the
+            # same argv the installer builds by stubbing the renderer's output sink.
+            def rendered(env: dict) -> dict:
+                out = Path(td) / "out.plist"
+                shim = Path(td) / "bin"
+                shim.mkdir(exist_ok=True)
+                (shim / "plutil").write_text("#!/bin/sh\ncp \"$2\" " + str(out) + "\n")
+                (shim / "plutil").chmod(0o755)
+                subprocess.run(["bash", str(script)], env={**env, "PATH": f"{shim}:{env['PATH']}"},
+                               text=True, capture_output=True, check=True)
+                return plistlib.loads(out.read_bytes())["EnvironmentVariables"]
+            self.assertEqual(rendered(base)["TARTCI_LEAD_RELAY_COMMAND"], "profile-relay")
+            self.assertEqual(rendered({**base, "TARTCI_LEAD_RELAY_COMMAND": "env-relay"})
+                             ["TARTCI_LEAD_RELAY_COMMAND"], "env-relay")
+            profile.write_text('[host]\nid = "x"\n', encoding="utf-8")
+            self.assertNotIn("TARTCI_LEAD_RELAY_COMMAND", rendered(base))
+
     def test_private_source_environment_can_be_rendered_into_agent(self) -> None:
         rendered = subprocess.run(
             [sys.executable, str(ROOT / "scripts/render_launchd_template.py"),

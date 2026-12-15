@@ -4935,6 +4935,20 @@ class OverflowHostTests(unittest.TestCase):
         envs = self.envs(self.profile("runner_breaker = false\n"))
         self.assertEqual({env.get("TARTCI_RUNNER_BREAKER") for env in envs.values()}, {"0"})
 
+    def test_lead_relay_command_renders_into_every_lane_plist_when_set(self) -> None:
+        for name, env in self.envs(fleet.load(HOST_CONFIGS["m5"])).items():
+            with self.subTest(plist=name):
+                self.assertNotIn("TARTCI_LEAD_RELAY_COMMAND", env, "unset by default")
+        envs = self.envs(self.profile('lead_relay_command = "lead-relay --to lead"\n'))
+        self.assertTrue(envs)
+        for name, env in envs.items():
+            with self.subTest(plist=name):
+                self.assertEqual(env["TARTCI_LEAD_RELAY_COMMAND"], "lead-relay --to lead")
+        with self.assertRaisesRegex(ValueError, "host.lead_relay_command"):
+            self.profile('lead_relay_command = ""\n')
+        with self.assertRaisesRegex(ValueError, "host.lead_relay_command"):
+            self.profile("lead_relay_command = 3\n")
+
     def test_mobile_is_a_boolean_that_renders_nothing(self) -> None:
         envs = self.envs(self.profile("mobile = true\n"))
         for env in envs.values():
