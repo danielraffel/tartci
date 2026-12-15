@@ -786,7 +786,20 @@ class Base(unittest.TestCase):
         su._write_json(self.cfg.state_dir / "scheduled-pause.json",
                        {"paused_at": su._iso(paused), "reason": "old rollout"})
         self.assertIsNone(su.active_pause(self.cfg.state_dir, self.sys.now()))
-        self.assertIn("EXPIRED-PAUSE (since", su.scheduled_pause(self.cfg.state_dir, self.sys.now()))
+        line = su.scheduled_pause(self.cfg.state_dir, self.sys.now())
+        self.assertIn("expired pause (not blocking)", line)
+        self.assertIn("old rollout", line)
+        self.assertNotIn("EXPIRED-PAUSE", line)
+        # `pool status` prints status_lines; the wording must survive there.
+        rendered = "\n".join(su.status_lines(self.cfg.state_dir, self.sys))
+        self.assertIn("expired pause (not blocking)", rendered)
+        self.assertNotIn("EXPIRED-PAUSE", rendered)
+        # A live pause keeps its blocking wording.
+        su._write_json(self.cfg.state_dir / "scheduled-pause.json",
+                       {"paused_at": su._iso(self.sys.now()), "reason": "fresh rollout"})
+        live = su.scheduled_pause(self.cfg.state_dir, self.sys.now())
+        self.assertIn("PAUSED by operator", live)
+        self.assertNotIn("not blocking", live)
 
 
 class SkewTests(Base):
