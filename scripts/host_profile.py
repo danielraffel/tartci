@@ -599,6 +599,21 @@ def external_root_setting(fleet_profile: str | None = None) -> str | None:
     return value if value and value.startswith("/") else None
 
 
+def lead_relay_command_setting(fleet_profile: str | None = None) -> str | None:
+    """`[host] lead_relay_command` of the installed fleet profile, or None when unset.
+
+    Unreadable or malformed means None (no relay): this runs inside alarm paths
+    that must never fail on a missing optional knob.
+    """
+    try:
+        value = _parse_host_str(
+            fleet_profile_path(fleet_profile).read_text(encoding="utf-8"), "lead_relay_command"
+        )
+    except Exception:  # noqa: BLE001 - optional knob; absent means no relay
+        return None
+    return value.strip() if value and value.strip() else None
+
+
 def external_only_mode_setting(fleet_profile: str | None = None) -> str:
     """The external-only mode. Always "report" until refuse mode is reachable from
     config: a profile value of "refuse" is rejected by the validator and ignored here."""

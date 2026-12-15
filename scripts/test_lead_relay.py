@@ -161,5 +161,49 @@ class LeadRelayTests(unittest.TestCase):
         self.assertFalse(receipt.exists())
 
 
+class CommandResolutionTests(unittest.TestCase):
+    """The env var wins; the installed profile's [host] lead_relay_command is the fallback."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.profile = Path(self.tmp.name) / "profile.toml"
+
+    def resolve(self, profile_text: str | None, env: dict | None = None):
+        if profile_text is not None:
+            self.profile.write_text(profile_text, encoding="utf-8")
+        merged = {"TARTCI_FLEET_PROFILE": str(self.profile)}
+        merged.update(env or {})
+        with mock.patch.dict(os.environ, merged):
+            if "TARTCI_LEAD_RELAY_COMMAND" not in merged:
+                os.environ.pop("TARTCI_LEAD_RELAY_COMMAND", None)
+            return lead_relay.command()
+
+    def test_env_wins_over_the_profile(self) -> None:
+        got = self.resolve('[host]\nid = "x"\nlead_relay_command = "profile-relay --a"\n',
+                           {"TARTCI_LEAD_RELAY_COMMAND": "env-relay --b"})
+        self.assertEqual(got, ["env-relay", "--b"])
+
+    def test_profile_is_the_fallback_when_env_is_unset(self) -> None:
+        got = self.resolve('[host]\nid = "x"\nlead_relay_command = "profile-relay --a \'two words\'"\n')
+        self.assertEqual(got, ["profile-relay", "--a", "two words"])
+
+    def test_an_empty_env_value_turns_the_relay_off_despite_the_profile(self) -> None:
+        got = self.resolve('[host]\nid = "x"\nlead_relay_command = "profile-relay"\n',
+                           {"TARTCI_LEAD_RELAY_COMMAND": ""})
+        self.assertIsNone(got)
+
+    def test_unset_everywhere_means_no_relay(self) -> None:
+        self.assertIsNone(self.resolve('[host]\nid = "x"\n'))
+        self.assertIsNone(self.resolve(None))  # profile file from the previous call still has no key
+        self.profile.unlink()
+        self.assertIsNone(self.resolve(None))  # no profile file at all
+
+    def test_no_committed_profile_sets_the_key(self) -> None:
+        for path in sorted((Path(__file__).resolve().parent.parent / "profiles").glob("*.toml")):
+            with self.subTest(profile=path.name):
+                self.assertNotIn("lead_relay_command", path.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,5 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>danielraffel/fleet-handbook:renovate-preset"],
+  "enabledManagers": ["github-actions", "mise", "pip_requirements", "npm", "cargo"]
+}

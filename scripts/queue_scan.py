@@ -1237,14 +1237,23 @@ def lane_scan_argvs(env: dict[str, str]) -> list[list[str]]:
                       "--lane-id", lane_id, *common, "--match-labels", "1"])
     yield_workflow = env.get("TARTCI_YIELD_TO_WORKFLOW_NAME") or ""
     if yield_workflow:
-        argvs.append(["--repo", env.get("TARTCI_YIELD_TO_REPO") or repo,
-                      "--workflow", yield_workflow,
-                      "--labels", env.get("TARTCI_YIELD_TO_LABELS") or "",
-                      "--job-statuses", "queued,in_progress", "--provider", "tart-macos-priority",
-                      "--exclude-assigned", "1", "--lane-id", f"{lane_id}-priority",
-                      "--state-file", f"{state_dir}/priority-queue-scan.json",
-                      "--shared-cache-file", cache, "--max-age-seconds", "0",
-                      "--match-labels", "1"])
+        yield_labels = env.get("TARTCI_YIELD_TO_LABELS") or ""
+        # A merge-group selection scans the narrower merge_group_labels set
+        # under its own lane id and state file (runner.sh priority_demand).
+        variants = [(yield_labels, "")]
+        mg_labels = env.get("TARTCI_YIELD_TO_LABELS_MERGE_GROUP") or ""
+        if mg_labels and mg_labels != yield_labels:
+            variants.append((mg_labels, "-merge-group"))
+        for scan_labels, suffix in variants:
+            argvs.append(["--repo", env.get("TARTCI_YIELD_TO_REPO") or repo,
+                          "--workflow", yield_workflow,
+                          "--labels", scan_labels,
+                          "--job-statuses", "queued,in_progress",
+                          "--provider", "tart-macos-priority",
+                          "--exclude-assigned", "1", "--lane-id", f"{lane_id}-priority{suffix}",
+                          "--state-file", f"{state_dir}/priority-queue-scan{suffix}.json",
+                          "--shared-cache-file", cache, "--max-age-seconds", "0",
+                          "--match-labels", "1"])
     return argvs
 
 

@@ -163,6 +163,25 @@ class RunnerParityTests(unittest.TestCase):
     def test_one_workflow_name_matches_runner_sh(self) -> None:
         self.assertParity({**self.env, "TARTCI_RUNNER_WORKFLOW_NAME": "Build and Test"})
 
+    def test_merge_group_priority_scan_matches_runner_sh(self) -> None:
+        # A merge-group selection scans merge_group_labels under its own id.
+        env = {**self.env, "TARTCI_RUNNER_WORKFLOW_NAME": "Build and Test",
+               "TARTCI_YIELD_TO_LABELS": "self-hosted,macOS,ARM64,pulp-build-vm,pulp-build-pr-head",
+               "TARTCI_YIELD_TO_LABELS_MERGE_GROUP": "self-hosted,macOS,ARM64,pulp-build-vm"}
+        expected = queue_scan.lane_scan_argvs(env)
+        self.assertEqual(len(expected), 3)
+        self.record.unlink(missing_ok=True)
+        selected = env["TARTCI_RUNNER_LABELS"] + ",vellum-build-macos-merge-group"
+        result = subprocess.run(["bash", str(RUNNER), "--print-priority-demand",
+                                 "--labels", selected],
+                                env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runner = [json.loads(line) for line in self.record.read_text().splitlines()]
+        self.assertEqual(runner, expected[2:])
+        self.assertIn("studio-vellum-gate-priority-merge-group", runner[0])
+        # Control: a PR selection still scans the full set.
+        self.assertEqual(self.runner_argvs(env, "--print-priority-demand"), expected[1:2])
+
     def test_control_a_drifted_argument_is_caught(self) -> None:
         # The instrument can fail: one changed value is a mismatch.
         env = {**self.env, "TARTCI_RUNNER_WORKFLOW_NAME": "Build and Test"}

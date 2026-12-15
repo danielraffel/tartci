@@ -16,6 +16,7 @@ import os
 import posixpath
 import plistlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -108,6 +109,7 @@ HOST_KEYS = {
     "vm_dhcp_breaker", "runner_breaker",
     "overflow", "overflow_min_queued_age_seconds", "mobile",
     "external_root", "external_only_mode",
+    "lead_relay_command",
 }
 # An overflow host (`host.overflow = true`) takes only jobs that have already
 # waited this long, unless a lane asks for longer: m1's Vellum lane's 20 min.
@@ -839,6 +841,15 @@ def load(path: Path) -> dict:
                                      or not 60 <= overflow_age <= 7200):
         fail("host.overflow_min_queued_age_seconds must be an integer from 60 through 7200, "
              "with host.overflow = true")
+    # The argv lead_relay pages through; unset (the committed default) means no relay.
+    relay_command = host.get("lead_relay_command")
+    if relay_command is not None:
+        if not isinstance(relay_command, str) or not relay_command.strip():
+            fail("host.lead_relay_command must be a non-empty string")
+        try:
+            shlex.split(relay_command)
+        except ValueError:
+            fail("host.lead_relay_command must be a shell-quoted argv")
     agent_floor_qos = host.get("agent_floor_qos")
     if agent_floor_qos is not None and agent_floor_qos not in ("utility", "background"):
         fail('host.agent_floor_qos must be "utility" or "background"')
@@ -1401,7 +1412,9 @@ def load(path: Path) -> dict:
         second_yield = lane.get("last_slot_yield")
         if second_yield is not None:
             if (not isinstance(second_yield, dict)
-                    or set(second_yield) != {"repo", "workflow", "labels"}
+                    or not {"repo", "workflow", "labels"} <= set(second_yield)
+                    or not set(second_yield) <= {"repo", "workflow", "labels",
+                                                 "merge_group_labels"}
                     or not isinstance(second_yield["repo"], str)
                     or not REPO.fullmatch(second_yield["repo"])
                     or not isinstance(second_yield["workflow"], str)
@@ -1415,6 +1428,25 @@ def load(path: Path) -> dict:
                 fail(f"lane {lane_id}: last_slot_yield must be a table of repo "
                      "(OWNER/REPO), workflow and unique labels including "
                      f"{sorted(REQUIRED_BASE_LABELS)}")
+            # merge_group_labels: what the lane yields to while its selected
+            # class is a merge group. It may only narrow the yield (a subset of
+            # labels), keeps the required base labels, and needs a merge-group
+            # tier to mean anything.
+            mg_labels = second_yield.get("merge_group_labels")
+            if mg_labels is not None and (
+                    not isinstance(mg_labels, list)
+                    or not all(isinstance(v, str) and LABEL.fullmatch(v)
+                               for v in mg_labels)
+                    or len(mg_labels) != len(set(mg_labels))
+                    or not REQUIRED_BASE_LABELS.issubset(mg_labels)
+                    or not set(mg_labels) <= set(second_yield["labels"])
+                    or not any(str(t.get("label", "")).endswith("-merge-group")
+                               for t in lane.get("tier") or []
+                               if isinstance(t, dict))):
+                fail(f"lane {lane_id}: last_slot_yield merge_group_labels must be "
+                     "unique labels, a subset of its labels including "
+                     f"{sorted(REQUIRED_BASE_LABELS)}, on a lane with a "
+                     "*-merge-group tier")
             if lane.get("supervisors", 1) != 2 or yield_workflow is not None:
                 fail(f"lane {lane_id}: last_slot_yield needs supervisors = 2 and "
                      "no yield_to_workflow")
@@ -3046,6 +3078,15 @@ import disk_available  # noqa: E402
 from disk_available import DISK_RAW_FLOOR_BYTES, important_free_bytes  # noqa: E402,F401
 
 
+# A volume over its percent limit is a readiness problem only while it also has
+# less free space than one more VM needs (the lease's own floor plus one VM's
+# growth, disk_headroom). A 4 TB store at 94% used still has hundreds of GiB
+# free: m5studio's 232 GiB free at 93.8% kept fleet_ready false on 2026-12-14
+# and made peers refuse to update as the last server.
+import disk_headroom  # noqa: E402
+DISK_PERCENT_RULE_MIN_FREE_GIB = disk_headroom.DEFAULT_FLOOR_GB + disk_headroom.DEFAULT_GROWTH_GB
+
+
 def disk_pressure(config: Path, home: Path | None = None) -> list[dict]:
     """Used % of the VM store volume (host.tart_home) and the home volume.
 
@@ -3087,7 +3128,8 @@ def disk_pressure(config: Path, home: Path | None = None) -> list[dict]:
         available, below_floor = measured["available_bytes"], measured["below_raw_floor"]
         percent = 100.0 * (usage.total - available) / usage.total if usage.total else 0.0
         limit = DISK_PROBLEM_PERCENT if role == "vm_store" else HOME_DISK_PROBLEM_PERCENT
-        state = ("problem" if percent >= limit or below_floor
+        roomy = available / 1024 ** 3 >= DISK_PERCENT_RULE_MIN_FREE_GIB
+        state = ("problem" if below_floor or (percent >= limit and not roomy)
                  else "warn" if percent >= DISK_WARN_PERCENT else "ok")
         rows.append({"role": role, "path": str(path), "state": state,
                      "used_percent": round(percent, 1),
@@ -3226,9 +3268,11 @@ def fleet_readiness(
                            f"{disk['important_free_gib']} GiB available for important usage) "
                            + (f"(raw free under {DISK_RAW_FLOOR_BYTES // 1024 ** 3} GiB)"
                               if disk.get("below_raw_floor") else
-                              f"(>= {DISK_PROBLEM_PERCENT}% stalls I/O on this volume)"
+                              f"(>= {DISK_PROBLEM_PERCENT}% stalls I/O on this volume and under "
+                              f"{DISK_PERCENT_RULE_MIN_FREE_GIB} GiB is free)"
                               if disk["role"] == "vm_store" else
-                              f"(>= {HOME_DISK_PROBLEM_PERCENT}% fails builds with ENOSPC)")),
+                              f"(>= {HOME_DISK_PROBLEM_PERCENT}% fails builds with ENOSPC and under "
+                              f"{DISK_PERCENT_RULE_MIN_FREE_GIB} GiB is free)")),
             })
     if participating != (pool_state == "on"):
         problems.append({
@@ -3782,6 +3826,9 @@ def lane_plist(
     if "overflow_min_queued_age_seconds" in host:
         # The age `tartci host mode away` applies (runner default 1200).
         env["TARTCI_HOST_OVERFLOW_MIN_QUEUED_AGE_SECONDS"] = str(host["overflow_min_queued_age_seconds"])
+    if host.get("lead_relay_command"):
+        # The variable lead_relay.command() reads first.
+        env["TARTCI_LEAD_RELAY_COMMAND"] = host["lead_relay_command"]
     if lane.get("runtime_measure"):
         env["TARTCI_RUNTIME_MEASURE"] = "1"
         env["TARTCI_RUNTIME_STORE"] = f"{host['home']}/.tartci/runtime"
@@ -4003,6 +4050,9 @@ def lane_plist(
         env["TARTCI_YIELD_TO_REPO"] = second_yield["repo"]
         env["TARTCI_YIELD_TO_WORKFLOW_NAME"] = second_yield["workflow"]
         env["TARTCI_YIELD_TO_LABELS"] = ",".join(second_yield["labels"])
+        if second_yield.get("merge_group_labels"):
+            env["TARTCI_YIELD_TO_LABELS_MERGE_GROUP"] = ",".join(
+                second_yield["merge_group_labels"])
     if lane.get("yield_max_wait_seconds"):
         env["TARTCI_YIELD_MAX_WAIT_SECONDS"] = str(lane["yield_max_wait_seconds"])
     if lane.get("claim_rank"):
