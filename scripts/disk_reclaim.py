@@ -1250,10 +1250,10 @@ def record_pass(args: argparse.Namespace, receipt: dict[str, Any],
     pulp = receipt.get("pulp_reapers")
     if isinstance(pulp, dict) and pulp.get("enabled"):
         alert_threshold = 3
-        failed = bool(pulp.get("error")) or not pulp.get("runs")
-        failed = failed or any(
-            run.get("error") or run.get("exit_code") not in (0, None)
-            for run in pulp.get("runs") or [])
+        runs = pulp.get("runs") or []
+        failed_runs = [run for run in runs
+                       if run.get("error") or run.get("exit_code") not in (0, None)]
+        failed = bool(pulp.get("error")) or not runs or bool(failed_runs)
         previous = 0
         try:
             previous_receipt = json.loads((state_dir(args) / RECEIPT_NAME).read_text())
@@ -1262,8 +1262,13 @@ def record_pass(args: argparse.Namespace, receipt: dict[str, Any],
         except (OSError, ValueError, TypeError):
             pass
         pulp["consecutive_failures"] = previous + 1 if failed else 0
+        failure_detail = None
+        if failed_runs:
+            run = failed_runs[0]
+            failure_detail = run.get("error") or (
+                f"{run.get('reaper', 'reaper')} exited {run.get('exit_code')}")
         pulp["last_error"] = (pulp.get("error") or pulp.get("reason")
-                               or "reapers did not run") if failed else None
+                               or failure_detail or "reapers did not run") if failed else None
         if failed and pulp["consecutive_failures"] >= alert_threshold and not pulp.get("error"):
             pulp["error"] = (f"Pulp reapers failed for {pulp['consecutive_failures']} "
                              "consecutive passes")

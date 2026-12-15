@@ -1977,6 +1977,7 @@ class BackgroundPriorityTests(unittest.TestCase):
             dr.record_pass(args, receipt, 0, stream=io.StringIO())
             self.assertEqual(receipt["pulp_reapers"]["consecutive_failures"], 3)
             self.assertIn("3 consecutive passes", receipt["pulp_reapers"]["error"])
+            self.assertIn("timed out after 7200s", receipt["pulp_reapers"]["last_error"])
 
     def test_leave_background_restores_normal_priority(self) -> None:
         calls = []

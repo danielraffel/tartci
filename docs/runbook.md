@@ -4473,9 +4473,9 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   runs Pulp's `clean_build_cov.sh --yes` every pass and
   `clean_worktree_builds.sh --yes` while the `worktrees_root` volume is under
   pressure, both with `PULP_WORKTREES_ROOT=worktrees_root`.
-  The pressure trigger is 200 GiB free or less, or 90% used in the installed
-  launchd agent (manual runs default to 0% used). This catches a large volume
-  with hundreds of GiB free while retaining the 200 GiB floor for smaller
+  The pressure trigger is below 200 GiB free, or 90% used in the installed
+  launchd agent (manual runs leave the percentage trigger disabled). This
+  catches a large volume with hundreds of GiB free while retaining the 200 GiB floor for smaller
   volumes. The same test disk_reclaim applies to its own build dirs: below
   `pressure_free_gb` free, or at least
   `TARTCI_RECLAIM_PRESSURE_USED_PERCENT` used, so a multi-TiB volume at 92%
