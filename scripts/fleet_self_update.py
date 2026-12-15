@@ -4732,7 +4732,8 @@ def rollback_target_error(cfg: Config, sys_: System, helper: dict, app: Path, pr
 
 SELF_UPDATE_LABEL = "com.danielraffel.tartci.self-update"
 HANDOFF_KICK_TIMEOUT = 30
-# Run on each peer after this host's turn succeeded: start that peer's
+# Run on each peer after this host's turn succeeded, or after it gave up a
+# published queue place (step-aside, unread-peer deferral): start that peer's
 # scheduled self-update now when it has a queue ticket file (published or
 # kept aside; a stale one costs one extra ordinary run), instead of at its
 # next StartInterval tick, up to 30 min later. A kick is a demand spawn, so it
@@ -4750,12 +4751,14 @@ HANDOFF_KICK_COMMAND = (
 
 
 def kick_waiting_peers(cfg: Config, sys_: System, me: str, receipt: Receipt) -> None:
-    """After a succeeded turn: start every queued peer's next attempt now.
+    """Start every queued peer's next attempt now.
 
-    Best effort and once per turn. It never changes this run's result, and
-    it runs only after a real success with this host's update marker gone,
-    so a failed canary never speeds up the rest of the fleet. The peers still
-    take turns through the queue and announce protocol as on any tick.
+    Best effort and once per turn. It never changes this run's result. It runs
+    after a real success with this host's update marker gone, so a failed
+    canary never speeds up the rest of the fleet, and after this host gave up a
+    published queue place (a step-aside or an unread-peer deferral), which its
+    callers check. The peers still take turns through the queue and announce
+    protocol as on any tick.
     """
     outcomes = []
     for peer, target in sorted(published_peers(cfg, sys_).items()):
@@ -4771,6 +4774,16 @@ def kick_waiting_peers(cfg: Config, sys_: System, me: str, receipt: Receipt) -> 
                                        f"kick failed (exit {result.rc}): {result.text[:120]}"))
     receipt.step("handoff-kick", "; ".join(outcomes) or "no peers")
     _write_json(receipt.path, receipt.value)
+
+
+def hand_off_after_withdrawal(cfg: Config, sys_: System, me: str, receipt: Receipt) -> None:
+    """Start the queued peers' next attempt after this host gave up a
+    published queue place (a step-aside or an unread-peer deferral): they
+    would otherwise wait for their next scheduled tick. Best effort."""
+    try:
+        kick_waiting_peers(cfg, sys_, me, receipt)
+    except Exception as exc:  # noqa: BLE001 - best effort; the refusal stands
+        print(f"self-update: handoff-kick skipped: {type(exc).__name__}: {exc}")
 
 
 def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
@@ -5339,13 +5352,13 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         if exc.aside:
             receipt.value["stepped_aside"] = True
         me_id = me if "me" in locals() else ""
-        result = defer(cfg, me_id, target, str(exc), now, aside=exc.aside)
+        try:
+            result = defer(cfg, me_id, target, str(exc), now, aside=exc.aside)
+        except BaseException:
+            receipt.finish("refused", str(exc))  # never leave a running receipt
+            raise
         if exc.aside and held_a_ticket and apply and me_id:
-            try:
-                kick_waiting_peers(cfg, sys_, me_id, receipt)
-            except Exception as kick_error:  # noqa: BLE001 - best effort
-                print(f"self-update: handoff-kick skipped: {type(kick_error).__name__}: "
-                      f"{kick_error}")
+            hand_off_after_withdrawal(cfg, sys_, me_id, receipt)
         receipt.finish("refused", str(exc))
         return result
     except SteppedAside as exc:
@@ -5358,11 +5371,7 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         receipt.step("refused", str(exc), ok=False)
         receipt.value["stepped_aside"] = True
         if held_a_ticket and apply and me:
-            try:
-                kick_waiting_peers(cfg, sys_, me, receipt)
-            except Exception as kick_error:  # noqa: BLE001 - best effort
-                print(f"self-update: handoff-kick skipped: {type(kick_error).__name__}: "
-                      f"{kick_error}")
+            hand_off_after_withdrawal(cfg, sys_, me, receipt)
         receipt.finish("refused", str(exc))
         print(f"self-update: STEPPED ASIDE {exc}", file=sys.stderr)
         return EXIT_DEFERRED if exc.quiet else EXIT_REFUSED
@@ -5815,12 +5824,22 @@ class Run:
         except Refused as exc:  # announce lost the race: nothing was touched
             self.receipt.step("refused", str(exc), ok=False)
             if isinstance(exc, Deferred):
+                # The announce re-read raises before this host's queue place
+                # is cleared, so a published ticket is still on disk here.
+                held_a_ticket = (self.cfg.state_dir / "waiting.json").exists()
                 self.receipt.value["deferred"] = True
                 if exc.aside:
                     self.receipt.value["stepped_aside"] = True
+                try:
+                    result = defer(self.cfg, self.me, self.target, str(exc), self.sys.now(),
+                                   aside=exc.aside)
+                except BaseException:
+                    self.receipt.finish("refused", str(exc))  # never leave a running receipt
+                    raise
+                if exc.aside and held_a_ticket:
+                    hand_off_after_withdrawal(self.cfg, self.sys, self.me, self.receipt)
                 self.receipt.finish("refused", str(exc))
-                return defer(self.cfg, self.me, self.target, str(exc), self.sys.now(),
-                             aside=exc.aside)
+                return result
             self.receipt.finish("refused", str(exc))
             return EXIT_REFUSED
         finally:
