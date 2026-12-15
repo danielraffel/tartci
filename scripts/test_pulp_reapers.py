@@ -249,6 +249,14 @@ class VolumeStallGuards(Isolated):
         self.assertIn(str(repo.worktrees), reason)
 
     @testing_support.requires_tomllib
+    def test_scan_timeout_of_ancestor_of_configured_root_returns_a_skip_reason(self):
+        repo = PulpRepo(self.tmp)
+        profile = repo.profile(self.tmp / "p.toml")
+        reason = pr.skip_reason_for_scan_timeouts([str(repo.worktrees.parent)], profile)
+        self.assertIn("configured Pulp root overlaps timed-out scan path", reason)
+        self.assertIn(str(repo.worktrees.parent), reason)
+
+    @testing_support.requires_tomllib
     def test_nested_timeout_quarantines_only_that_subtree(self):
         repo = PulpRepo(self.tmp)
         profile = repo.profile(self.tmp / "p.toml")

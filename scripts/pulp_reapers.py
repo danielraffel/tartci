@@ -277,12 +277,17 @@ def skip_reason_for_scan_timeouts(
     watched = (settings["repo"], settings["worktrees_root"])
     for timed_out in timed_out_paths:
         # A timeout below a configured root is already quarantined by the
-        # bounded scanner. The reapers must still inspect the rest of the
-        # root. Only a timeout of the configured root itself blocks them.
+        # bounded scanner. A timeout of the configured root or an ancestor
+        # volume still blocks the reapers from touching that root.
         normalized = os.path.normpath(os.path.abspath(os.path.expanduser(timed_out)))
-        if any(overlap(timed_out, configured) and normalized ==
-               os.path.normpath(os.path.abspath(os.path.expanduser(configured)))
-               for configured in watched):
+        if any(
+            overlap(timed_out, configured)
+            and os.path.commonpath((
+                normalized,
+                os.path.normpath(os.path.abspath(os.path.expanduser(configured))),
+            )) == normalized
+            for configured in watched
+        ):
             return ("skipped: configured Pulp root overlaps timed-out scan path "
                     f"{timed_out}")
     return None
