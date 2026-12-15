@@ -1625,6 +1625,9 @@ class HandoffKickTests(Base):
     def test_no_kick_on_a_deferred_refused_or_planned_run(self) -> None:
         self.sys.peers["m5"] = {"state": "draining", "participating": False}
         self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        # The deferral published a ticket; giving that up is the one refusal
+        # that kicks (SteppedAsideHandoffTests), so this control holds none.
+        (self.cfg.state_dir / "waiting.json").unlink()
         self.sys.peers["m5"] = {"state": "on", "participating": True}
         self.sys.floor = {"allowed": False, "reason": "capacity_unknown", "findings": []}
         self.assertEqual(self.apply(), su.EXIT_REFUSED)
@@ -6194,6 +6197,108 @@ class UndeclaredLaneRemovalTests(Base):
 
     def test_a_profile_that_keeps_every_lane_updates(self) -> None:
         self.assertUpdated(self.apply())
+
+
+class SteppedAsideHandoffTests(Base):
+    """A host that gives its published ticket up hands the turn on at once."""
+
+    def last_server(self) -> None:
+        self.sys.floor = {"allowed": False, "reason": "last_serving_host", "findings": [
+            {"repo": "Generous-Corp/pulp", "label": "pulp-build-pr-head",
+             "verdict": "last_serving_host"}]}
+
+    def test_withdrawing_a_published_ticket_kicks_the_peers_once(self) -> None:
+        su._write_json(self.cfg.state_dir / "waiting.json",
+                       {"host_id": "m1", "target": T_OLD, "since": NOW - 3600, "ts": NOW - 600})
+        self.last_server()
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertFalse((self.cfg.state_dir / "waiting.json").exists())
+        self.assertEqual(sorted(peer for peer, _, _ in self.sys.kicks), ["m3", "m5"])
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        self.assertTrue(any(s["step"] == "handoff-kick"
+                            for s in json.loads(newest.read_text())["steps"]))
+        # The next poll holds no ticket to give up: no second kick.
+        self.sys.kicks.clear()
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.kicks, [])
+
+    def test_unread_peer_deferral_withdraws_a_published_ticket_and_kicks(self) -> None:
+        su._write_json(self.cfg.state_dir / "waiting.json",
+                       {"host_id": "m1", "target": T_OLD, "since": NOW - 3600, "ts": NOW - 600})
+        self.sys.peers.pop("m5")
+        self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        self.assertFalse((self.cfg.state_dir / "waiting.json").exists())
+        self.assertTrue((self.cfg.state_dir / su.STEPPED_ASIDE_NAME).exists())
+        self.assertEqual(sorted(peer for peer, _, _ in self.sys.kicks), ["m3", "m5"])
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        self.assertTrue(any(s["step"] == "handoff-kick"
+                            for s in json.loads(newest.read_text())["steps"]))
+
+    def test_a_peer_dark_at_the_announce_re_read_kicks_the_peers_once(self) -> None:
+        # The deferral is raised inside the run, after the host announced and
+        # before it left the queue: the published ticket is withdrawn there.
+        su._write_json(self.cfg.state_dir / "waiting.json",
+                       {"host_id": "m1", "target": T_OLD, "since": NOW - 3600, "ts": NOW - 600})
+
+        def hook(seconds: float) -> None:
+            if seconds == su.ANNOUNCE_SETTLE_SECONDS:
+                self.sys.peers.pop("m5", None)
+        self.sys.on_sleep = hook
+        self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        self.assertFalse((self.cfg.state_dir / "waiting.json").exists())
+        self.assertTrue((self.cfg.state_dir / su.STEPPED_ASIDE_NAME).exists())
+        self.assertFalse((self.cfg.state_dir / "active.json").exists())
+        self.assertEqual(sorted(peer for peer, _, active in self.sys.kicks
+                                if not active), ["m3", "m5"])
+        self.assertEqual(len(self.sys.kicks), 2)
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        receipt = json.loads(newest.read_text())
+        self.assertEqual(receipt["status"], "refused")
+        self.assertIn("handoff-kick", [step["step"] for step in receipt["steps"]])
+
+    def test_an_announce_re_read_deferral_with_no_published_ticket_kicks_nobody(self) -> None:
+        def hook(seconds: float) -> None:
+            if seconds == su.ANNOUNCE_SETTLE_SECONDS:
+                self.sys.peers.pop("m5", None)
+        self.sys.on_sleep = hook
+        self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        self.assertEqual(self.sys.kicks, [])
+
+    def test_a_defer_write_failure_still_finishes_the_receipt(self) -> None:
+        su._write_json(self.cfg.state_dir / "waiting.json",
+                       {"host_id": "m1", "target": T_OLD, "since": NOW - 3600, "ts": NOW - 600})
+
+        def hook(seconds: float) -> None:
+            if seconds == su.ANNOUNCE_SETTLE_SECONDS:
+                self.sys.peers.pop("m5", None)
+        self.sys.on_sleep = hook
+        with mock.patch.object(su, "defer", side_effect=OSError("disk full")):
+            self.apply()  # the outer handler reports the error; the receipt is already final
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        self.assertEqual(json.loads(newest.read_text())["status"], "refused")
+
+    def test_stepping_aside_with_no_published_ticket_kicks_nobody(self) -> None:
+        self.last_server()
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.kicks, [])
+
+    def test_a_failed_kick_does_not_change_the_step_aside(self) -> None:
+        su._write_json(self.cfg.state_dir / "waiting.json",
+                       {"host_id": "m1", "target": T_OLD, "since": NOW - 3600, "ts": NOW - 600})
+        self.last_server()
+        self.sys.kick_rc.update({"m3": 255, "m5": 255})
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertIsNotNone(su.waiting_ticket(self.cfg))
+        self.assertEqual(sorted(peer for peer, _, _ in self.sys.kicks), ["m3", "m5"])
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        detail = next(s["detail"] for s in json.loads(newest.read_text())["steps"]
+                      if s["step"] == "handoff-kick")
+        self.assertIn("kick failed (exit 255)", detail)
 
 
 class StuckAlarmTests(Base):
