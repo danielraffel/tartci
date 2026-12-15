@@ -1,0 +1,33 @@
+# tartci place reads one fleet-wide file. Host order is significant.
+[placement]
+max_wait = 600
+
+[classes]
+"cxx-build" = ["m5", "m3", "m5s"]
+gates = ["m1", "m5s", "m3", "m5"]
+"python-suite" = ["m1", "m5s", "m3"]
+
+[hosts.m5]
+max_load = 14
+slots = 2
+refuse_while_vm = true
+flags = []
+
+[hosts.m3]
+max_load = 30
+slots = 2
+refuse_while_vm = false
+flags = []
+
+[hosts.m5s]
+max_load = 30
+slots = 2
+refuse_while_vm = true
+flags = ["agent-scratch/QUIET-WINDOW", "agent-scratch/ONSCREEN-BUSY"]
+
+[hosts.m1]
+max_load = 30
+slots = 2
+refuse_while_vm = false
+flags = []
+

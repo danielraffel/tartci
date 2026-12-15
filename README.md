@@ -58,6 +58,12 @@ checkout path differs; worktrees go under `TARTCI_ANYWHERE_WORKTREES`, else
 `PULP_WORKTREES_ROOT`, else next to that checkout. A host with no lease within
 60 seconds hands over to the next one.
 
+For ordered fleet placement, use `tartci place --class cxx-build --config
+PATH -- CMD...`. The TOML file maps each class to an ordered host list and
+sets each host's load cap, lease slots, VM policy, and blocker files. The
+command probes every host before it waits, so an available lower-preference
+host starts the job immediately. See `docs/examples/placement.toml`.
+
 - **macOS and Linux** guests run on [Tart](https://github.com/openai/tart)
   (Apple Virtualization).
 - **Windows** guests run on QEMU, since Apple Virtualization cannot install
