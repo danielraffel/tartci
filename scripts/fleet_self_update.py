@@ -3241,6 +3241,32 @@ def capacity_behind(cfg: Config, sys_: System, installed: str, target: str, prof
     return found
 
 
+def source_change_is_capacity(previous_root: Path, selected_root: Path,
+                              host_profile: Path) -> bool:
+    """Whether a private-source move changes only capacity-class inputs.
+
+    A source export contains only fleet profiles and the published supply. The
+    source move fast path is safe only when the changed exported paths classify
+    as capacity for this host; an unrelated host profile or a supply-only edit
+    must retain the ordinary heavy-queue bound.
+    """
+    def contents(root: Path, path: str) -> bytes | None:
+        candidate = root / path
+        return candidate.read_bytes() if candidate.is_file() else None
+
+    try:
+        previous_root = previous_root.resolve()
+        selected_root = selected_root.resolve()
+        profile = host_profile.resolve().relative_to(selected_root).as_posix()
+        old_paths = set(fleet_source.source_files(previous_root))
+        new_paths = set(fleet_source.source_files(selected_root))
+        changed = [path for path in sorted(old_paths | new_paths)
+                   if contents(previous_root, path) != contents(selected_root, path)]
+    except (OSError, ValueError):
+        return False
+    return deploy_class.is_capacity(changed, profile)
+
+
 CAPACITY_FAST_PATH_MARK = "deploy class capacity"
 
 
@@ -5058,13 +5084,21 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                 cfg, sys_, installed, target, profile, sys_.now(), last_turn_at(cfg.state_dir))
         elif (not light and capacity_cap > 0 and refresh
                 and refresh.startswith("fleet source moved to ")):
-            # A move of the private fleet source reinstalls the running
-            # generation: no TartCI commit separates installed from target.
-            # The new profiles are capacity-class by definition, and the clock
-            # is the time this host has queued for the move (first seen on its
-            # first poll after it), so a profile refresh waits the capacity
-            # bound and not the full 3 h.
-            capacity_waited, capacity_sha = waited, refresh.split()[4]
+            selected_root = (Path(selected_source["root"])
+                             if isinstance(selected_source, dict)
+                             and isinstance(selected_source.get("root"), str)
+                             else cfg.checkout)
+            previous_root = (Path(previous_fleet_source["root"])
+                             if isinstance(previous_fleet_source, dict)
+                             and isinstance(previous_fleet_source.get("root"), str)
+                             else cfg.checkout)
+            if source_change_is_capacity(previous_root, selected_root, profile):
+                # A move of the private fleet source reinstalls the running
+                # generation: no TartCI commit separates installed from target.
+                # The clock is the time this host has queued for the move (first
+                # seen on its first poll after it), so a capacity-class source
+                # refresh waits the capacity bound and not the full 3 h.
+                capacity_waited, capacity_sha = waited, refresh.split()[4]
         if failed_update_left_off(cfg):
             # A failed update left this host off (last.json host_off), so it
             # serves nothing now, a drain idles no gate slot, and stepping
