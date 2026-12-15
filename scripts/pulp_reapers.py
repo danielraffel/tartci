@@ -253,7 +253,7 @@ def load_settings(profile: pathlib.Path) -> tuple[dict[str, Any] | None, str]:
 def skip_reason_for_scan_timeouts(
     timed_out_paths: Iterable[str], profile: pathlib.Path | None = None,
 ) -> str | None:
-    """Return a fail-closed reason when a configured Pulp root was unreadable.
+    """Return a fail-closed reason when a configured Pulp root itself timed out.
 
     A reclaim pass must not start Git discovery or a reaper on a volume whose
     scan already timed out. Those operations can block again for the full Git
@@ -266,19 +266,16 @@ def skip_reason_for_scan_timeouts(
     if settings is None:
         return None
 
-    def overlap(left: str, right: str) -> bool:
-        left = os.path.normpath(os.path.abspath(os.path.expanduser(left)))
-        right = os.path.normpath(os.path.abspath(os.path.expanduser(right)))
-        try:
-            return os.path.commonpath((left, right)) in (left, right)
-        except ValueError:
-            return False
+    def normalized(path: str) -> str:
+        return os.path.normpath(os.path.abspath(os.path.expanduser(path)))
 
     watched = (settings["repo"], settings["worktrees_root"])
     for timed_out in timed_out_paths:
-        # The reapers use separate processes and would revisit a timed-out
-        # subtree, so every overlap with a configured root remains fail-closed.
-        if any(overlap(timed_out, configured) for configured in watched):
+        # A timeout on the configured root itself means the reapers would
+        # repeat the stalled scan. Nested and ancestor paths are separate scan
+        # roots and do not establish that the configured root was unreadable.
+        timed_out_normalized = normalized(timed_out)
+        if any(timed_out_normalized == normalized(configured) for configured in watched):
             return ("skipped: configured Pulp root overlaps timed-out scan path "
                     f"{timed_out}")
     return None

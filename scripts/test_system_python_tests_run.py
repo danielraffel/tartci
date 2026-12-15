@@ -314,11 +314,11 @@ ALLOWED = {
      "VolumeStallGuards.test_scan_timeout_of_configured_root_returns_a_skip_reason"):
         "3.11-only: builds a temporary [reclaim] profile with tomllib to verify path overlap evidence",
     ("test_pulp_reapers.py",
-     "VolumeStallGuards.test_scan_timeout_of_ancestor_of_configured_root_returns_a_skip_reason"):
-        "3.11-only: builds a temporary [reclaim] profile with tomllib to verify ancestor timeout quarantine",
+     "VolumeStallGuards.test_scan_timeout_of_ancestor_of_configured_root_does_not_skip_reapers"):
+        "3.11-only: builds a temporary [reclaim] profile with tomllib to verify an ancestor timeout does not skip the reapers",
     ("test_pulp_reapers.py",
-     "VolumeStallGuards.test_nested_timeout_keeps_reapers_skipped"):
-        "3.11-only: builds a temporary [reclaim] profile with tomllib to verify nested timeout quarantine",
+     "VolumeStallGuards.test_nested_timeout_does_not_skip_reapers"):
+        "3.11-only: builds a temporary [reclaim] profile with tomllib to verify a nested timeout does not skip the reapers",
     ("test_pulp_reapers.py",
      "VolumeStallGuards.test_timeout_on_an_unrelated_root_does_not_skip_reapers"):
         "3.11-only: builds a temporary [reclaim] profile with tomllib to verify unrelated roots remain eligible",
