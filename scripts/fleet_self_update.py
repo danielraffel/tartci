@@ -3277,7 +3277,10 @@ def source_change_is_capacity(previous_root: Path, selected_root: Path,
     try:
         previous_root = previous_root.resolve()
         selected_root = selected_root.resolve()
-        profile = host_profile.resolve().relative_to(selected_root).as_posix()
+        profile_name = host_profile.name
+        if not profile_name.endswith("-macos-fleet.toml"):
+            return False
+        profile = f"profiles/{profile_name}"
         old_paths = set(fleet_source.source_files(previous_root))
         new_paths = set(fleet_source.source_files(selected_root))
         changed = [path for path in sorted(old_paths | new_paths)
