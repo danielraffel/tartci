@@ -6039,6 +6039,19 @@ class SteppedAsideHandoffTests(Base):
         self.assertEqual(self.apply(), su.EXIT_REFUSED)
         self.assertEqual(self.sys.kicks, [])
 
+    def test_unread_peer_deferral_withdraws_a_published_ticket_and_kicks(self) -> None:
+        su._write_json(self.cfg.state_dir / "waiting.json",
+                       {"host_id": "m1", "target": T_OLD, "since": NOW - 3600, "ts": NOW - 600})
+        self.sys.peers.pop("m5")
+        self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        self.assertFalse((self.cfg.state_dir / "waiting.json").exists())
+        self.assertTrue((self.cfg.state_dir / su.STEPPED_ASIDE_NAME).exists())
+        self.assertEqual(sorted(peer for peer, _, _ in self.sys.kicks), ["m3", "m5"])
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        self.assertTrue(any(s["step"] == "handoff-kick"
+                            for s in json.loads(newest.read_text())["steps"]))
+
     def test_stepping_aside_with_no_published_ticket_kicks_nobody(self) -> None:
         self.last_server()
         self.assertEqual(self.apply(), su.EXIT_REFUSED)

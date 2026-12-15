@@ -5333,13 +5333,21 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                 print(f"self-update: handoff-kick skipped: {type(exc).__name__}: {exc}")
         return rc
     except Deferred as exc:
+        held_a_ticket = (cfg.state_dir / "waiting.json").exists()
         receipt.step("refused", str(exc), ok=False)
         receipt.value["deferred"] = True
         if exc.aside:
             receipt.value["stepped_aside"] = True
+        me_id = me if "me" in locals() else ""
+        result = defer(cfg, me_id, target, str(exc), now, aside=exc.aside)
+        if exc.aside and held_a_ticket and apply and me_id:
+            try:
+                kick_waiting_peers(cfg, sys_, me_id, receipt)
+            except Exception as kick_error:  # noqa: BLE001 - best effort
+                print(f"self-update: handoff-kick skipped: {type(kick_error).__name__}: "
+                      f"{kick_error}")
         receipt.finish("refused", str(exc))
-        return defer(cfg, me if "me" in locals() else "", target, str(exc), now,
-                     aside=exc.aside)
+        return result
     except SteppedAside as exc:
         # A host that held a published ticket gives its turn up here, and the
         # peers that yielded to it would wait for their next scheduled tick
