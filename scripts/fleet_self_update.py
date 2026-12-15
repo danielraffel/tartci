@@ -4353,7 +4353,8 @@ def scheduled_pause(state_dir: Path, now: float | None = None) -> str | None:
     now = time.time() if now is None else now
     paused_at = value.get("paused_at") or value.get("at")
     if now >= _pause_expiry(value):
-        return (f"self-update EXPIRED-PAUSE (since {paused_at}, reason: {value['reason']})")
+        return (f"self-update expired pause (not blocking): paused {paused_at}, "
+                f"reason: {value['reason']}; updates are not held by it")
     expiry = _pause_expiry(value)
     expires = _iso(expiry) if expiry != float("inf") else "unknown"
     return (f"self-update PAUSED by operator at {paused_at}: {value['reason']} "
