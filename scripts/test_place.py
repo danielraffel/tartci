@@ -117,7 +117,46 @@ class PlaceTests(unittest.TestCase):
                                  probe=lambda rule: subprocess.CompletedProcess([], 0, json.dumps(statuses[rule.name]), ""),
                                  log=lambda _: None)
         self.assertEqual(result, 7)
-        self.assertEqual(sent, [("m5", "cd /work/tree && leased-build -- make 'a b'")])
+        self.assertEqual(sent, [("m5", "cd /work/tree && leased-build --wait-secs 60 -- make 'a b'")])
+
+    def test_one_core_or_exhausted_background_share_is_not_room(self):
+        rule = self.rules["m5"]
+        one = {"load": 1, "leases": [], "capacity": {"available_cores": 1}}
+        share = {"load": 1, "leases": [], "capacity": {"available_cores": 8, "background_available_cores": 1}}
+        self.assertEqual(place.skip_reason(rule, one), "lease unavailable (1<2 cores)")
+        self.assertEqual(place.skip_reason(rule, share), "lease unavailable (1<2 cores)")
+        ok = {"load": 1, "leases": [], "capacity": {"available_cores": 8, "background_available_cores": 2}}
+        self.assertIsNone(place.skip_reason(rule, ok))
+
+    def test_lost_lease_race_replaces_on_the_next_host(self):
+        free = {"load": 1, "leases": [], "capacity": {"available_cores": 4}}
+        cfg = place.PlacementConfig({"cxx-build": (self.rules["m5"], self.rules["m3"])}, 10)
+        runs = []
+        def execute(host, command):
+            runs.append(host)
+            return subprocess.CompletedProcess([], 75 if host == "m5" and len(runs) == 1 else 0)
+        calls = {"n": 0}
+        def probe(rule):
+            calls["n"] += 1
+            status = free if calls["n"] == 1 else {"load": 1, "leases": [{"id": "x"}], "capacity": {"available_cores": 0}}
+            if calls["n"] > 2:
+                status = free
+            return subprocess.CompletedProcess([], 0, json.dumps(status), "")
+        result = place.place(cfg, "cxx-build", ["true"], probe=probe, execute=execute,
+                             sleep=lambda _: None, now=lambda: 0, log=lambda _: None)
+        self.assertEqual(result, 0)
+        self.assertEqual(runs[0], "m5")
+        self.assertEqual(len(runs), 2)
+
+    def test_unreachable_host_probe_is_bounded_and_skipped(self):
+        def hang(command, **kwargs):
+            self.assertEqual(kwargs["timeout"], place.PROBE_TIMEOUT)
+            self.assertIn("ConnectTimeout=10", command)
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        with mock.patch.object(subprocess, "run", side_effect=hang):
+            result = place.probe_host(self.rules["m5"])
+        self.assertEqual(result.returncode, 255)
+        self.assertEqual(place.skip_reason(self.rules["m5"], {"error": result.stderr}), "probe timed out")
 
     def test_unknown_class_and_empty_class_refuse_without_execution(self):
         cfg = place.PlacementConfig({}, 10)

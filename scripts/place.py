@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from anywhere import ssh, ssh_stream
+from anywhere import PROBE_WAIT_SECS, headroom, ssh, ssh_stream
 
 try:
     import tomllib
@@ -23,6 +23,19 @@ except ImportError:  # pragma: no cover - tartci requires a TOML-capable helper.
 
 EX_TEMPFAIL = 75  # no allowed host had room within max_wait; nothing was run
 POLL_SECONDS = 2.0
+MIN_CORES = 2  # leased-build asks the lease store for at least this many cores
+PROBE_TIMEOUT = 30.0
+
+
+def probe_host(rule: "HostRule") -> subprocess.CompletedProcess[str]:
+    """Probe one host, bounded so an unreachable host cannot stall placement."""
+    def bounded(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        command = [command[0], "-o", "ConnectTimeout=10", *command[1:]]
+        try:
+            return subprocess.run(command, timeout=PROBE_TIMEOUT, **kwargs)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(command, 255, "", "probe timed out")
+    return ssh(rule.name, probe_command(rule), runner=bounded)
 
 
 @dataclass(frozen=True)
@@ -117,14 +130,11 @@ def skip_reason(rule: HostRule, status: dict[str, Any]) -> str | None:
         return "VM running"
     if len(leases) >= rule.slots:
         return f"slots {len(leases)}/{rule.slots}"
-    capacity = status.get("capacity")
-    if not isinstance(capacity, dict):
+    free = headroom(status)
+    if free is None:
         return "capacity unavailable"
-    try:
-        if int(capacity["available_cores"]) < 1:
-            return "lease unavailable"
-    except (KeyError, TypeError, ValueError):
-        return "capacity unavailable"
+    if free < MIN_CORES:
+        return f"lease unavailable ({free}<{MIN_CORES} cores)"
     return None
 
 
@@ -145,9 +155,10 @@ def place(
         raise ValueError(f"unknown job class {job_class!r}")
     if not command:
         raise ValueError("a command is required after --")
-    probe = probe or (lambda rule: ssh(rule.name, probe_command(rule)))
+    probe = probe or probe_host
     prefix = f"cd {shlex.quote(workdir)} && " if workdir else ""
-    execute = execute or (lambda host, cmd: ssh_stream(host, prefix + "leased-build -- " + shlex.join(cmd)))
+    execute = execute or (lambda host, cmd: ssh_stream(
+        host, f"{prefix}leased-build --wait-secs {PROBE_WAIT_SECS} -- " + shlex.join(cmd)))
     started = now()
     while True:
         reasons: list[str] = []
@@ -165,7 +176,13 @@ def place(
             if reason is None:
                 waited = max(0, now() - started)
                 log(f"placement host={rule.name} skipped={';'.join(reasons) or '-'} wait={waited:.1f}s")
-                return execute(rule.name, command).returncode
+                code = execute(rule.name, command).returncode
+                if code != EX_TEMPFAIL:
+                    return code
+                # No lease within PROBE_WAIT_SECS: another job took the slot after the probe. A command
+                # that itself exits 75 is indistinguishable, as in `tartci run --anywhere`.
+                reasons.append(f"{rule.name}: lost the lease race")
+                break
             reasons.append(f"{rule.name}: {reason}")
         waited = max(0, now() - started)
         if waited >= config.max_wait:
