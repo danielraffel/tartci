@@ -4891,6 +4891,57 @@ class CapacityDeployClassTests(Base):
         self.assertSteppedAsideForQueue(self.apply())
         self.assertNotIn("capacity change", self.receipt()["error"])
 
+    MOVED = "fleet source moved to cccccccccccc (installed from the public profiles)"
+
+    def source_move(self, queued_for: float) -> None:
+        self.enable()
+        self.sys.log_lines = ""
+        su._write_json(self.cfg.state_dir / su.STEPPED_ASIDE_NAME, {
+            "host_id": "m3", "target": INSTALLED, "ts": NOW - 60, "stepped_aside": True,
+            "reason": "gate queue is heavy", "since": NOW - queued_for})
+
+    def test_a_source_move_drains_after_the_capacity_bound(self) -> None:
+        # fleet-ssh profile refreshes waited the full 3 h behind a heavy queue.
+        self.source_move(queued_for=31 * 60)
+        with mock.patch.object(su, "refresh_reason", return_value=self.MOVED), \
+                mock.patch.object(su, "source_change_is_capacity", return_value=True):
+            self.assertDrainedAnyway(self.apply())
+        self.assertIn("deploy class capacity", self.queue_step())
+        self.assertIn("cccccccccccc", self.queue_step())
+
+    def test_a_source_move_inside_the_capacity_bound_steps_aside(self) -> None:
+        self.source_move(queued_for=20 * 60)
+        with mock.patch.object(su, "refresh_reason", return_value=self.MOVED), \
+                mock.patch.object(su, "source_change_is_capacity", return_value=True):
+            self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("drains after 30 min", self.receipt()["error"])
+
+    def test_a_non_capacity_source_move_keeps_the_3_h_bound(self) -> None:
+        self.source_move(queued_for=31 * 60)
+        with mock.patch.object(su, "refresh_reason", return_value=self.MOVED), \
+                mock.patch.object(su, "source_change_is_capacity", return_value=False):
+            self.assertSteppedAsideForQueue(self.apply())
+        self.assertNotIn("capacity change", self.receipt()["error"])
+
+    def test_a_source_move_with_the_flag_off_keeps_the_3_h_bound(self) -> None:
+        # Control, same instrument: no [self_update] in the installed profile.
+        su._write_json(self.cfg.state_dir / su.STEPPED_ASIDE_NAME, {
+            "host_id": "m3", "target": INSTALLED, "ts": NOW - 60, "stepped_aside": True,
+            "reason": "gate queue is heavy", "since": NOW - 40 * 60})
+        with mock.patch.object(su, "refresh_reason", return_value=self.MOVED):
+            self.assertSteppedAsideForQueue(self.apply())
+
+    def test_a_source_move_drains_once_per_heavy_window(self) -> None:
+        self.source_move(queued_for=31 * 60)
+        with mock.patch.object(su, "refresh_reason", return_value=self.MOVED), \
+                mock.patch.object(su, "source_change_is_capacity", return_value=True):
+            self.assertDrainedAnyway(self.apply())
+            self.sys.calls.clear()
+            su._write_json(self.cfg.state_dir / su.STEPPED_ASIDE_NAME, {
+                "host_id": "m3", "target": INSTALLED, "ts": NOW - 60, "stepped_aside": True,
+                "reason": "gate queue is heavy", "since": self.sys.clock - 31 * 60})
+            self.assertSteppedAsideForQueue(self.apply())
+
     def test_a_turn_restarts_the_capacity_clock(self) -> None:
         # A host that took its turn at 08:20Z (a drain receipt) waits the
         # bound again from then, as the 3 h clock does.
@@ -4946,6 +4997,22 @@ class CapacityDeployClassTests(Base):
 
 class DeployClassTests(unittest.TestCase):
     PROFILE = "profiles/m3-macos-fleet.toml"
+
+    def test_a_source_diff_must_change_this_hosts_profile_or_scheduler_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old = Path(td) / "old"
+            new = Path(td) / "new"
+            for root in (old, new):
+                (root / "profiles").mkdir(parents=True)
+                (root / "fleet").mkdir()
+                (root / "profiles" / "m3-macos-fleet.toml").write_text("m3\n")
+                (root / "profiles" / "m1-macos-fleet.toml").write_text("m1\n")
+                (root / "fleet/advertised-labels.json").write_text("labels\n")
+            (new / "profiles" / "m1-macos-fleet.toml").write_text("m1 changed\n")
+            host_profile = new / self.PROFILE
+            self.assertFalse(su.source_change_is_capacity(old, new, host_profile))
+            (new / self.PROFILE).write_text("m3 changed\n")
+            self.assertTrue(su.source_change_is_capacity(old, new, host_profile))
 
     def test_classification(self) -> None:
         import deploy_class as dc
