@@ -63,7 +63,8 @@ PATH -- CMD...`. The TOML file maps each class to an ordered host list and
 sets each host's load cap, lease slots, VM policy, and blocker files. The
 command probes every host before it waits, so an available lower-preference
 host starts the job immediately. When no allowed host has room within
-`max_wait` seconds it exits 75 and runs nothing. The command runs in the chosen
+`max_wait` seconds it exits 75 and runs nothing. A host's `slots` counts every active lease on it, including VM leases.
+The command runs in the chosen
 host's login directory unless `--workdir DIR` names a directory there. See
 `docs/examples/placement.toml`.
 

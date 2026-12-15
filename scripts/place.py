@@ -176,13 +176,8 @@ def place(
             if reason is None:
                 waited = max(0, now() - started)
                 log(f"placement host={rule.name} skipped={';'.join(reasons) or '-'} wait={waited:.1f}s")
-                code = execute(rule.name, command).returncode
-                if code != EX_TEMPFAIL:
-                    return code
-                # No lease within PROBE_WAIT_SECS: another job took the slot after the probe. A command
-                # that itself exits 75 is indistinguishable, as in `tartci run --anywhere`.
-                reasons.append(f"{rule.name}: lost the lease race")
-                break
+                # Exit 75 can be a lease timeout or the command's own code; neither is re-run here.
+                return execute(rule.name, command).returncode
             reasons.append(f"{rule.name}: {reason}")
         waited = max(0, now() - started)
         if waited >= config.max_wait:

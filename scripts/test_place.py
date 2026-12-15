@@ -128,25 +128,16 @@ class PlaceTests(unittest.TestCase):
         ok = {"load": 1, "leases": [], "capacity": {"available_cores": 8, "background_available_cores": 2}}
         self.assertIsNone(place.skip_reason(rule, ok))
 
-    def test_lost_lease_race_replaces_on_the_next_host(self):
+    def test_a_command_that_exits_75_is_not_run_again(self):
         free = {"load": 1, "leases": [], "capacity": {"available_cores": 4}}
         cfg = place.PlacementConfig({"cxx-build": (self.rules["m5"], self.rules["m3"])}, 10)
         runs = []
-        def execute(host, command):
-            runs.append(host)
-            return subprocess.CompletedProcess([], 75 if host == "m5" and len(runs) == 1 else 0)
-        calls = {"n": 0}
-        def probe(rule):
-            calls["n"] += 1
-            status = free if calls["n"] == 1 else {"load": 1, "leases": [{"id": "x"}], "capacity": {"available_cores": 0}}
-            if calls["n"] > 2:
-                status = free
-            return subprocess.CompletedProcess([], 0, json.dumps(status), "")
-        result = place.place(cfg, "cxx-build", ["true"], probe=probe, execute=execute,
+        result = place.place(cfg, "cxx-build", ["true"],
+                             probe=lambda rule: subprocess.CompletedProcess([], 0, json.dumps(free), ""),
+                             execute=lambda host, cmd: runs.append(host) or subprocess.CompletedProcess([], 75),
                              sleep=lambda _: None, now=lambda: 0, log=lambda _: None)
-        self.assertEqual(result, 0)
-        self.assertEqual(runs[0], "m5")
-        self.assertEqual(len(runs), 2)
+        self.assertEqual(result, 75)
+        self.assertEqual(runs, ["m5"])
 
     def test_unreachable_host_probe_is_bounded_and_skipped(self):
         def hang(command, **kwargs):
