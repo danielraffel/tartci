@@ -1251,8 +1251,9 @@ def record_pass(args: argparse.Namespace, receipt: dict[str, Any],
     if isinstance(pulp, dict) and pulp.get("enabled"):
         alert_threshold = 3
         failed = bool(pulp.get("error")) or not pulp.get("runs")
-        failed = failed or any(run.get("exit_code") not in (0, None)
-                               for run in pulp.get("runs") or [])
+        failed = failed or any(
+            run.get("error") or run.get("exit_code") not in (0, None)
+            for run in pulp.get("runs") or [])
         previous = 0
         try:
             previous_receipt = json.loads((state_dir(args) / RECEIPT_NAME).read_text())

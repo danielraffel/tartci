@@ -1971,7 +1971,8 @@ class BackgroundPriorityTests(unittest.TestCase):
                 "pulp_reapers": {"consecutive_failures": 2}}))
             receipt = {"started_ts": 1.0, "mode": "fix", "priority": "darwin_background",
                        "pulp_reapers": {"enabled": True, "runs": [
-                           {"reaper": "clean_worktree_builds", "exit_code": 3,
+                           {"reaper": "clean_worktree_builds", "exit_code": None,
+                            "error": "timed out after 7200s and was killed",
                             "reclaimed_bytes": 0}], "reclaimed_bytes": 0}}
             dr.record_pass(args, receipt, 0, stream=io.StringIO())
             self.assertEqual(receipt["pulp_reapers"]["consecutive_failures"], 3)
