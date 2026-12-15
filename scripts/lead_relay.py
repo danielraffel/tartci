@@ -16,8 +16,20 @@ REPEAT_SECONDS = 24 * 60 * 60
 
 
 def command() -> list[str] | None:
-    """Return the configured notifier command, or None when paging is off."""
-    raw = os.environ.get("TARTCI_LEAD_RELAY_COMMAND", "").strip()
+    """Return the configured notifier command, or None when paging is off.
+
+    TARTCI_LEAD_RELAY_COMMAND wins when it is set (an empty value turns the
+    relay off); unset, the installed fleet profile's `[host] lead_relay_command`
+    is used. Neither set means no relay.
+    """
+    if "TARTCI_LEAD_RELAY_COMMAND" in os.environ:
+        raw = os.environ["TARTCI_LEAD_RELAY_COMMAND"].strip()
+    else:
+        try:
+            import host_profile
+            raw = (host_profile.lead_relay_command_setting() or "").strip()
+        except Exception:  # noqa: BLE001 - an unreadable profile must never break paging
+            raw = ""
     if not raw:
         return None
     try:

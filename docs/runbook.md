@@ -3328,7 +3328,10 @@ fleet`), and check GitHub's job history against it with
   `self_update_deferred_hours` in the status summary. Past 24 h, status and
   the doctor show `self-update: DEFERRED ... past the 24 h alarm`, and the
   lead is paged once a day while it lasts (`lead_relay`,
-  `self-update-deferred-lead-relay.json`). The issue alone was not enough:
+  `self-update-deferred-lead-relay.json`; the relay command is
+  `TARTCI_LEAD_RELAY_COMMAND`, else `[host] lead_relay_command` in the fleet
+  profile, which the installers render into the self-update and fleet-macos
+  plists; no committed profile sets it, so paging is off until a host does). The issue alone was not enough:
   m5studio's and m5's opened on 2026-12-07 and still read 2.8 h six days
   later. Status and the doctor also name a cause that keeps coming back:
   `self-update: RECURRING REFUSAL N of the last M attempts` when one refusal
@@ -4262,6 +4265,17 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   With `fair_share_after_secs` on, a starved supervisor skips the probe and
   does not yield (`fair_share_yield_lifted`; see "Fair share between
   repositories" below).
+  `last_slot_yield.merge_group_labels` (optional, a subset of `labels`)
+  narrows the probe while the supervisor's selected class is a merge group
+  (a tier label ending in `-merge-group`): it then yields only to the Pulp
+  jobs those labels serve. m5studio sets it to Pulp's merge-group labels, so
+  a Vellum merge group still leaves the last slot to a Pulp merge group but
+  not to a Pulp PR head. Without it the two yields cancelled out:
+  pulp-gate slot 2 held its PR head back for the Vellum merge group
+  (`yield_pr_head_to`), the Vellum lane yielded to that same PR head, and
+  pulp-gate slot 1 took the slot for it. The narrower set scans under its own
+  lane id and state file (`-priority-merge-group`), and `yielded_to_priority`
+  records the selected `labels=`, so a merge-group yield is measurable.
   (`rank_vm_waiters` cannot do this: a lane registers its lease waiter only
   after it holds a slot reservation.) Limits, by design: a Pulp job queued in
   the minute between the probe and the lease, or after both slots hold Vellum,

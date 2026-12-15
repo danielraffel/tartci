@@ -250,7 +250,7 @@ class DiskPressure(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def run_with(self, used_percent: float, home_percent: float = 50.0):
+    def run_with(self, used_percent: float, home_percent: float = 50.0, total_gib: int = 1000):
         import shutil
         from unittest import mock
         import macos_fleet_lanes as fleet
@@ -261,7 +261,7 @@ class DiskPressure(unittest.TestCase):
         home.mkdir()
         config = tmp / "profile.toml"
         config.write_text(f'[host]\ntart_home = "{store}"\n')
-        total = 1000 * rs.GIB
+        total = total_gib * rs.GIB
 
         def usage(path):
             percent = used_percent if pathlib.Path(path) == store else home_percent
@@ -285,8 +285,32 @@ class DiskPressure(unittest.TestCase):
         self.assertEqual(rows["vm_store"]["state"], "ok")
         self.assertEqual({row["role"]: row["state"] for row in self.run_with(86.0)}["vm_store"],
                          "warn")
-        self.assertEqual({row["role"]: row["state"] for row in self.run_with(93.0)}["vm_store"],
-                         "problem")
+        self.assertEqual({row["role"]: row["state"]
+                          for row in self.run_with(93.0, total_gib=500)}["vm_store"], "problem")
+
+    @testing_support.requires_tomllib
+    def test_a_big_volume_over_the_percent_with_room_for_a_vm_is_not_a_problem(self):
+        # m5studio, 2026-12-14: 93.8% used with 232 GiB free held fleet_ready false.
+        rows = {row["role"]: row for row in self.run_with(93.8, total_gib=3700)}
+        self.assertGreater(rows["vm_store"]["free_gib"], 200)
+        self.assertEqual(rows["vm_store"]["state"], "warn")
+
+    @testing_support.requires_tomllib
+    def test_a_small_volume_over_the_percent_with_little_free_is_a_problem(self):
+        rows = {row["role"]: row for row in self.run_with(93.0, total_gib=286)}
+        self.assertLess(rows["vm_store"]["free_gib"], 21)
+        self.assertEqual(rows["vm_store"]["state"], "problem")
+
+    @testing_support.requires_tomllib
+    def test_the_free_floor_is_one_more_vm_by_the_lease_rule(self):
+        import disk_headroom
+        import macos_fleet_lanes as fleet
+        self.assertEqual(fleet.DISK_PERCENT_RULE_MIN_FREE_GIB,
+                         disk_headroom.DEFAULT_FLOOR_GB + disk_headroom.DEFAULT_GROWTH_GB)
+        just_under = {r["role"]: r for r in self.run_with(93.0, total_gib=650)}  # 45.5 GiB
+        just_over = {r["role"]: r for r in self.run_with(93.0, total_gib=800)}   # 56 GiB
+        self.assertEqual(just_under["vm_store"]["state"], "problem")
+        self.assertEqual(just_over["vm_store"]["state"], "warn")
 
     @testing_support.requires_tomllib
     def test_a_full_home_volume_warns_but_is_not_a_readiness_problem(self):
