@@ -1267,8 +1267,8 @@ def record_pass(args: argparse.Namespace, receipt: dict[str, Any],
             run = failed_runs[0]
             failure_detail = run.get("error") or (
                 f"{run.get('reaper', 'reaper')} exited {run.get('exit_code')}")
-        pulp["last_error"] = (pulp.get("error") or pulp.get("reason")
-                               or failure_detail or "reapers did not run") if failed else None
+        pulp["last_error"] = (pulp.get("error") or failure_detail
+                               or pulp.get("reason") or "reapers did not run") if failed else None
         if failed and pulp["consecutive_failures"] >= alert_threshold and not pulp.get("error"):
             pulp["error"] = (f"Pulp reapers failed for {pulp['consecutive_failures']} "
                              "consecutive passes")
@@ -1340,8 +1340,9 @@ def build_parser() -> argparse.ArgumentParser:
                         default=float(os.environ.get("TARTCI_RECLAIM_PRESSURE_USED_PERCENT",
                                                      default_pressure_percent)),
                         help="also apply the shorter age gate on a volume at least this "
-                             "percent used (default 0: off; the installed agent sets it "
-                             "below the readiness disk_pressure limit)")
+                             "percent used (default 90 in the installed launchd agent, "
+                             "0 (off) in manual runs; set below the readiness "
+                             "disk_pressure limit)")
     parser.add_argument("--pressure-min-age-days", type=float,
                         default=float(os.environ.get("TARTCI_RECLAIM_PRESSURE_MIN_AGE_DAYS", "7")),
                         help="age gate used under disk pressure (default 7)")
@@ -1651,6 +1652,7 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
     pulp = pulp_reapers.run(
         fix=args.fix, state_dir=state_dir(args), discovered_roots=roots,
         deadline=pulp_reapers_deadline(), skip_reason=pulp_skip,
+        timed_out_paths=list(SCAN_TIMEOUTS),
         pressure_used_percent=args.pressure_used_percent)
     receipt["pulp_reapers"] = pulp
     # Finished git checkouts agents left in /tmp (tmp_checkouts.py for the

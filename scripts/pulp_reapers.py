@@ -49,6 +49,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -278,6 +279,24 @@ def skip_reason_for_scan_timeouts(
         if any(timed_out_normalized == normalized(configured) for configured in watched):
             return ("skipped: configured Pulp root overlaps timed-out scan path "
                     f"{timed_out}")
+    return None
+
+
+def scan_timeout_within(root: str, timed_out_paths: Iterable[str]) -> str | None:
+    """The timed-out scan path equal to `root` or inside it, else None.
+
+    A reaper or discovery listing of `root` would walk that path again, so the
+    invocation is skipped; the rest of the pass still runs. Lexical, like
+    skip_reason_for_scan_timeouts.
+    """
+    def normalized(path: str) -> str:
+        return os.path.normpath(os.path.abspath(os.path.expanduser(path)))
+
+    base = normalized(root)
+    for timed_out in timed_out_paths:
+        candidate = normalized(timed_out)
+        if candidate == base or candidate.startswith(base.rstrip(os.sep) + os.sep):
+            return timed_out
     return None
 
 
@@ -541,7 +560,8 @@ def run_reaper(script: pathlib.Path, *, fix: bool, worktrees_root: str,
     try:
         proc = subprocess.Popen(argv, cwd=str(script.parents[2]), env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, errors="replace")
+                                text=True, errors="replace",
+                                start_new_session=True)
     except OSError as exc:
         record.update(exit_code=None, error=str(exc), duration_s=0.0,
                       free_bytes_after=before, reclaimed_bytes=0)
@@ -556,10 +576,20 @@ def run_reaper(script: pathlib.Path, *, fix: bool, worktrees_root: str,
 
     reader = threading.Thread(target=relay, daemon=True)
     reader.start()
+
+    def kill_group() -> None:
+        """Kill the reaper's whole process group: a descendant that outlives
+        Bash would otherwise keep the output pipe open."""
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.kill()
+
     try:
         code: int | None = proc.wait(timeout=effective_timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        kill_group()
         # A process may ignore SIGKILL while its kernel task is blocked in
         # uninterruptible I/O.  Keep the reclaim pass bounded even then.
         try:
@@ -574,7 +604,14 @@ def run_reaper(script: pathlib.Path, *, fix: bool, worktrees_root: str,
         if deadline is not None and effective_timeout < timeout_s:
             record["reason"] = "pass_deadline"
     reader.join(timeout=10)
-    if proc.stdout is not None:
+    if reader.is_alive():
+        # Closing a buffered stream another thread is blocked reading waits on
+        # that thread's lock, so it is left to the daemon reader: the pass
+        # stays bounded and the failure is on the receipt.
+        record["output_abandoned"] = ("reaper output pipe still open 10s after the "
+                                      "process group was killed")
+        record.setdefault("error", record["output_abandoned"])
+    elif proc.stdout is not None:
         proc.stdout.close()
     after = free_bytes(measure_path, deadline)
     record["exit_code"] = code
@@ -760,8 +797,10 @@ def run(*, fix: bool, profile: pathlib.Path | None = None,
         discovered_roots: list[pathlib.Path] | None = None,
         deadline: float | None = None,
         skip_reason: str | None = None,
+        timed_out_paths: Iterable[str] = (),
         pressure_used_percent: float = 0.0) -> dict[str, Any]:
     """One pass of the opt-in Pulp reapers. Never raises, never deletes itself."""
+    timed_out_paths = list(timed_out_paths)
     profile = profile or default_profile_path()
     settings, why = load_settings(profile)
     if settings is None:
@@ -855,6 +894,11 @@ def run(*, fix: bool, profile: pathlib.Path | None = None,
         except TimeoutError as exc:
             report.setdefault("skipped", {})[name] = str(exc)
             continue
+        timed_out = scan_timeout_within(str(root), timed_out_paths)
+        if timed_out:
+            report.setdefault("skipped", {})[name] = (
+                f"skipped: timed-out scan path {timed_out} is inside the configured root")
+            continue
         record = invoke_reaper(checkout / "tools" / "scripts" / f"{name}.sh",
                                worktrees_root=str(root), measure_path=root,
                                timeout_s=REAPER_TIMEOUT_S[name])
@@ -886,6 +930,12 @@ def run(*, fix: bool, profile: pathlib.Path | None = None,
     for extra in discovered_roots or []:
         resolved = os.path.realpath(extra)
         if resolved == configured:
+            continue
+        timed_out = scan_timeout_within(resolved, timed_out_paths) \
+            or scan_timeout_within(str(extra), timed_out_paths)
+        if timed_out:
+            discovery.setdefault("skipped", []).append(resolved)
+            discovery["reason"] = f"skipped: timed-out scan path {timed_out} is inside {resolved}"
             continue
         try:
             _remaining(deadline)
@@ -929,6 +979,11 @@ def run(*, fix: bool, profile: pathlib.Path | None = None,
     agent_dirs += [(os.path.join(clone, ".claude", "worktrees"), "discovered_clone_agent_worktrees")
                    for clone in sorted(clones) if os.path.realpath(clone) != configured_repo]
     for agent_dir, reason in agent_dirs:
+        timed_out = scan_timeout_within(agent_dir, timed_out_paths)
+        if timed_out:
+            report.setdefault("skipped", {})[reason] = (
+                f"skipped: timed-out scan path {timed_out} is inside {agent_dir}")
+            continue
         if not os.path.isdir(agent_dir):
             continue
         try:
@@ -943,7 +998,6 @@ def run(*, fix: bool, profile: pathlib.Path | None = None,
         record["reason"] = reason
         report["runs"].append(record)
         report["reclaimed_bytes"] += int(record.get("reclaimed_bytes") or 0)
-    failed = [r["reaper"] for r in report["runs"] if r.get("exit_code") != 0]
-    if failed:
-        report["error"] = f"reaper(s) did not exit 0: {', '.join(failed)}"
+    # A failed run stays on its own record; disk_reclaim.record_pass counts
+    # consecutive failing passes and sets the top-level error at the third.
     return report
