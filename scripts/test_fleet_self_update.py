@@ -6175,6 +6175,19 @@ class UndeclaredLaneRemovalTests(Base):
         self.assertIn("spectr-gate", error)
         self.assertIn("removed_lanes", error)
 
+    def test_an_installed_profile_that_fails_validation_is_refused(self) -> None:
+        installed = self.cfg.installed_profile
+        installed.write_text("bogus_top_level_key = 1\n" + installed.read_text())
+        refusal = su.undeclared_lane_removal_refusal(self.cfg, self.target_profile())
+        self.assertIsNotNone(refusal)
+        self.assertIn("installed profile", refusal)
+        self.assertIn("nothing stopped", refusal)
+
+    def test_a_target_profile_that_fails_validation_is_left_to_validation(self) -> None:
+        target = self.target_profile()
+        target.write_text("bogus_top_level_key = 1\n" + target.read_text())
+        self.assertIsNone(su.undeclared_lane_removal_refusal(self.cfg, target))
+
     def test_a_declared_removal_updates(self) -> None:
         self.drop_lane("spectr-gate", declare=True)
         self.assertUpdated(self.apply())

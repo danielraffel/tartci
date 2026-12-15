@@ -4411,7 +4411,9 @@ def undeclared_lane_removal_refusal(cfg: Config, target_profile: Path) -> str | 
     Refused before the drain: a profile that drops an installed lane without
     declaring it (`host.removed_lanes`) leaves `pool on` short of a lane and
     rolls the update back after the host was drained. A profile either side
-    cannot parse is not judged here; validation reports it.
+    cannot parse is not judged here; validation reports it. The installed
+    profile is the baseline of the comparison, so one that cannot be read or
+    validated is refused: proceeding would skip the check.
     """
     if tomllib is None:
         return None
@@ -4420,8 +4422,13 @@ def undeclared_lane_removal_refusal(cfg: Config, target_profile: Path) -> str | 
     import macos_fleet_lanes
     try:
         installed = macos_fleet_lanes.load(cfg.installed_profile)
+    except Exception as exc:  # noqa: BLE001 - any load failure leaves nothing to compare against
+        return (f"cannot compare lanes: the installed profile {cfg.installed_profile} "
+                f"failed to load ({type(exc).__name__}: {exc}). Refused before drain, "
+                "nothing stopped")
+    try:
         target = macos_fleet_lanes.load(target_profile)
-    except Exception as exc:  # noqa: BLE001 - an unreadable profile is validation's to report
+    except Exception as exc:  # noqa: BLE001 - an unreadable target is validation's to report
         print(f"self-update: lane-removal check skipped: {type(exc).__name__}: {exc}")
         return None
     dropped = macos_fleet_lanes.undeclared_lane_removals(installed, target)
