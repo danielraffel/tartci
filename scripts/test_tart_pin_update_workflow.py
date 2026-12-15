@@ -70,7 +70,7 @@ class TartPinUpdateWorkflow(unittest.TestCase):
         # declare it, and the workflow may start only from events whose ref is
         # main (schedule, dispatch from main), never a tag push or a PR.
         workflows = os.path.dirname(WORKFLOW)
-        readers = 0
+        reader_workflows = []
         for name in sorted(os.listdir(workflows)):
             if not name.endswith((".yml", ".yaml")):
                 continue
@@ -80,10 +80,10 @@ class TartPinUpdateWorkflow(unittest.TestCase):
             for job in jobs:
                 if "secrets.SHIPYARD_APP_PRIVATE_KEY" not in job:
                     continue
-                readers += 1
+                reader_workflows.append(name)
                 with self.subTest(workflow=name, job=job.split(":", 1)[0]):
                     self.assertRegex(job, r"(?m)^    environment: app-key$")
-        self.assertEqual(readers, 1)
+        self.assertEqual(reader_workflows, ["renovate.yml", "tart-pin-update.yml"])
         on = re.search(r"(?m)^on:\n((?:  .*\n|    .*\n)+)", self.text).group(1)
         self.assertEqual(sorted(re.findall(r"(?m)^  ([a-z_]+):", on)),
                          ["schedule", "workflow_dispatch"])
