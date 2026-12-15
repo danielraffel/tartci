@@ -25,6 +25,34 @@ HERE = Path(__file__).resolve().parent
 PIN = "/usr/bin/python3"
 
 
+def local_import_closure(*roots: str) -> list[str]:
+    """The scripts/ modules the named ones import, transitively, roots first.
+
+    A generation copies these so the copied manifest verifier can import
+    everything it needs: a sibling import added to it later (git_object_id
+    was) is picked up here instead of failing every launcher test on macOS.
+    Only top-level `import x` / `from x import y` of a sibling file count.
+    """
+    import ast
+    seen: list[str] = []
+    pending = list(roots)
+    while pending:
+        name = pending.pop(0)
+        if name in seen:
+            continue
+        seen.append(name)
+        tree = ast.parse((HERE / name).read_text(encoding="utf-8"), filename=name)
+        for node in tree.body:
+            modules = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                       else [node.module] if isinstance(node, ast.ImportFrom)
+                       and node.level == 0 and node.module else [])
+            for module in modules:
+                candidate = f"{module.split('.')[0]}.py"
+                if (HERE / candidate).is_file() and candidate not in seen:
+                    pending.append(candidate)
+    return seen
+
+
 def make_generation(root: Path, name: str = "a" * 40 + "-1", *, pin: str = PIN,
                     tartci: str = "#!/bin/bash\nexit 0\n") -> Path:
     """A support generation the real `tartci_support_manifest.py verify
@@ -36,9 +64,9 @@ def make_generation(root: Path, name: str = "a" * 40 + "-1", *, pin: str = PIN,
     for relative, data, mode in (
             ("tartci", tartci.encode(), 0o755),
             ("scripts/x.py", b"print(1)\n", 0o644),
-            ("scripts/tartci_support_manifest.py",
-             (HERE / "tartci_support_manifest.py").read_bytes(), 0o644),
-            ("scripts/python_child.py", (HERE / "python_child.py").read_bytes(), 0o644)):
+            *((f"scripts/{name}", (HERE / name).read_bytes(), 0o644)
+              for name in local_import_closure("tartci_support_manifest.py",
+                                               "python_child.py"))):
         path = generation / relative
         path.write_bytes(data)
         os.chmod(path, mode)
@@ -159,10 +187,41 @@ class LaunchSetTests(unittest.TestCase):
                                 text=True, timeout=120, check=False)
         self.assertEqual(0, result.returncode, result.stderr)
         if sys.version_info >= (3, 11):
-            control = subprocess.run([sys.executable, "-P", "-S", str(script)], capture_output=True,
+            # -E too: pre-push runs this with PYTHONPATH=scripts, which would
+            # otherwise put the sibling back on the path.
+            control = subprocess.run([sys.executable, "-E", "-P", "-S", str(script)],
+                                     capture_output=True,
                                      text=True, timeout=120, check=False)
             self.assertNotEqual(0, control.returncode, "-P must break the sibling import")
             self.assertIn("ModuleNotFoundError", control.stderr)
+
+    def test_the_generation_carries_every_sibling_the_verifier_imports(self) -> None:
+        # The macOS launcher runs the generation's own copy of the verifier.
+        # A sibling import the fixture did not copy failed every launcher test
+        # on macOS only (tartci#1868); this runs on every platform.
+        generation = make_generation(Path(os.path.realpath(self.td.name)) / "imports")
+        scripts = generation / "scripts"
+        self.assertTrue((scripts / "git_object_id.py").is_file())
+        probe = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                 "import tartci_support_manifest, python_child")
+        result = subprocess.run([sys.executable, "-I", "-c", probe, str(scripts)],
+                                capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(0, result.returncode, result.stderr)
+        # Control: the same probe without the sibling fails, so it can see one.
+        os.chmod(scripts, 0o755)
+        (scripts / "git_object_id.py").unlink()
+        result = subprocess.run([sys.executable, "-I", "-c", probe, str(scripts)],
+                                capture_output=True, text=True, timeout=60, check=False)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("git_object_id", result.stderr)
+
+    def test_the_import_closure_follows_imports_transitively(self) -> None:
+        closure = local_import_closure("tartci_support_manifest.py")
+        self.assertEqual(closure[0], "tartci_support_manifest.py")
+        self.assertIn("git_object_id.py", closure)
+        self.assertEqual(len(closure), len(set(closure)))
+        # Standard-library modules are not siblings.
+        self.assertNotIn("json.py", closure)
 
     def test_a_lane_off_the_store_or_with_a_loader_variable_is_refused(self) -> None:
         for lanes in ({"x": {"environment": {"TART_HOME": "/Users/example/VMs"}}},

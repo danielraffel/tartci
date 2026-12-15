@@ -106,6 +106,9 @@ class FakeSystem(su.System):
         self.peer_store: dict[str, object] = {}
         self.peer_markers: dict[str, dict] = {}
         self.peer_waiting: dict[str, dict] = {}   # a peer's waiting.json ticket
+        # A peer's tickets as the tie-break reads them, by SSH target:
+        # {"waiting": ticket, "aside": ticket, "active": marker}; an int is an ssh exit code.
+        self.peer_places: dict[str, object] = {}
         self.peer_clock: dict[str, float] = {}
         self.peer_pool_since: dict[str, float] = {}   # mtime of a peer's pool-state file
         self.peer_paused: set[str] = set()   # peers whose self-update an operator paused
@@ -404,6 +407,13 @@ class FakeSystem(su.System):
                     return su.Result(255, "", self.peer_status_errors[peer])
                 value = self.peers.get(peer)
                 return ok(json.dumps(value)) if value else su.Result(255, "", "ssh: unreachable")
+            if a[-1] == su.PEER_PLACE_COMMAND:
+                place = self.peer_places.get(peer, {})
+                if isinstance(place, int):
+                    return su.Result(place, "", "ssh failed")
+                dump = lambda key: json.dumps(place[key]) if key in place else ""  # noqa: E731
+                return ok(f"{int(self.clock)}\n{dump('waiting')}\n{su.PLACE_ASIDE_SEPARATOR}\n"
+                          f"{dump('aside')}\n{su.PLACE_ACTIVE_SEPARATOR}\n{dump('active')}\n")
             if any(f"self-update/{name}" in a[-1]
                    for name in (su.FLEET_REFUSALS_NAME, su.LANE_CLASS_CANARIES_NAME)):
                 return ok("absent\n")  # a peer that has published nothing
@@ -1355,6 +1365,35 @@ class QueueLightTests(Base):
         self.demand(4)
         self.aside_since(NOW - su.QUEUE_HEAVY_MAX_DEFER_SECONDS + 600)
         self.assertSteppedAsideForQueue(self.apply())
+
+    def older_peer_ticket(self, hours: float = 3) -> None:
+        self.sys.peer_waiting["m5"] = {"host_id": "m5", "since": NOW - hours * 3600, "ts": NOW - 60}
+
+    def test_a_heavy_queue_publishes_no_ticket_while_yielding(self) -> None:
+        # m1, 2026-12-14: yielded to an older ticket and published its own
+        # while its queue was heavy; m5 then yielded to a host that could
+        # not take the turn.
+        self.demand(5)
+        self.older_peer_ticket()
+        self.assertSteppedAsideForQueue(self.apply())
+        self.assertIn("yielding the update turn", json.loads(
+            (self.cfg.state_dir / su.STEPPED_ASIDE_NAME).read_text())["reason"])
+
+    def test_a_light_queue_still_publishes_its_ticket_while_yielding(self) -> None:
+        # Control, same instrument: only the queue changed.
+        self.demand(0)
+        self.older_peer_ticket()
+        self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        self.assertTrue((self.cfg.state_dir / "waiting.json").exists())
+        self.assertFalse((self.cfg.state_dir / su.STEPPED_ASIDE_NAME).exists())
+
+    def test_a_heavy_queue_past_the_bound_keeps_its_ticket_while_yielding(self) -> None:
+        # At the bound the host drains anyway, so its place is real.
+        self.demand(5)
+        self.older_peer_ticket(10)
+        self.aside_since(NOW - su.QUEUE_HEAVY_MAX_DEFER_SECONDS - 60)
+        self.assertEqual(self.apply(), su.EXIT_DEFERRED)
+        self.assertTrue((self.cfg.state_dir / "waiting.json").exists())
 
     def behind_main_for(self, seconds: float) -> None:
         """The oldest undeployed commit finished its soak `seconds` ago."""
@@ -6067,6 +6106,196 @@ class PeerSshDestinationTests(Base):
         self.assertEqual((covered, missing), ({"mac": ["studio"]}, []))
         argv = self.ssh_calls()[0]
         self.assertEqual(argv[argv.index("--") + 1], "m3")
+
+
+class FloorReadAgainTests(Base):
+    """m3, 2026-12-12/13: the floor read "served elsewhere" when the drain began,
+    and `pool off --plan` refused at exit 11 after the wait, because the
+    runners it had counted exist only while they hold a job."""
+
+    LABEL = "pulp-build-pr-head"
+    TAIL = "refusing pool off: capacity for required label 'pulp-build-pr-head'"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sys.published["registrations"] = [
+            {"host_id": "m1", "repo": "Generous-Corp/pulp", "labels": ["pulp-build", self.LABEL]},
+            {"host_id": "m5", "repo": "Generous-Corp/pulp", "labels": ["pulp-build", self.LABEL]},
+        ]
+        self.sys.peers["m5"] = healthy_peer()
+        self.last_server = {"allowed": False, "reason": "last_serving_host", "findings": [
+            {"repo": "Generous-Corp/pulp", "label": self.LABEL, "verdict": "last_serving_host"}]}
+
+    def flip_floor_at_the_first_plan(self) -> None:
+        def flip() -> None:
+            self.sys.floor = self.last_server
+            self.sys.on_plan = None
+        self.sys.on_plan = flip
+
+    def drain_flags(self, *words: str) -> list[list[str]]:
+        want = ["./tartci", "pool", *words]
+        return [a for a, _ in self.sys.calls if a[:len(want)] == want
+                and ("--plan" in words or "--plan" not in a)]
+
+    def test_a_plan_refusal_after_the_wait_is_reread_and_the_update_goes_on(self) -> None:
+        self.sys.offplan = [12, 11, 0]
+        self.flip_floor_at_the_first_plan()
+        self.assertUpdated(self.apply())
+        self.assertNotIn("--allow-last-serving-host", self.drain_flags("drain")[0])
+        off = self.drain_flags("off")[-1]
+        self.assertIn("--allow-last-serving-host", off)
+        steps = json.loads(Path(self.last()["receipt"]).read_text())["steps"]
+        self.assertTrue(any("read again after pool off refused it" in s["detail"]
+                            and "on-demand supply" in s["detail"] for s in steps))
+
+    def test_the_real_pool_off_refusal_is_reread_once_too(self) -> None:
+        calls = []
+
+        def refuse_first_off() -> None:
+            calls.append(1)
+            self.sys.off_rc = 11 if len(calls) == 1 else 0
+        self.sys.on_off = refuse_first_off
+        self.sys.off_rc = 11
+        self.sys.floor = self.last_server
+        self.assertUpdated(self.apply())
+        self.assertEqual(len(calls), 2)
+
+    def test_a_peer_that_cannot_mint_keeps_the_refusal(self) -> None:
+        self.sys.offplan = [12, 11]
+        self.sys.peers["m5"] = healthy_peer(fleet_ready=False)
+        self.flip_floor_at_the_first_plan()
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.pool_state, "on")
+        self.assertFalse(self.drain_flags("off"))
+
+    def test_rereading_is_bounded(self) -> None:
+        self.sys.offplan = [11]
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(len(self.drain_flags("off", "--plan")), su.FLOOR_REREAD_LIMIT + 1)
+
+    def test_the_refusal_keeps_the_end_of_a_long_plan(self) -> None:
+        self.sys.offplan = [11]
+        self.sys.offplan_text = ("owned runner agents (disable + bootout):\n" + "    lane running\n" * 40
+                                 + self.TAIL)
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        newest = max((self.cfg.state_dir / "attempts").glob("*.json"),
+                     key=lambda path: path.stat().st_mtime_ns)
+        self.assertIn(self.TAIL, json.loads(newest.read_text())["error"])
+
+    def test_clip_refusal_is_a_no_op_on_short_text_and_keeps_both_ends(self) -> None:
+        self.assertEqual(su.clip_refusal("short"), "short")
+        clipped = su.clip_refusal("A" * 1000 + "END")
+        self.assertTrue(clipped.startswith("A" * 200))
+        self.assertTrue(clipped.endswith("END"))
+class LastServerTieBreakTests(Base):
+    """Two hosts that each read the other as their last server stay behind main
+    together (m3, 130.7 h in December 2026). After a long wait the host that
+    has waited longest goes, and only if every blocking peer's tickets can be
+    read."""
+
+    LABEL = OnDemandSupplyTests.LABEL
+    assertRefusedWithoutMutation = OnDemandSupplyTests.assertRefusedWithoutMutation
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sys.floor = {"allowed": False, "reason": "last_serving_host", "findings": [
+            {"repo": "Generous-Corp/pulp", "label": self.LABEL, "verdict": "last_serving_host"}]}
+        self.sys.published["registrations"] = [
+            {"host_id": "m1", "repo": "Generous-Corp/pulp", "labels": ["pulp-build", self.LABEL]},
+            {"host_id": "m5", "repo": "Generous-Corp/pulp", "labels": ["pulp-build", self.LABEL]},
+            {"host_id": "studio", "repo": "Generous-Corp/pulp", "labels": ["pulp-build"]},
+        ]
+        self.sys.peers["m3"] = healthy_peer()
+        # m5 publishes the label but is not ready (as on disk pressure), so
+        # nothing else covers it and this host (m1) is the last server.
+        self.sys.peers["m5"] = healthy_peer(fleet_ready=False)
+        self.since = NOW - 7 * 3600
+        # The attempt that refused kept this host's place privately.
+        su._write_json(self.cfg.state_dir / su.STEPPED_ASIDE_NAME,
+                       {"host_id": "m1", "target": T_OLD, "since": self.since,
+                        "ts": NOW - 60, "stepped_aside": True})
+
+    def test_without_the_tie_break_the_host_stays_refused_and_stepped_aside(self) -> None:
+        (self.cfg.state_dir / su.STEPPED_ASIDE_NAME).unlink()
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_the_host_that_waited_longest_takes_the_turn(self) -> None:
+        self.sys.peer_places["m5"] = {"aside": {"since": self.since + 3600}}
+        self.assertUpdated(self.apply())
+        floor = next(s for s in json.loads(Path(self.last()["receipt"]).read_text())["steps"]
+                     if s["step"] == "capacity-floor")
+        self.assertIn("tie-break", floor["detail"])
+        drain = next(a for a, _ in self.sys.calls if a[:3] == ["./tartci", "pool", "drain"])
+        self.assertIn("--allow-last-serving-host", drain)
+
+    def test_the_peer_that_waited_longer_goes_first(self) -> None:
+        self.sys.peer_places["m5"] = {"aside": {"since": self.since - 3600}}
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_a_published_ticket_older_than_this_host_also_goes_first(self) -> None:
+        self.sys.peer_places["m5"] = {"waiting": {"since": self.since - 60},
+                                      "aside": {"since": self.since + 60}}
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_an_equal_wait_goes_to_the_lower_host_id(self) -> None:
+        self.sys.peer_places["m5"] = {"aside": {"since": self.since}}
+        self.assertUpdated(self.apply())
+
+    def test_a_peer_that_is_not_waiting_does_not_contest(self) -> None:
+        self.sys.peer_places["m5"] = {}
+        self.assertUpdated(self.apply())
+
+    def test_under_six_hours_the_refusal_holds(self) -> None:
+        su._write_json(self.cfg.state_dir / su.STEPPED_ASIDE_NAME,
+                       {"host_id": "m1", "target": T_OLD, "since": NOW - 5.9 * 3600,
+                        "ts": NOW - 60, "stepped_aside": True})
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_an_unreadable_peer_keeps_the_refusal(self) -> None:
+        self.sys.peer_places["m5"] = 255
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_a_peer_mid_update_keeps_the_refusal(self) -> None:
+        self.sys.peer_places["m5"] = {"active": {"host_id": "m5", "target": T_OLD,
+                                                 "ts": self.sys.clock - 60}}
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_a_label_nobody_else_publishes_is_not_a_tie(self) -> None:
+        self.sys.published["registrations"] = [
+            r for r in self.sys.published["registrations"] if r["host_id"] != "m5"]
+        self.assertRefusedWithoutMutation("no other host publishes")
+
+    def test_a_missing_label_cannot_borrow_another_labels_blocker(self) -> None:
+        second = "pulp-build-merge-group"
+        self.sys.floor["findings"].append({"repo": "Generous-Corp/pulp", "label": second,
+                                            "verdict": "last_serving_host"})
+        self.sys.published["registrations"].append(
+            {"host_id": "m5", "repo": "Generous-Corp/pulp", "labels": ["pulp-build"]})
+        self.sys.peer_places["m5"] = {"aside": {"since": self.since + 3600}}
+        self.assertRefusedWithoutMutation("no other host publishes")
+
+    def test_a_malformed_active_marker_keeps_the_refusal(self) -> None:
+        self.sys.peer_places["m5"] = {"active": {"ts": "not-a-timestamp"}}
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_a_non_object_active_marker_keeps_the_refusal(self) -> None:
+        self.sys.peer_places["m5"] = {"active": ["malformed"]}
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_a_malformed_waiting_ticket_keeps_the_refusal(self) -> None:
+        self.sys.peer_places["m5"] = {"aside": {"since": "not-a-timestamp"}}
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_a_non_finite_waiting_ticket_keeps_the_refusal(self) -> None:
+        self.sys.peer_places["m5"] = {"aside": {"since": float("nan")}}
+        self.assertRefusedWithoutMutation("last server")
+
+    def test_a_non_finite_local_waiting_ticket_keeps_the_refusal(self) -> None:
+        su._write_json(self.cfg.state_dir / su.STEPPED_ASIDE_NAME,
+                       {"host_id": "m1", "target": T_OLD, "since": float("nan"),
+                        "ts": NOW - 60, "stepped_aside": True})
+        self.sys.peer_places["m5"] = {"aside": {"since": self.since + 3600}}
+        self.assertRefusedWithoutMutation("last server")
 
 
 class AtomicCloneTests(Base):

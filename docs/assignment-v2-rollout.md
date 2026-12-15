@@ -943,8 +943,9 @@ boundary; waiters expire on their own.
 | m3 | off | next, gated on measured Vellum wait |
 | m1 | off | after m3, same gate |
 
-m5studio's own Vellum lane carries no `last_slot_yield`, so only promotion and
-yield apply there.
+m5studio's Vellum lane carries `last_slot_yield` with `merge_group_labels`:
+while it has selected merge-group work it yields only to Pulp merge-group
+jobs, and fair share still lifts that yield when the lane is starved.
 
 ## Fallback lanes without a timer (opt-in, not enabled)
 

@@ -1401,7 +1401,9 @@ def load(path: Path) -> dict:
         second_yield = lane.get("last_slot_yield")
         if second_yield is not None:
             if (not isinstance(second_yield, dict)
-                    or set(second_yield) != {"repo", "workflow", "labels"}
+                    or not {"repo", "workflow", "labels"} <= set(second_yield)
+                    or not set(second_yield) <= {"repo", "workflow", "labels",
+                                                 "merge_group_labels"}
                     or not isinstance(second_yield["repo"], str)
                     or not REPO.fullmatch(second_yield["repo"])
                     or not isinstance(second_yield["workflow"], str)
@@ -1415,6 +1417,25 @@ def load(path: Path) -> dict:
                 fail(f"lane {lane_id}: last_slot_yield must be a table of repo "
                      "(OWNER/REPO), workflow and unique labels including "
                      f"{sorted(REQUIRED_BASE_LABELS)}")
+            # merge_group_labels: what the lane yields to while its selected
+            # class is a merge group. It may only narrow the yield (a subset of
+            # labels), keeps the required base labels, and needs a merge-group
+            # tier to mean anything.
+            mg_labels = second_yield.get("merge_group_labels")
+            if mg_labels is not None and (
+                    not isinstance(mg_labels, list)
+                    or not all(isinstance(v, str) and LABEL.fullmatch(v)
+                               for v in mg_labels)
+                    or len(mg_labels) != len(set(mg_labels))
+                    or not REQUIRED_BASE_LABELS.issubset(mg_labels)
+                    or not set(mg_labels) <= set(second_yield["labels"])
+                    or not any(str(t.get("label", "")).endswith("-merge-group")
+                               for t in lane.get("tier") or []
+                               if isinstance(t, dict))):
+                fail(f"lane {lane_id}: last_slot_yield merge_group_labels must be "
+                     "unique labels, a subset of its labels including "
+                     f"{sorted(REQUIRED_BASE_LABELS)}, on a lane with a "
+                     "*-merge-group tier")
             if lane.get("supervisors", 1) != 2 or yield_workflow is not None:
                 fail(f"lane {lane_id}: last_slot_yield needs supervisors = 2 and "
                      "no yield_to_workflow")
@@ -4003,6 +4024,9 @@ def lane_plist(
         env["TARTCI_YIELD_TO_REPO"] = second_yield["repo"]
         env["TARTCI_YIELD_TO_WORKFLOW_NAME"] = second_yield["workflow"]
         env["TARTCI_YIELD_TO_LABELS"] = ",".join(second_yield["labels"])
+        if second_yield.get("merge_group_labels"):
+            env["TARTCI_YIELD_TO_LABELS_MERGE_GROUP"] = ",".join(
+                second_yield["merge_group_labels"])
     if lane.get("yield_max_wait_seconds"):
         env["TARTCI_YIELD_MAX_WAIT_SECONDS"] = str(lane["yield_max_wait_seconds"])
     if lane.get("claim_rank"):

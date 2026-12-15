@@ -234,6 +234,10 @@ TIER_GROUP_IDS_CONFIG=""
 # Priority-aware idle gate (opt-in; see header). YIELD_WORKFLOW empty = OFF.
 YIELD_WORKFLOW="${TARTCI_YIELD_TO_WORKFLOW_NAME:-}"
 YIELD_LABELS="${TARTCI_YIELD_TO_LABELS:-}"
+# last_slot_yield merge_group_labels: the narrower priority label set this lane
+# yields to while the class it selected is a merge group (a label ending in
+# -merge-group). Empty = the same YIELD_LABELS for every class (unchanged).
+YIELD_LABELS_MERGE_GROUP="${TARTCI_YIELD_TO_LABELS_MERGE_GROUP:-}"
 # Another repository's priority work (last_slot_yield); empty = this lane's own.
 YIELD_REPO="${TARTCI_YIELD_TO_REPO:-}"
 # last_slot_yield: yield only when this boot would take the host's LAST macOS
@@ -1691,7 +1695,25 @@ last_slot_occupancy(){
   printf '%s\n' "$held"
 }
 
+# yield_labels_for_selection — the priority labels this poll yields to. A lane
+# that set merge_group_labels yields, while its selected class is a merge group,
+# only to the priority jobs those labels serve: a Vellum merge group then still
+# leaves the last slot to Pulp merge-group and release work, but no longer to a
+# Pulp PR head. Without that, Pulp's own PR-head yield to Vellum merge groups
+# (yield_pr_head_to) and this yield cancelled out, and the slot went to a Pulp
+# supervisor that has no such yield. Any other class, or the key unset, keeps
+# YIELD_LABELS.
+yield_labels_for_selection(){
+  if [ -n "$YIELD_LABELS_MERGE_GROUP" ]; then
+    case ",${selected_labels:-$LABELS}," in
+      *-merge-group,*) printf '%s\n' "$YIELD_LABELS_MERGE_GROUP"; return 0 ;;
+    esac
+  fi
+  printf '%s\n' "$YIELD_LABELS"
+}
+
 priority_demand(){
+  local yield_labels scan_suffix=""
   [ -n "$YIELD_WORKFLOW" ] || { printf '%s\n' 0; return 0; }
   if [ "$YIELD_LAST_SLOT_ONLY" = 1 ] \
      && [ "$(last_slot_occupancy)" -lt "$(( ${cap:-$(tartci_effective_cap)} - 1 ))" ]; then
@@ -1705,15 +1727,19 @@ priority_demand(){
   # advisory lane that idles during a gh outage — strictly safer than risking the
   # required gate. (`local x=$(...)` masks the substitution's exit code, so vars
   # are declared first and assigned separately so `||` actually fires.)
+  yield_labels="$(yield_labels_for_selection)"
+  # The narrower set keeps its own scan state, so neither label set's cached
+  # count answers for the other.
+  [ "$yield_labels" = "$YIELD_LABELS" ] || scan_suffix="-merge-group"
   run_scan_capture python3 "$TARTCI_ROOT/scripts/queue_scan.py" \
     --repo "${YIELD_REPO:-$REPO}" \
     --workflow "$YIELD_WORKFLOW" \
-    --labels "$YIELD_LABELS" \
+    --labels "$yield_labels" \
     --job-statuses queued,in_progress \
     --provider tart-macos-priority \
     --exclude-assigned 1 \
-    --lane-id "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}-priority" \
-    --state-file "$STATE_DIR/priority-queue-scan.json" \
+    --lane-id "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}-priority$scan_suffix" \
+    --state-file "$STATE_DIR/priority-queue-scan$scan_suffix.json" \
     --shared-cache-file "${TARTCI_SHARED_QUEUE_CACHE:-$HOME/.tartci/state/queue-discovery.json}" \
     --max-age-seconds 0 \
     --match-labels 1 \
@@ -4397,7 +4423,7 @@ if [ "$LOOP" = 1 ]; then
       tartci_slot_priority_withdraw
       tartci_vm_lease_waiter_withdraw
       note "yielding ${POLL}s (queued=$q priority_demand=$p running_macos_vms=$r/$cap) — priority lane '${YIELD_WORKFLOW}' has the slot"
-      event yielded_to_priority "workflow=$YIELD_WORKFLOW queued=$q priority_demand=$p running=$r/$cap"
+      event yielded_to_priority "workflow=$YIELD_WORKFLOW queued=$q priority_demand=$p running=$r/$cap labels=$selected_labels"
       heartbeat yielding
       sleep "$POLL"
     else
