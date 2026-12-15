@@ -305,14 +305,32 @@ ALLOWED = {
      "EndToEnd.test_two_day_old_build_cov_idle_goes_active_stays"):
         reads_profile("pulp_reapers.run()"),
     ("test_pulp_reapers.py",
+     "ScanTimeoutExclusions.test_a_timed_out_discovered_root_is_neither_listed_nor_reaped"):
+        reads_profile("pulp_reapers.run()"),
+    ("test_pulp_reapers.py",
+     "ScanTimeoutExclusions.test_a_timeout_inside_the_configured_root_skips_only_its_reapers"):
+        reads_profile("pulp_reapers.run()"),
+    ("test_pulp_reapers.py",
+     "ScanTimeoutExclusions.test_without_the_timeout_the_same_pass_runs_both"):
+        reads_profile("pulp_reapers.run()"),
+    ("test_pulp_reapers.py",
+     "ReaperFailureEscalation.test_alerts_on_the_third_consecutive_failed_pass_and_resets_on_success"):
+        reads_profile("pulp_reapers.run()"),
+    ("test_pulp_reapers.py",
      "VolumeStallGuards.test_explicit_skip_does_not_materialize_or_invoke_a_reaper"):
         "3.11-only: builds a temporary [reclaim] profile with tomllib to verify fail-closed skipping",
     ("test_pulp_reapers.py",
      "VolumeStallGuards.test_expired_pass_deadline_skips_reapers_fail_closed"):
         "3.11-only: builds a temporary [reclaim] profile with tomllib to verify pass-deadline skipping",
     ("test_pulp_reapers.py",
-     "VolumeStallGuards.test_scan_timeout_overlapping_configured_root_returns_a_skip_reason"):
+     "VolumeStallGuards.test_scan_timeout_of_configured_root_returns_a_skip_reason"):
         "3.11-only: builds a temporary [reclaim] profile with tomllib to verify path overlap evidence",
+    ("test_pulp_reapers.py",
+     "VolumeStallGuards.test_scan_timeout_of_ancestor_of_configured_root_does_not_skip_reapers"):
+        "3.11-only: builds a temporary [reclaim] profile with tomllib to verify an ancestor timeout does not skip the reapers",
+    ("test_pulp_reapers.py",
+     "VolumeStallGuards.test_nested_timeout_does_not_skip_reapers"):
+        "3.11-only: builds a temporary [reclaim] profile with tomllib to verify a nested timeout does not skip the reapers",
     ("test_pulp_reapers.py",
      "VolumeStallGuards.test_timeout_on_an_unrelated_root_does_not_skip_reapers"):
         "3.11-only: builds a temporary [reclaim] profile with tomllib to verify unrelated roots remain eligible",

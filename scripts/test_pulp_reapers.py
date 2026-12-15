@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -240,13 +241,27 @@ class VolumeStallGuards(Isolated):
     """A wedged scan root must not start another potentially wedged Git walk."""
 
     @testing_support.requires_tomllib
-    def test_scan_timeout_overlapping_configured_root_returns_a_skip_reason(self):
+    def test_scan_timeout_of_configured_root_returns_a_skip_reason(self):
         repo = PulpRepo(self.tmp)
         profile = repo.profile(self.tmp / "p.toml")
         reason = pr.skip_reason_for_scan_timeouts(
-            [str(repo.worktrees / "nested"), str(self.tmp / "unrelated")], profile)
+            [str(repo.worktrees), str(self.tmp / "unrelated")], profile)
         self.assertIn("configured Pulp root overlaps timed-out scan path", reason)
-        self.assertIn(str(repo.worktrees / "nested"), reason)
+        self.assertIn(str(repo.worktrees), reason)
+
+    @testing_support.requires_tomllib
+    def test_scan_timeout_of_ancestor_of_configured_root_does_not_skip_reapers(self):
+        repo = PulpRepo(self.tmp)
+        profile = repo.profile(self.tmp / "p.toml")
+        reason = pr.skip_reason_for_scan_timeouts([str(repo.worktrees.parent)], profile)
+        self.assertIsNone(reason)
+
+    @testing_support.requires_tomllib
+    def test_nested_timeout_does_not_skip_reapers(self):
+        repo = PulpRepo(self.tmp)
+        profile = repo.profile(self.tmp / "p.toml")
+        reason = pr.skip_reason_for_scan_timeouts([str(repo.worktrees / "nested")], profile)
+        self.assertIsNone(reason)
 
     @testing_support.requires_tomllib
     def test_timeout_on_an_unrelated_root_does_not_skip_reapers(self):
@@ -932,6 +947,149 @@ class DiscoveredPulpRoots(Isolated):
         self.assertFalse(kept.exists(), log)
         extra = [r for r in out["runs"] if r.get("reason") == "discovered_pulp_root"]
         self.assertEqual(extra[0]["exit_code"], 0, log)
+
+
+class ReaperOutputCleanup(Isolated):
+    """A reaper whose descendant keeps the output pipe open cannot hang the pass."""
+
+    def fake_reaper(self, body: str) -> pathlib.Path:
+        script = self.tmp / "checkout" / "tools" / "scripts" / "fake_reaper.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text(body)
+        return script
+
+    def run_bounded(self, script: pathlib.Path, timeout_s: float, wait_s: float = 40.0):
+        result: dict = {}
+        thread = threading.Thread(target=lambda: result.update(self.quiet(
+            pr.run_reaper, script, fix=False, worktrees_root=str(self.tmp),
+            measure_path=self.tmp, timeout_s=timeout_s)[0]), daemon=True)
+        started = time.time()
+        thread.start()
+        thread.join(wait_s)
+        return result, thread.is_alive(), time.time() - started
+
+    def test_a_timed_out_reaper_and_its_pipe_holding_descendants_are_killed(self):
+        pids = self.tmp / "pids"
+        script = self.fake_reaper(
+            f"#!/bin/bash\n(sleep 300 & echo $! >> '{pids}'; wait) &\n"
+            f"echo $! >> '{pids}'\nsleep 300\n")
+        self.addCleanup(self.kill_recorded, pids)
+        record, hung, elapsed = self.run_bounded(script, timeout_s=1.0)
+        self.assertFalse(hung, "run_reaper did not return: the output pipe was held open")
+        self.assertIsNone(record["exit_code"])
+        self.assertIn("timed out after 1s", record["error"])
+        self.assertNotIn("output_abandoned", record)
+        self.assertLess(elapsed, 20.0)
+
+    def test_a_pipe_held_beyond_the_kill_is_abandoned_and_recorded(self):
+        # A descendant in its own session escapes the process-group kill.
+        pids = self.tmp / "pids"
+        script = self.fake_reaper(
+            f"#!/bin/bash\n/usr/bin/python3 -c \"import os,subprocess,sys;"
+            f"p=subprocess.Popen(['sleep','300'],start_new_session=True);"
+            f"open('{pids}','a').write(str(p.pid)+chr(10))\"\nexit 0\n")
+        self.addCleanup(self.kill_recorded, pids)
+        record, hung, elapsed = self.run_bounded(script, timeout_s=30.0)
+        self.assertFalse(hung, "run_reaper did not return: the output pipe was held open")
+        self.assertIn("output_abandoned", record)
+        self.assertIn("output pipe still open", record["error"])
+
+    def kill_recorded(self, path: pathlib.Path) -> None:
+        for line in (path.read_text().split() if path.exists() else []):
+            try:
+                os.kill(int(line), 9)
+            except (ProcessLookupError, ValueError):
+                pass
+
+
+class ScanTimeoutExclusions(Isolated):
+    """A timed-out scan path is not listed or reaped again; the rest of the pass runs."""
+
+    recorder = DiscoveredPulpRoots.recorder
+    other_root_worktree = DiscoveredPulpRoots.other_root_worktree
+    extra_runs = DiscoveredPulpRoots.extra_runs
+    run_with = DiscoveredPulpRoots.run_with
+
+    @testing_support.requires_tomllib
+    def test_a_timed_out_discovered_root_is_neither_listed_nor_reaped(self):
+        repo = PulpRepo(self.tmp)
+        boot_code = self.tmp / "boot-code"
+        self.other_root_worktree(repo, boot_code, "wt")
+        calls, reaper = self.recorder()
+        profile = repo.profile(self.tmp / "p.toml")
+        out, _ = self.quiet(pr.run, fix=True, profile=profile, state_dir=self.state,
+                            reaper=reaper, discovered_roots=[boot_code],
+                            timed_out_paths=[str(boot_code)])
+        self.assertEqual(self.extra_runs(calls, [boot_code]), [], calls)
+        self.assertEqual(out["discovery"]["skipped"], [str(os.path.realpath(boot_code))])
+        self.assertIn("timed-out scan path", out["discovery"]["reason"])
+        self.assertTrue([c for c in calls if c[1] == str(repo.worktrees)], "the pass still ran")
+
+    @testing_support.requires_tomllib
+    def test_a_timeout_inside_the_configured_root_skips_only_its_reapers(self):
+        repo = PulpRepo(self.tmp)
+        boot_code = self.tmp / "boot-code"
+        self.other_root_worktree(repo, boot_code, "wt")
+        calls, reaper = self.recorder()
+        profile = repo.profile(self.tmp / "p.toml")
+        out, _ = self.quiet(pr.run, fix=True, profile=profile, state_dir=self.state,
+                            reaper=reaper, discovered_roots=[boot_code],
+                            timed_out_paths=[str(repo.worktrees / "nested")])
+        self.assertFalse([c for c in calls if c[1] == str(repo.worktrees)], calls)
+        self.assertIn("timed-out scan path", out["skipped"]["clean_build_cov"])
+        self.assertEqual(len(self.extra_runs(calls, [boot_code])), 1, "other roots still run")
+
+    @testing_support.requires_tomllib
+    def test_without_the_timeout_the_same_pass_runs_both(self):
+        repo = PulpRepo(self.tmp)
+        boot_code = self.tmp / "boot-code"
+        self.other_root_worktree(repo, boot_code, "wt")
+        calls, out, _ = self.run_with(repo, [boot_code])
+        self.assertTrue([c for c in calls if c[1] == str(repo.worktrees)], calls)
+        self.assertEqual(len(self.extra_runs(calls, [boot_code])), 1, calls)
+
+
+class ReaperFailureEscalation(Isolated):
+    """Three failing passes alert; one does not, and the receipt names the real error."""
+
+    def failing_reaper(self, exit_code, error):
+        def reaper(script, **kwargs):
+            record = {"reaper": script.stem, "exit_code": exit_code,
+                      "reclaimed_bytes": 0, "worktrees_root": kwargs["worktrees_root"]}
+            if error:
+                record["error"] = error
+            return record
+        return reaper
+
+    def one_pass(self, repo, args, reaper):
+        profile = repo.profile(self.tmp / "p.toml")
+        pulp, _ = self.quiet(pr.run, fix=True, profile=profile, state_dir=self.state,
+                             reaper=reaper)
+        receipt = {"started_ts": 1.0, "mode": "fix", "priority": "darwin_background",
+                   "pulp_reapers": pulp}
+        self.quiet(dr.record_pass, args, receipt, 0, stream=io.StringIO())
+        return receipt["pulp_reapers"]
+
+    @testing_support.requires_tomllib
+    def test_alerts_on_the_third_consecutive_failed_pass_and_resets_on_success(self):
+        repo = PulpRepo(self.tmp)
+        args = dr.build_parser().parse_args(["--state-dir", str(self.state)])
+        failing = self.failing_reaper(None, "timed out after 7200s and was killed")
+        first = self.one_pass(repo, args, failing)
+        self.assertEqual(first["consecutive_failures"], 1)
+        self.assertIsNone(first.get("error"), "one failed pass must not alert")
+        self.assertIn("timed out after 7200s", first["last_error"])
+        second = self.one_pass(repo, args, failing)
+        self.assertEqual(second["consecutive_failures"], 2)
+        self.assertIsNone(second.get("error"))
+        third = self.one_pass(repo, args, failing)
+        self.assertEqual(third["consecutive_failures"], 3)
+        self.assertIn("3 consecutive passes", third["error"])
+        self.assertIn("timed out after 7200s", third["last_error"])
+        healthy = self.one_pass(repo, args, self.failing_reaper(0, None))
+        self.assertEqual(healthy["consecutive_failures"], 0)
+        self.assertIsNone(healthy.get("error"))
+        self.assertIsNone(healthy["last_error"])
 
 
 class DiskReclaimIntegration(Isolated):

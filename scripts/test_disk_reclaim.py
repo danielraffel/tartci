@@ -986,6 +986,10 @@ class UsedPercentPressureTests(unittest.TestCase):
     BASE = ("--min-age-days", "30", "--pressure-min-age-days", "7",
             "--pressure-free-gb", "0")
 
+    def test_launchd_defaults_to_the_ninety_percent_pressure_floor(self):
+        with unittest.mock.patch.dict(os.environ, {"TARTCI_LAUNCHD": "1"}, clear=True):
+            self.assertEqual(dr.build_parser().parse_args([]).pressure_used_percent, 90.0)
+
     def test_a_volume_over_the_used_percent_takes_the_short_gate(self):
         path = make_build_tree(self.root / "wt" / "build", age_days=10)
         # Any real volume is more than 0.0001% used.
@@ -1958,6 +1962,22 @@ class BackgroundPriorityTests(unittest.TestCase):
                       events["reclaim_pass"]["detail"])
         self.assertEqual(events["merged_worktrees"]["fields"]["removed"], 2)
         self.assertIn("1 holding unpushed work", events["merged_worktrees"]["detail"])
+
+    def test_reaper_failures_page_through_the_existing_error_field(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = dr.build_parser().parse_args(["--state-dir", tmp])
+            state = pathlib.Path(tmp)
+            (state / dr.RECEIPT_NAME).write_text(json.dumps({
+                "pulp_reapers": {"consecutive_failures": 2}}))
+            receipt = {"started_ts": 1.0, "mode": "fix", "priority": "darwin_background",
+                       "pulp_reapers": {"enabled": True, "runs": [
+                           {"reaper": "clean_worktree_builds", "exit_code": None,
+                            "error": "timed out after 7200s and was killed",
+                            "reclaimed_bytes": 0}], "reclaimed_bytes": 0}}
+            dr.record_pass(args, receipt, 0, stream=io.StringIO())
+            self.assertEqual(receipt["pulp_reapers"]["consecutive_failures"], 3)
+            self.assertIn("3 consecutive passes", receipt["pulp_reapers"]["error"])
+            self.assertIn("timed out after 7200s", receipt["pulp_reapers"]["last_error"])
 
     def test_leave_background_restores_normal_priority(self) -> None:
         calls = []

@@ -1249,7 +1249,11 @@ def record_pass(args: argparse.Namespace, receipt: dict[str, Any],
     stream = sys.stderr if stream is None else stream
     pulp = receipt.get("pulp_reapers")
     if isinstance(pulp, dict) and pulp.get("enabled"):
-        failed = bool(pulp.get("error")) or not pulp.get("runs")
+        alert_threshold = 3
+        runs = pulp.get("runs") or []
+        failed_runs = [run for run in runs
+                       if run.get("error") or run.get("exit_code") not in (0, None)]
+        failed = bool(pulp.get("error")) or not runs or bool(failed_runs)
         previous = 0
         try:
             previous_receipt = json.loads((state_dir(args) / RECEIPT_NAME).read_text())
@@ -1258,8 +1262,16 @@ def record_pass(args: argparse.Namespace, receipt: dict[str, Any],
         except (OSError, ValueError, TypeError):
             pass
         pulp["consecutive_failures"] = previous + 1 if failed else 0
-        pulp["last_error"] = (pulp.get("error") or pulp.get("reason")
-                               or "reapers did not run") if failed else None
+        failure_detail = None
+        if failed_runs:
+            run = failed_runs[0]
+            failure_detail = run.get("error") or (
+                f"{run.get('reaper', 'reaper')} exited {run.get('exit_code')}")
+        pulp["last_error"] = (pulp.get("error") or failure_detail
+                               or pulp.get("reason") or "reapers did not run") if failed else None
+        if failed and pulp["consecutive_failures"] >= alert_threshold and not pulp.get("error"):
+            pulp["error"] = (f"Pulp reapers failed for {pulp['consecutive_failures']} "
+                             "consecutive passes")
     summary = pass_summary(receipt, code)
     event = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(summary["finished_ts"])),
@@ -1323,11 +1335,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pressure-free-gb", type=float,
                         default=float(os.environ.get("TARTCI_RECLAIM_PRESSURE_FREE_GB", "200")),
                         help="free space below which the shorter age gate applies (default 200)")
+    default_pressure_percent = "90" if os.environ.get("TARTCI_LAUNCHD") == "1" else "0"
     parser.add_argument("--pressure-used-percent", type=float,
-                        default=float(os.environ.get("TARTCI_RECLAIM_PRESSURE_USED_PERCENT", "0")),
+                        default=float(os.environ.get("TARTCI_RECLAIM_PRESSURE_USED_PERCENT",
+                                                     default_pressure_percent)),
                         help="also apply the shorter age gate on a volume at least this "
-                             "percent used (default 0: off; the installed agent sets it "
-                             "below the readiness disk_pressure limit)")
+                             "percent used (default 90 in the installed launchd agent, "
+                             "0 (off) in manual runs; set below the readiness "
+                             "disk_pressure limit)")
     parser.add_argument("--pressure-min-age-days", type=float,
                         default=float(os.environ.get("TARTCI_RECLAIM_PRESSURE_MIN_AGE_DAYS", "7")),
                         help="age gate used under disk pressure (default 7)")
@@ -1637,6 +1652,7 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
     pulp = pulp_reapers.run(
         fix=args.fix, state_dir=state_dir(args), discovered_roots=roots,
         deadline=pulp_reapers_deadline(), skip_reason=pulp_skip,
+        timed_out_paths=list(SCAN_TIMEOUTS),
         pressure_used_percent=args.pressure_used_percent)
     receipt["pulp_reapers"] = pulp
     # Finished git checkouts agents left in /tmp (tmp_checkouts.py for the
