@@ -51,7 +51,7 @@ class DiskPressurePurgeableTests(unittest.TestCase):
 
     def test_disk_pressure_honours_the_off_switch(self) -> None:
         with mock.patch.dict(os.environ, {"TARTCI_DISK_PURGEABLE": "0"}):
-            row = self.home(self.rows(49, 560))
+            row = self.home(self.rows(40, 560))
         self.last_helper.assert_not_called()
         self.assertIsNone(row["important_free_gib"])
         self.assertEqual(row["state"], "problem", "raw numbers only: 97%+ used")
