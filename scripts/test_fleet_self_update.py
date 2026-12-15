@@ -6048,9 +6048,12 @@ class StuckAlarmTests(Base):
                        {"at": at, "paused_at": at, "reason": reason,
                         "expires_at": su._iso(NOW + 400 * self.HOURS)})
 
-    def behind(self, hours: float, error: str = "this host is the last server of x") -> None:
+    def behind(self, hours: float, error: str = "this host is the last server of x", *,
+               measured_ago: float = 60, installed: str | None = None) -> None:
         su._write_json(self.cfg.state_dir / "skew.json",
-                       {"state": "behind", "behind": 3, "installed": "a" * 40,
+                       {"state": "behind", "behind": 3,
+                        "installed": installed or su.installed_commit(self.cfg)[0],
+                        "measured_at": su._iso(NOW - measured_ago),
                         "oldest_undeployed": su._iso(NOW - hours * self.HOURS - self.cfg.soak_seconds)})
         su._write_json(self.cfg.state_dir / "attempts" / "20270099.json",
                        {"mode": "apply", "status": "refused", "error": error,
@@ -6095,6 +6098,36 @@ class StuckAlarmTests(Base):
         self.behind(5)
         self.alarm(NOW)
         self.assertEqual(self.sent, [])
+
+    def test_a_stale_measured_at_does_not_page_behind(self) -> None:
+        self.behind(22, measured_ago=3 * 3600 + 60)
+        self.assertEqual(self.alarm(NOW), {})
+        self.assertEqual(self.sent, [])
+
+    def test_a_missing_measured_at_does_not_page_behind(self) -> None:
+        self.behind(22)
+        path = self.cfg.state_dir / "skew.json"
+        value = json.loads(path.read_text())
+        del value["measured_at"]
+        su._write_json(path, value)
+        self.assertEqual(self.alarm(NOW), {})
+
+    def test_a_mismatched_installed_commit_does_not_page_behind(self) -> None:
+        self.behind(22, installed="9" * 40)
+        self.assertEqual(self.alarm(NOW), {})
+        self.assertEqual(self.sent, [])
+
+    def test_a_mismatched_behind_skew_fallback_does_not_page(self) -> None:
+        self.behind(22, installed="9" * 40)
+        skew = self.cfg.state_dir / "skew.json"
+        (self.cfg.state_dir / su.BEHIND_SKEW_NAME).write_text(skew.read_text())
+        skew.write_text(json.dumps({"state": "unknown", "measured_at": su._iso(NOW)}))
+        self.assertEqual(self.alarm(NOW), {})
+
+    def test_a_fresh_matching_behind_skew_still_pages_after_six_hours(self) -> None:
+        self.behind(7, measured_ago=3600)
+        self.assertEqual(self.alarm(NOW)["kind"], "behind")
+        self.assertEqual(len(self.sent), 1)
 
     def test_a_current_host_never_pages(self) -> None:
         su._write_json(self.cfg.state_dir / "skew.json", {"state": "current"})

@@ -7596,6 +7596,8 @@ def deferred_alarm_line(state_dir: Path, now: float | None = None) -> str | None
 # hundreds of refusals in the log.
 STUCK_ALARM_SECONDS = 6 * 3600
 STUCK_KINDS = ("halted", "paused", "behind")
+# A saved skew older than this was not measured by the run that is asking.
+STUCK_SKEW_MAX_AGE_SECONDS = 3 * SKEW_REFRESH_S
 STUCK_COMMANDS = {
     "halted": "tartci fleet-macos self-update --clear-halt",
     "paused": "tartci fleet-macos self-update --resume",
@@ -7607,6 +7609,20 @@ RELAY_UNSET = ("self-update: STUCK ALARM NOT DELIVERED: TARTCI_LEAD_RELAY_COMMAN
 
 def _stuck_state(state_dir: Path, kind: str) -> Path:
     return state_dir / f"self-update-stuck-{kind}-lead-relay.json"
+
+
+def _trusted_skew(cfg: Config, skew: dict, now: float) -> dict:
+    """The saved skew when it is recent and was measured against the commit
+    this host runs now, else {}. An old behind reading must not page a host
+    that has since caught up, or whose post-apply skew write failed."""
+    measured = _ts(skew.get("measured_at"))
+    if not measured or not 0 <= now - measured <= STUCK_SKEW_MAX_AGE_SECONDS:
+        return {}
+    try:
+        running = installed_commit(cfg)[0]
+    except Exception:  # noqa: BLE001 - without proof of provenance, do not page
+        return {}
+    return skew if skew.get("installed") and skew["installed"] == running else {}
 
 
 def stuck_condition(cfg: Config, now: float) -> tuple[str, float, str] | None:
@@ -7627,11 +7643,12 @@ def stuck_condition(cfg: Config, now: float) -> tuple[str, float, str] | None:
     if value is not None and now < _pause_expiry(value):
         since = _ts(value.get("paused_at") or value.get("at")) or now
         return "paused", since, f"paused by operator: {value['reason']}"[:400]
-    skew = _read_json(state_dir / "skew.json") or {}
+    skew = _trusted_skew(cfg, _read_json(state_dir / "skew.json") or {}, now)
     behind = behind_main_seconds(skew, cfg.soak_seconds, now)
     if behind is None:
-        behind = behind_main_seconds(_read_json(state_dir / BEHIND_SKEW_NAME) or {},
-                                     cfg.soak_seconds, now)
+        behind = behind_main_seconds(
+            _trusted_skew(cfg, _read_json(state_dir / BEHIND_SKEW_NAME) or {}, now),
+            cfg.soak_seconds, now)
     if behind is not None and behind > 0:
         refusals = [v for _, v in _attempts(state_dir)
                     if v.get("mode") == "apply" and v.get("status") != "succeeded"]
