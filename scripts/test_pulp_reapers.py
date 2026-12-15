@@ -240,13 +240,20 @@ class VolumeStallGuards(Isolated):
     """A wedged scan root must not start another potentially wedged Git walk."""
 
     @testing_support.requires_tomllib
-    def test_scan_timeout_overlapping_configured_root_returns_a_skip_reason(self):
+    def test_scan_timeout_of_configured_root_returns_a_skip_reason(self):
         repo = PulpRepo(self.tmp)
         profile = repo.profile(self.tmp / "p.toml")
         reason = pr.skip_reason_for_scan_timeouts(
-            [str(repo.worktrees / "nested"), str(self.tmp / "unrelated")], profile)
+            [str(repo.worktrees), str(self.tmp / "unrelated")], profile)
         self.assertIn("configured Pulp root overlaps timed-out scan path", reason)
-        self.assertIn(str(repo.worktrees / "nested"), reason)
+        self.assertIn(str(repo.worktrees), reason)
+
+    @testing_support.requires_tomllib
+    def test_nested_timeout_quarantines_only_that_subtree(self):
+        repo = PulpRepo(self.tmp)
+        profile = repo.profile(self.tmp / "p.toml")
+        self.assertIsNone(pr.skip_reason_for_scan_timeouts(
+            [str(repo.worktrees / "nested")], profile))
 
     @testing_support.requires_tomllib
     def test_timeout_on_an_unrelated_root_does_not_skip_reapers(self):

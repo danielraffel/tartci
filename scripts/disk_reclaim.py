@@ -1249,7 +1249,10 @@ def record_pass(args: argparse.Namespace, receipt: dict[str, Any],
     stream = sys.stderr if stream is None else stream
     pulp = receipt.get("pulp_reapers")
     if isinstance(pulp, dict) and pulp.get("enabled"):
+        alert_threshold = 3
         failed = bool(pulp.get("error")) or not pulp.get("runs")
+        failed = failed or any(run.get("exit_code") not in (0, None)
+                               for run in pulp.get("runs") or [])
         previous = 0
         try:
             previous_receipt = json.loads((state_dir(args) / RECEIPT_NAME).read_text())
@@ -1260,6 +1263,9 @@ def record_pass(args: argparse.Namespace, receipt: dict[str, Any],
         pulp["consecutive_failures"] = previous + 1 if failed else 0
         pulp["last_error"] = (pulp.get("error") or pulp.get("reason")
                                or "reapers did not run") if failed else None
+        if failed and pulp["consecutive_failures"] >= alert_threshold and not pulp.get("error"):
+            pulp["error"] = (f"Pulp reapers failed for {pulp['consecutive_failures']} "
+                             "consecutive passes")
     summary = pass_summary(receipt, code)
     event = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(summary["finished_ts"])),
@@ -1323,8 +1329,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pressure-free-gb", type=float,
                         default=float(os.environ.get("TARTCI_RECLAIM_PRESSURE_FREE_GB", "200")),
                         help="free space below which the shorter age gate applies (default 200)")
+    default_pressure_percent = "90" if os.environ.get("TARTCI_LAUNCHD") == "1" else "0"
     parser.add_argument("--pressure-used-percent", type=float,
-                        default=float(os.environ.get("TARTCI_RECLAIM_PRESSURE_USED_PERCENT", "0")),
+                        default=float(os.environ.get("TARTCI_RECLAIM_PRESSURE_USED_PERCENT",
+                                                     default_pressure_percent)),
                         help="also apply the shorter age gate on a volume at least this "
                              "percent used (default 0: off; the installed agent sets it "
                              "below the readiness disk_pressure limit)")

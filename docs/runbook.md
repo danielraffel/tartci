@@ -4472,8 +4472,13 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   (tools/scripts + tools/ci) under `~/.tartci/state/reclaim/pulp-reapers` and
   runs Pulp's `clean_build_cov.sh --yes` every pass and
   `clean_worktree_builds.sh --yes` while the `worktrees_root` volume is under
-  pressure, both with `PULP_WORKTREES_ROOT=worktrees_root`. Pressure is the
-  test disk_reclaim applies to its own build dirs: below `pressure_free_gb`
+  pressure, both with `PULP_WORKTREES_ROOT=worktrees_root`.
+  The free-space trigger remains 200 GiB, matching the existing VM and
+  coverage headroom rationale. The percentage trigger changed from the
+  command's old default of off (0%) to 90% used, below the fleet readiness
+  92% disk-pressure limit. This catches a large volume with hundreds of GiB
+  free while retaining the 200 GiB floor for smaller volumes. The same test
+  disk_reclaim applies to its own build dirs: below `pressure_free_gb`
   free, or at least `TARTCI_RECLAIM_PRESSURE_USED_PERCENT` used (90 in the
   installed agent), so a multi-TiB volume at 92% with ~290 GiB free still
   counts. The skip reason in the receipt names both measures. Their own
