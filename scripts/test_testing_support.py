@@ -44,17 +44,17 @@ class CiLaneTests(unittest.TestCase):
         self.assertNotIn("! python3 -c 'import tomllib'", job)
         self.assertIn("python3 -m unittest discover -s scripts -p 'test_*.py'", job)
 
-    def test_only_pull_request_runs_are_superseded(self) -> None:
+    def test_pull_request_and_main_runs_are_superseded_but_not_merge_group(self) -> None:
         text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-        # A shared group would drop pending main runs even without
-        # cancel-in-progress, so non-PR events must key on the run id.
+        # merge_group runs must key on the run id: a shared group would drop
+        # pending queued runs even without cancel-in-progress.
         self.assertIn(
-            "group: ${{ github.workflow }}-${{ github.event_name == 'pull_request'"
+            "group: ${{ github.workflow }}-${{ github.event_name != 'merge_group'"
             " && github.ref || github.run_id }}",
             text,
         )
         self.assertIn(
-            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}", text
+            "cancel-in-progress: ${{ github.event_name != 'merge_group' }}", text
         )
 
 

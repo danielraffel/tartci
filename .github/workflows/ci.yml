@@ -24,13 +24,16 @@ env:
   GIT_CONFIG_KEY_1: gc.auto
   GIT_CONFIG_VALUE_1: "0"
 
-# A new push to a pull request supersedes the run for its previous head, so
-# that run is cancelled. Every other event gets a group of its own (keyed by
-# run id): a group holds at most one pending run and drops older pending ones
-# even without cancel-in-progress, so sharing a group would drop main runs.
+# A new push to a pull request supersedes the run for its previous head, and a
+# new commit on main supersedes the still-running run for the previous main
+# commit (every main commit already passed its own PR run, so the tip run is
+# the one that matters when merges land minutes apart). merge_group runs get a
+# group of their own (keyed by run id): a group holds at most one pending run
+# and drops older pending ones even without cancel-in-progress, so sharing a
+# group would drop queued runs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name != 'merge_group' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 jobs:
   lint:
