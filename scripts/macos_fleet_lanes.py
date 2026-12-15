@@ -3067,6 +3067,15 @@ import disk_available  # noqa: E402
 from disk_available import DISK_RAW_FLOOR_BYTES, important_free_bytes  # noqa: E402,F401
 
 
+# A volume over its percent limit is a readiness problem only while it also has
+# less free space than one more VM needs (the lease's own floor plus one VM's
+# growth, disk_headroom). A 4 TB store at 94% used still has hundreds of GiB
+# free: m5studio's 232 GiB free at 93.8% kept fleet_ready false on 2026-12-14
+# and made peers refuse to update as the last server.
+import disk_headroom  # noqa: E402
+DISK_PERCENT_RULE_MIN_FREE_GIB = disk_headroom.DEFAULT_FLOOR_GB + disk_headroom.DEFAULT_GROWTH_GB
+
+
 def disk_pressure(config: Path, home: Path | None = None) -> list[dict]:
     """Used % of the VM store volume (host.tart_home) and the home volume.
 
@@ -3108,7 +3117,8 @@ def disk_pressure(config: Path, home: Path | None = None) -> list[dict]:
         available, below_floor = measured["available_bytes"], measured["below_raw_floor"]
         percent = 100.0 * (usage.total - available) / usage.total if usage.total else 0.0
         limit = DISK_PROBLEM_PERCENT if role == "vm_store" else HOME_DISK_PROBLEM_PERCENT
-        state = ("problem" if percent >= limit or below_floor
+        roomy = available / 1024 ** 3 >= DISK_PERCENT_RULE_MIN_FREE_GIB
+        state = ("problem" if below_floor or (percent >= limit and not roomy)
                  else "warn" if percent >= DISK_WARN_PERCENT else "ok")
         rows.append({"role": role, "path": str(path), "state": state,
                      "used_percent": round(percent, 1),
@@ -3247,9 +3257,11 @@ def fleet_readiness(
                            f"{disk['important_free_gib']} GiB available for important usage) "
                            + (f"(raw free under {DISK_RAW_FLOOR_BYTES // 1024 ** 3} GiB)"
                               if disk.get("below_raw_floor") else
-                              f"(>= {DISK_PROBLEM_PERCENT}% stalls I/O on this volume)"
+                              f"(>= {DISK_PROBLEM_PERCENT}% stalls I/O on this volume and under "
+                              f"{DISK_PERCENT_RULE_MIN_FREE_GIB} GiB is free)"
                               if disk["role"] == "vm_store" else
-                              f"(>= {HOME_DISK_PROBLEM_PERCENT}% fails builds with ENOSPC)")),
+                              f"(>= {HOME_DISK_PROBLEM_PERCENT}% fails builds with ENOSPC and under "
+                              f"{DISK_PERCENT_RULE_MIN_FREE_GIB} GiB is free)")),
             })
     if participating != (pool_state == "on"):
         problems.append({
