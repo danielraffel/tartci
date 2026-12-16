@@ -56,7 +56,8 @@ class FairShareCase(unittest.TestCase):
         self.env = {
             k: v for k, v in os.environ.items()
             if not k.startswith(("TARTCI_RANK_VM_WAITERS", "TARTCI_VM_WAITER_FRESH_SECS",
-                                 "TARTCI_FAIR_SHARE_AFTER_SECS"))
+                                 "TARTCI_FAIR_SHARE_AFTER_SECS",
+                                 "TARTCI_FAIR_SHARE_CLAIM_SECS"))
         }
         self.env["TARTCI_FLEET_PROFILE"] = str(self.profile)
         self.knobs()
@@ -706,6 +707,17 @@ class YieldClaimWindowTests(FairShareCase):
         self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
         self.assertEqual(self.stamp_of("waiter-vellum"), stamp)
 
+    def test_a_probe_that_may_be_overridden_does_not_stamp(self) -> None:
+        """--no-stamp: the shell's queue-head scan may still cancel the yield."""
+        self.yielding_host()
+        rc, body = self.run_json(LEASE_FIT, "--cores", "6", "--priority", "110", "--repo", PULP,
+                                 "--demand-since", "0", "--no-stamp", *self.common())
+        self.assertEqual((rc, body["verdict"]), (5, "yield"), body)
+        self.assertIsNone(self.stamp_of("waiter-vellum"))
+        rc, body = self.fit("110", PULP)
+        self.assertEqual((rc, body["verdict"]), (5, "yield"), body)
+        self.assertIsNotNone(self.stamp_of("waiter-vellum"))
+
     def test_an_unclaimed_yield_lapses_and_the_slot_is_used(self) -> None:
         self.yielding_host()
         self.set_stamp("waiter-vellum", int(time.time()) - self.CLAIM - 10)
@@ -1005,9 +1017,6 @@ class LinuxVmIsNotASlotTests(unittest.TestCase):
         self.assertFalse(fair_share.contended(PULP, [], linux))
         self.assertTrue(fair_share.contended(PULP, [{"command_kind": VM_KIND, "repo": VELLUM}], []))
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class SlotLendingWaiterModelTests(unittest.TestCase):
     """The waiter simulation uses the admission model acquire uses.
@@ -1075,3 +1084,64 @@ class SlotLendingWaiterModelTests(unittest.TestCase):
         self.assertIsNotNone(blocker)
         self.assertEqual(blocker["id"], "waiter-vellum")
         self.assertIsNone(self.ranked(lending=False))
+
+
+class ProposedGuestKindTests(FairShareCase):
+    """The proposed guest's real kind reaches the waiter simulation.
+
+    14 cores, two macOS slots, a 6-core non-gate budget, lending on. A starved
+    Vellum waiter wants 4 cores. Two 4-core guests fit with lending (the one
+    that takes the last slot is held to the host totals), so the first guest
+    must not be deferred to the waiter: the waiter still fits after it. If the
+    proposed guest has no macOS kind it is invisible to the lending check and
+    the waiter is judged against 6 cores (4 + 4 > 6), a false deferral.
+    """
+
+    LEND = ("--vm-slot-lending", "on", "--macos-vm-cap", "2")
+
+    def starved_waiter(self) -> int:
+        self.knobs(fair=AFTER)
+        starved = self.now - 4 * 3600
+        self.assertEqual(
+            self.run_json(LEASES, "wait", "--id", "waiter-vellum", "--cores", "4",
+                          "--priority", "vm", "--kind", VM_KIND, "--lane", "waiter-vellum",
+                          "--pid", str(os.getpid()), "--repo", VELLUM,
+                          "--demand-since", str(starved), *self.common(), *self.LEND)[0], 0)
+        return starved
+
+    def test_acquire_does_not_defer_a_guest_the_waiter_fits_after(self) -> None:
+        self.starved_waiter()
+        rc, body = self.leases("acquire", "--id", "vm-pulp", "--cores", "4", "--priority", "vm",
+                               "--kind", VM_KIND, "--pid", str(os.getpid()),
+                               "--disk-path", str(self.disk), "--repo", PULP, *self.LEND)
+        self.assertEqual(rc, 0, body)
+        # The waiter then takes the last slot through lending: both fit.
+        rc, body = self.leases("acquire", "--id", "vm-vellum", "--cores", "4", "--priority", "vm",
+                               "--kind", VM_KIND, "--pid", str(os.getpid()),
+                               "--disk-path", str(self.disk), "--repo", VELLUM,
+                               "--waiter-id", "waiter-vellum", *self.LEND)
+        self.assertEqual(rc, 0, body)
+
+    def test_lease_fit_does_not_yield_a_guest_the_waiter_fits_after(self) -> None:
+        self.starved_waiter()
+        rc, body = self.run_json(LEASE_FIT, "--cores", "4", "--priority", "vm", "--repo", PULP,
+                                 "--demand-since", "0", *self.common(), *self.LEND)
+        self.assertEqual((rc, body["verdict"]), (0, "fits_now"), body)
+
+    def test_control_without_lending_the_guest_does_yield(self) -> None:
+        # Without lending the waiter (4 + 4 > 6) would not fit after the guest,
+        # so deferring it is right, at both entry points.
+        self.knobs(fair=AFTER)
+        starved = self.now - 4 * 3600
+        self.assertEqual(self.wait("waiter-vellum", "vm", VELLUM, starved, cores=4)[0], 0)
+        rc, body = self.leases("acquire", "--id", "vm-pulp", "--cores", "4", "--priority", "vm",
+                               "--kind", VM_KIND, "--pid", str(os.getpid()),
+                               "--disk-path", str(self.disk), "--repo", PULP)
+        self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
+        rc, body = self.run_json(LEASE_FIT, "--cores", "4", "--priority", "vm", "--repo", PULP,
+                                 "--demand-since", "0", *self.common())
+        self.assertEqual((rc, body["verdict"]), (5, "yield"), body)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2337,6 +2337,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 "lease_size_cores": lease_size,
                 "lease_size_mem_mb": req_mem,
                 "priority": priority,
+                "command_kind": args.kind,
             }
             blocker, waiter_problems = rank_check(
                 store_dir,

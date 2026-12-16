@@ -86,7 +86,7 @@ tartci_lease_fit_probe(){
   fi
   python3 "$TARTCI_ROOT/scripts/lease_fit.py" --cores "$cores" --mem-mb "$mem" \
     ${priority_args[@]+"${priority_args[@]}"} ${cap_args[@]+"${cap_args[@]}"} \
-    ${fair_args[@]+"${fair_args[@]}"} \
+    ${fair_args[@]+"${fair_args[@]}"} ${TARTCI_LEASE_FIT_NO_STAMP:+--no-stamp} \
     --record "$STATE_DIR/$RUNNER_NAME.lease-fit.json" --lane "$RUNNER_NAME" || rc=$?
   return "$rc"
 }
@@ -116,14 +116,21 @@ tartci_fair_share_note_skip(){
 # 0: go on and poll. 1: this lane cannot lease a VM now (or ever); the caller
 # waits a poll without scanning or asking Shipyard.
 tartci_lease_fit_gate(){
-  local out rc=0 verdict detail
+  local out rc=0 verdict detail unstamped=""
   tartci_lease_fit_enabled || return 0
-  out="$(tartci_lease_fit_probe 2>/dev/null)" || rc=$?
+  # A yield is stamped (the waiter's claim window starts) only once this lane
+  # commits to yielding, so a first probe that may be overridden by the queue
+  # head scan below does not stamp.
+  if declare -F fair_share_hold_probe >/dev/null \
+     && [ "$(tartci_fair_share_hold_reason)" = unknown ]; then
+    unstamped=1
+  fi
+  out="$(TARTCI_LEASE_FIT_NO_STAMP="$unstamped" tartci_lease_fit_probe 2>/dev/null)" || rc=$?
   # About to yield with no fresh look at its own queue (it just finished a job,
   # say): one scan (fair_share_hold_probe, throttled) learns whether it holds
   # the queue head, and the probe is asked again with that answer.
-  if [ "$rc" -eq 5 ] && declare -F fair_share_hold_probe >/dev/null \
-     && [ "$(tartci_fair_share_hold_reason)" = unknown ] && fair_share_hold_probe; then
+  if [ "$rc" -eq 5 ] && [ -n "$unstamped" ]; then
+    declare -F fair_share_hold_probe >/dev/null && fair_share_hold_probe || true
     rc=0
     out="$(tartci_lease_fit_probe 2>/dev/null)" || rc=$?
   fi
