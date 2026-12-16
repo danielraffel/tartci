@@ -813,6 +813,12 @@ def capacity_config(args: argparse.Namespace) -> dict[str, int]:
         if fair_override is not None
         else int(profile.get("fair_share_after_secs", 0) or 0)
     )
+    claim_override = getattr(args, "fair_share_claim_secs", None)
+    fair_share_claim = (
+        max(0, int(claim_override))
+        if claim_override is not None
+        else int(profile.get("fair_share_claim_secs", fair_share.DEFAULT_CLAIM_SECS))
+    )
     slot_override = getattr(args, "vm_slot_lending", None)
     vm_slot_lending = (
         slot_override == "on"
@@ -863,6 +869,7 @@ def capacity_config(args: argparse.Namespace) -> dict[str, int]:
         "macos_vm_cap": max(1, macos_vm_cap),
         "waiter_fresh_secs": max(1, waiter_fresh),
         "fair_share_after_secs": fair_share_after,
+        "fair_share_claim_secs": fair_share_claim,
         "agent_floor_cores": floor_cores,
         "agent_floor_pool_cores": floor_pool,
         "agent_floor_qos": floor_qos,
@@ -1501,30 +1508,95 @@ def fair_share_blocker(
     since: Any,
     self_waiter_id: str,
     vm_slot_cap: int = 0,
+    now: float | None = None,
 ) -> dict[str, Any] | None:
     """The starved waiter of another repository this grant would displace.
 
     It displaces the grant when, admitted at gate priority, it fits in `before`
     and not in `after`, or when the grant would take the last free VM slot (of
     `vm_slot_cap`) that the starved waiters which fit now need.
+
+    The waiter is admitted at the priority its own acquire would get
+    (fair_share.as_waiter_lease), and a waiter that left a yield unclaimed for
+    `fair_share_claim_secs` is skipped for the next window
+    (fair_share.yield_lapsed).
     """
+    now = time.time() if now is None else now
     rivals = fair_share.starved_rivals(
-        cfg, waiters, repo=repo, since=since, self_waiter_id=self_waiter_id
+        cfg, waiters, repo=repo, since=since, self_waiter_id=self_waiter_id, now=now
     )
     fitting = []
     for waiter in rivals:
         if not fair_share.within_share(str(waiter.get("repo") or ""), before, vm_slot_cap):
             continue
-        lease = fair_share.as_waiter_lease(cfg, waiter)
+        if fair_share.yield_lapsed(cfg, waiter, now):
+            continue
+        # Ranked at the priority its own acquire would get, against the same
+        # budget: a waiter that acquire would refuse displaces nobody.
+        lease = fair_share.as_waiter_lease(
+            cfg, waiter, active=before, waiters=waiters, vm_slot_cap=vm_slot_cap, now=now
+        )
         cores, mem = lease["lease_size_cores"], lease["lease_size_mem_mb"]
         if not admits(cfg, before, lease["priority"], cores, mem):
             continue
         if not admits(cfg, after, lease["priority"], cores, mem):
-            return waiter
+            return dict(waiter, **{FAIR_SHARE_YIELD_MARK: True})
         fitting.append(waiter)
     if fitting and fair_share.vm_slot_taken(before, len(fitting), vm_slot_cap):
-        return fitting[0]
+        return dict(fitting[0], **{FAIR_SHARE_YIELD_MARK: True})
     return None
+
+
+# Set on the copy fair_share_blocker returns, so a caller that defers to it can
+# stamp the yield (fair_share.YIELD_STAMP_KEY). Never written to the store.
+FAIR_SHARE_YIELD_MARK = "_fair_share_yield"
+
+
+def stamp_fair_share_yield_locked(
+    store_dir: pathlib.Path, cfg: dict[str, Any], blocker: dict[str, Any] | None
+) -> None:
+    """Under the store lock: record that a lane yielded to `blocker` under fair share."""
+    if not blocker or not blocker.get(FAIR_SHARE_YIELD_MARK):
+        return
+    waiters, problems = load_waiters(store_dir)
+    if problems:
+        return
+    for row in waiters:
+        if str(row.get("id")) != str(blocker.get("id")):
+            continue
+        stamp = fair_share.yield_stamp(cfg, row)
+        if stamp is not None:
+            row[fair_share.YIELD_STAMP_KEY] = stamp
+            write_waiters(store_dir, waiters)
+        return
+
+
+def stamp_fair_share_yield(
+    store_dir: pathlib.Path, cfg: dict[str, Any], blocker: dict[str, Any] | None
+) -> None:
+    """Best effort, for lease_fit: a stamp that cannot be written changes no verdict.
+
+    It never waits for the store lock: when another writer holds it, the stamp
+    is skipped and the next yield poll (or a deferred acquire) writes it.
+    """
+    if not blocker or not blocker.get(FAIR_SHARE_YIELD_MARK):
+        return
+    try:
+        if fcntl is None:
+            with locked_store(store_dir):
+                stamp_fair_share_yield_locked(store_dir, cfg, blocker)
+            return
+        with (store_dir / "leases.lock").open("a+", encoding="utf-8") as lock_file:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return
+            try:
+                stamp_fair_share_yield_locked(store_dir, cfg, blocker)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except Exception:  # noqa: BLE001 - lease_fit must still answer
+        pass
 
 
 def blocking_waiter(
@@ -1765,6 +1837,10 @@ def register_waiter(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "repo": str(getattr(args, "repo", "") or ""),
             "demand_since": fair_share.demand_since(getattr(args, "demand_since", 0)),
         }
+        # A refresh keeps the yield stamp, or a lane re-registering every poll
+        # would never let an unclaimed yield lapse (fair_share.yield_lapsed).
+        if same_owner and previous.get(fair_share.YIELD_STAMP_KEY):
+            record[fair_share.YIELD_STAMP_KEY] = previous[fair_share.YIELD_STAMP_KEY]
         kept = [row for row in live if str(row.get("id")) != args.id]
         kept.append(record)
         write_waiters(store_dir, kept)
@@ -2270,6 +2346,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             if blocker is not None:
                 write_records(store_dir, active)
                 settle_waiter(store_dir, cfg, waiter_id, granted=False)
+                stamp_fair_share_yield_locked(store_dir, cfg, blocker)
                 return deferral_result(
                     blocker,
                     lease_id=lease_id,

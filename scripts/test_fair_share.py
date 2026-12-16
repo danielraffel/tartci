@@ -65,11 +65,12 @@ class FairShareCase(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def knobs(self, *, fair: int = 0, rank: bool = False) -> None:
+    def knobs(self, *, fair: int = 0, rank: bool = False, claim: int | None = None) -> None:
         self.profile.write_text(
             'schema = 1\n[host]\nid = "test"\n[leases]\n'
             f'rank_vm_waiters = {"true" if rank else "false"}\n'
-            f"fair_share_after_secs = {fair}\n",
+            f"fair_share_after_secs = {fair}\n"
+            + (f"fair_share_claim_secs = {claim}\n" if claim is not None else ""),
             encoding="utf-8",
         )
 
@@ -243,8 +244,10 @@ class ShareGuardTests(FairShareCase):
                            waiter="waiter-vellum", slot_cap=2)
         self.assertEqual((rc, body["reason"], body["priority"]), (75, "capacity_exceeded", 60))
         # Control: without the slot cap (no share known) Pulp would be deferred.
+        # Pulp's lane waits too, so Vellum's own acquire would be promoted.
         self.release("vm-pulp-c")
-        rc, body = self.vm("vm-pulp-d", "110", PULP)
+        self.wait("waiter-pulp", "110", PULP, self.now)
+        rc, body = self.vm("vm-pulp-d", "110", PULP, waiter="waiter-pulp")
         self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
 
     def test_share_limit_is_half_the_slots_at_least_one(self) -> None:
@@ -356,6 +359,39 @@ class ShellClockTests(unittest.TestCase):
         self.assertIn("starved", out)
         self.assertIn(f"--repo {VELLUM} --demand-since ", out)
         self.assertIn("reset=0", out)
+
+    def test_an_empty_queue_withdraws_the_waiter(self) -> None:
+        proc = self.bash(
+            'tartci_vm_lease_waiter_withdraw(){ echo "WITHDRAW $TARTCI_VM_WAITER_ID"; }\n'
+            'TARTCI_VM_WAITER_ID=waiter-lane\n'
+            'tartci_fair_share_demand_seen 2 L; echo step1\n'
+            'tartci_fair_share_demand_seen 0 L; echo "since=$TARTCI_FAIR_DEMAND_SINCE"\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        before, _, after = proc.stdout.partition("step1")
+        self.assertNotIn("WITHDRAW", before)
+        self.assertIn("WITHDRAW waiter-lane", after)
+        self.assertIn("since=0", after)
+
+    def test_a_held_waiter_carries_the_current_clock(self) -> None:
+        """m3, 2026-12-16: a held waiter replayed the demand_since it was
+        registered with, so the store ranked it starved after its lane's
+        clock had reset and the lane was held to the non-gate budget."""
+        proc = self.bash(
+            'tartci_vm_lease_waiters_enabled(){ return 0; }\n'
+            'LOG=$(mktemp); python3(){ printf "ARGS %s\\n" "$*" >> "$LOG"; }\n'
+            'TARTCI_VM_WAITER_ID=waiter-lane; TARTCI_VM_WAITER_SINCE=$(date +%s)\n'
+            '_tartci_vm_waiter_args=(--id waiter-lane --cores 6 --repo R --demand-since 1000)\n'
+            'TARTCI_FAIR_DEMAND_SINCE=0\n'
+            'tartci_vm_lease_waiter_hold\n'
+            'TARTCI_FAIR_DEMAND_SINCE=4242\n'
+            'tartci_vm_lease_waiter_hold\n'
+            'cat "$LOG"; rm -f "$LOG"\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [l for l in proc.stdout.splitlines() if l.startswith("ARGS")]
+        self.assertEqual(len(lines), 2, proc.stdout)
+        self.assertIn("--demand-since 0", lines[0])
+        self.assertNotIn("--demand-since 1000", lines[0])
+        self.assertIn("--demand-since 4242", lines[1])
 
     def detail(self, oldest: str, *, written: str = "") -> Path:
         import datetime as dt
@@ -580,6 +616,164 @@ class ShippedProfileTests(unittest.TestCase):
                     fleet.load(bad_path)
             bad_path.write_text(body.replace(self.KEY, "fair_share_after_secs = 0", 1))
             self.assertEqual(fleet.load(bad_path)["leases"]["fair_share_after_secs"], 0)
+
+
+class WaiterOwnBudgetTests(FairShareCase):
+    """A lane yields only to a waiter its own acquire would admit.
+
+    The waiter is ranked at the priority its own acquire would get. Before,
+    it was ranked at gate priority unconditionally: a starved lane that its
+    own acquire held to the non-gate budget (no other repository holding or
+    waiting for a VM, so not promoted) still made other lanes yield. Both
+    then waited and the VM slot sat idle.
+    """
+
+    def uncontended_starved_waiter(self) -> int:
+        """An agent build fills part of the non-gate budget (6); a starved
+        Vellum lane wants 6 cores; no Pulp VM runs and no Pulp lane waits."""
+        self.knobs(fair=AFTER)
+        self.agent_build()
+        starved = self.now - 4 * 3600
+        self.assertEqual(self.wait("waiter-vellum", "vm", VELLUM, starved)[0], 0)
+        return starved
+
+    def test_a_waiter_its_own_acquire_would_refuse_displaces_nobody(self) -> None:
+        starved = self.uncontended_starved_waiter()
+        # The waiter's own lane is held to the non-gate budget: 2 + 6 > 6.
+        rc, body = self.fit("vm", VELLUM, since=starved)
+        self.assertEqual((rc, body["verdict"], body["priority"]), (3, "not_now", 60), body)
+        rc, body = self.vm("vm-vellum", "vm", VELLUM, since=starved, waiter="waiter-vellum")
+        self.assertEqual((rc, body["reason"], body["priority"]), (75, "capacity_exceeded", 60))
+        # So a Pulp lane does not yield to it, at lease_fit or at acquire.
+        rc, body = self.fit("110", PULP, cores=8)
+        self.assertEqual((rc, body["verdict"]), (0, "fits_now"), body)
+        rc, body = self.vm("vm-pulp", "110", PULP, cores=8)
+        self.assertEqual(rc, 0, body)
+
+    def test_a_waiter_its_own_acquire_would_promote_still_holds_the_yield(self) -> None:
+        """Control: once Pulp's lane waits too, Vellum's acquire is promoted
+        to gate priority, and the yield stands as before."""
+        starved = self.uncontended_starved_waiter()
+        self.assertEqual(self.wait("waiter-pulp", "110", PULP, self.now)[0], 0)
+        rc, body = self.vm("vm-pulp", "110", PULP, cores=8, waiter="waiter-pulp")
+        self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
+        self.assertEqual(body["waiter"]["repo"], VELLUM)
+        rc, body = self.vm("vm-vellum", "vm", VELLUM, since=starved, waiter="waiter-vellum")
+        self.assertEqual(rc, 0, body)
+        self.assertEqual(body["lease"]["priority"], 100)
+
+
+class YieldClaimWindowTests(FairShareCase):
+    """A yield a starved waiter does not claim lapses after
+    fair_share_claim_secs, for one window, so the free VM slot is used."""
+
+    CLAIM = 300
+
+    def waiters(self) -> list:
+        return json.loads((self.store / "waiters.json").read_text())
+
+    def stamp_of(self, waiter_id: str):
+        row = next(r for r in self.waiters() if r["id"] == waiter_id)
+        return row.get(fair_share.YIELD_STAMP_KEY)
+
+    def set_stamp(self, waiter_id: str, value: int) -> None:
+        rows = self.waiters()
+        for row in rows:
+            if row["id"] == waiter_id:
+                row[fair_share.YIELD_STAMP_KEY] = value
+        (self.store / "waiters.json").write_text(json.dumps(rows))
+
+    def yielding_host(self, claim: int | None = None) -> int:
+        self.knobs(fair=AFTER, claim=self.CLAIM if claim is None else claim)
+        self.contended_host()
+        starved = self.now - 4 * 3600
+        self.assertEqual(self.wait("waiter-vellum", "vm", VELLUM, starved)[0], 0)
+        return starved
+
+    def test_the_first_yield_stamps_the_waiter_and_a_refresh_keeps_it(self) -> None:
+        starved = self.yielding_host()
+        self.assertIsNone(self.stamp_of("waiter-vellum"))
+        rc, body = self.fit("110", PULP)
+        self.assertEqual((rc, body["verdict"]), (5, "yield"), body)
+        stamp = self.stamp_of("waiter-vellum")
+        self.assertIsNotNone(stamp)
+        self.assertLessEqual(abs(stamp - time.time()), 60)
+        # The waiter's lane re-registers every poll; the stamp survives that.
+        self.assertEqual(self.wait("waiter-vellum", "vm", VELLUM, starved)[0], 0)
+        self.assertEqual(self.stamp_of("waiter-vellum"), stamp)
+        # A deferred acquire within the window keeps the first stamp.
+        rc, body = self.vm("vm-pulp-c", "110", PULP)
+        self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
+        self.assertEqual(self.stamp_of("waiter-vellum"), stamp)
+
+    def test_an_unclaimed_yield_lapses_and_the_slot_is_used(self) -> None:
+        self.yielding_host()
+        self.set_stamp("waiter-vellum", int(time.time()) - self.CLAIM - 10)
+        rc, body = self.fit("110", PULP)
+        self.assertEqual((rc, body["verdict"]), (0, "fits_now"), body)
+        rc, body = self.vm("vm-pulp-c", "110", PULP)
+        self.assertEqual(rc, 0, body)
+
+    def test_a_yield_within_the_window_still_holds(self) -> None:
+        self.yielding_host()
+        self.set_stamp("waiter-vellum", int(time.time()) - 10)
+        rc, body = self.fit("110", PULP)
+        self.assertEqual((rc, body["verdict"]), (5, "yield"), body)
+        rc, body = self.vm("vm-pulp-c", "110", PULP)
+        self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
+
+    def test_after_a_lapsed_window_the_waiter_may_hold_a_yield_again(self) -> None:
+        self.yielding_host()
+        old = int(time.time()) - 2 * self.CLAIM - 10
+        self.set_stamp("waiter-vellum", old)
+        rc, body = self.fit("110", PULP)
+        self.assertEqual((rc, body["verdict"]), (5, "yield"), body)
+        self.assertGreater(self.stamp_of("waiter-vellum"), old + 2 * self.CLAIM)
+
+    def test_a_zero_window_never_lapses(self) -> None:
+        self.yielding_host(claim=0)
+        self.set_stamp("waiter-vellum", int(time.time()) - 10 * 3600)
+        rc, body = self.fit("110", PULP)
+        self.assertEqual((rc, body["verdict"]), (5, "yield"), body)
+        rc, body = self.vm("vm-pulp-c", "110", PULP)
+        self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
+
+    def test_lapse_arithmetic(self) -> None:
+        cfg = {"fair_share_claim_secs": 100}
+        now = 10_000
+        lapsed = [fair_share.yield_lapsed(cfg, {fair_share.YIELD_STAMP_KEY: now - age}, now)
+                  for age in (0, 99, 100, 199, 200)]
+        self.assertEqual(lapsed, [False, False, True, True, False])
+        self.assertFalse(fair_share.yield_lapsed(cfg, {}, now))
+        self.assertEqual(fair_share.yield_stamp(cfg, {}, now), now)
+        self.assertIsNone(fair_share.yield_stamp(cfg, {fair_share.YIELD_STAMP_KEY: now - 150}, now))
+        self.assertEqual(fair_share.yield_stamp(cfg, {fair_share.YIELD_STAMP_KEY: now - 200}, now), now)
+        self.assertIsNone(fair_share.yield_stamp({"fair_share_claim_secs": 0}, {}, now))
+
+    def test_the_profile_knob_and_validator(self) -> None:
+        import host_profile
+        self.knobs(fair=AFTER, claim=120)
+        self.assertEqual(host_profile.lease_policy_settings(str(self.profile))
+                         ["fair_share_claim_secs"], 120)
+        self.knobs(fair=AFTER)
+        self.assertEqual(host_profile.lease_policy_settings(str(self.profile))
+                         ["fair_share_claim_secs"], fair_share.DEFAULT_CLAIM_SECS)
+        if not testing_support.HAVE_TOMLLIB:
+            return
+        import macos_fleet_lanes as fleet
+        path = ROOT / "profiles/m5-macos-fleet.toml"
+        body = path.read_text()
+        key = "fair_share_after_secs = 1800"
+        self.assertIn(key, body)
+        with tempfile.TemporaryDirectory() as td:
+            bad_path = Path(td) / "fleet.toml"
+            for value in ("30", "4000", '"300"'):
+                bad_path.write_text(body.replace(key, f"{key}\nfair_share_claim_secs = {value}", 1))
+                with self.assertRaisesRegex(ValueError, "fair_share_claim_secs"):
+                    fleet.load(bad_path)
+            for value in (0, 300):
+                bad_path.write_text(body.replace(key, f"{key}\nfair_share_claim_secs = {value}", 1))
+                self.assertEqual(fleet.load(bad_path)["leases"]["fair_share_claim_secs"], value)
 
 
 def _iso(delta_secs: int = 0) -> str:

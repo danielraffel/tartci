@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Would a VM lease of this size be granted -- now, and ever?
 
-Read-only companion to leases.py acquire. It answers with the same capacity
+Companion to leases.py acquire. It answers with the same capacity
 model (the same profile, the same reservations, the same core and memory axes)
-without writing a record, so a VM supervisor can learn that its lease cannot be
+without writing a lease record (its one write is the fair-share yield stamp
+on a waiter, below, taken without waiting for the store lock), so a VM supervisor can learn that its lease cannot be
 granted BEFORE it spends a Shipyard admission call and a GitHub queue scan on
 work it could not boot.
 
@@ -24,7 +25,9 @@ With fair share on (scripts/fair_share.py) and --repo given, two more answers
 follow the acquire rules: a starved lane is asked about at gate priority, and a
 lane whose lease fits but would displace a starved lane of another repository
 answers yield, so it neither scans nor asks Shipyard for a VM it would be
-refused at acquire. With --fair-share-hold the lane holds the queue head
+refused at acquire. A yield stamps the waiter (the only write this check
+makes), so a yield the waiter never claims lapses after
+`fair_share_claim_secs`. With --fair-share-hold the lane holds the queue head
 (merge-group or short-job demand): it keeps fits_now and the answer names
 the yield it skipped (fair_share_yield_skipped).
 
@@ -251,6 +254,11 @@ def run(argv: list[str] | None = None) -> tuple[dict[str, Any], int]:
                 "reason": ours.fair_share_hold, "yield_to": leases.waiter_summary(blocker)})
         elif blocker is not None:
             best = dict(best, verdict="yield", yield_to=leases.waiter_summary(blocker))
+            # The one write lease_fit makes: the yield's claim-window stamp, so
+            # a waiter that never claims a slot it is yielded is not yielded to
+            # forever (fair_share.yield_lapsed). Best effort.
+            leases.stamp_fair_share_yield(
+                pathlib.Path(lease_args.store_dir).expanduser(), cfg, blocker)
     rc = {"fits_now": FITS_NOW, "not_now": NOT_NOW, "never": NEVER,
           "yield": YIELD}[best["verdict"]]
     if ours.record:

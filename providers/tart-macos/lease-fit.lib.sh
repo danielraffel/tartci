@@ -9,8 +9,10 @@
 # each cost a GitHub scan and a Shipyard observation that contend with the
 # lane that could actually serve.
 #
-# The check is local and read-only. It answers with the lease store's own
-# capacity model, never acquires, and fails OPEN: an unreadable store or
+# The check is local and writes no lease. It answers with the lease store's
+# own capacity model, never acquires (its one write is the fair-share yield
+# stamp on the waiter it yields to, skipped if the store lock is busy), and
+# fails OPEN: an unreadable store or
 # profile lets the lane proceed to the real acquisition exactly as before.
 #
 #   not now -> wait a poll, then look again. Nothing is wrong.

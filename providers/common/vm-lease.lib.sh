@@ -749,6 +749,9 @@ tartci_fair_share_demand_seen(){
   case "$queued" in ''|*[!0-9]*) return 0 ;; esac
   if [ "$queued" -eq 0 ]; then
     TARTCI_FAIR_DEMAND_SINCE=0
+    # No demand: the lane's waiter goes too, or a held waiter (below) would
+    # keep claiming starvation the lane no longer has.
+    tartci_vm_lease_waiter_withdraw
     return 0
   fi
   [ -z "$labels" ] || TARTCI_FAIR_LAST_LABELS="$labels"
@@ -854,12 +857,22 @@ tartci_vm_lease_waiter_register(){
 }
 
 # Keep a denied lane's waiter alive while it waits for capacity.
+# The refresh carries the lane's fair-share clock as it is now, not as it was
+# when the waiter registered: other lanes yield to a waiter by its
+# demand_since, and a lane whose clock was reset must not keep its old
+# starvation in the store, where acquire would no longer promote it.
 tartci_vm_lease_waiter_hold(){
   [ -n "$TARTCI_VM_WAITER_ID" ] || return 0
   if [ $(( $(date +%s) - TARTCI_VM_WAITER_SINCE )) -ge "$TARTCI_VM_WAITER_HOLD_SECS" ]; then
     tartci_vm_lease_waiter_withdraw
     return 0
   fi
+  local i
+  for i in "${!_tartci_vm_waiter_args[@]}"; do
+    if [ "${_tartci_vm_waiter_args[$i]}" = --demand-since ]; then
+      _tartci_vm_waiter_args[$((i + 1))]="$TARTCI_FAIR_DEMAND_SINCE"
+    fi
+  done
   python3 "$TARTCI_ROOT/scripts/leases.py" wait ${_tartci_vm_waiter_args[@]+"${_tartci_vm_waiter_args[@]}"} \
     --json >/dev/null 2>&1 || true
 }
