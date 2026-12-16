@@ -115,7 +115,11 @@ class FakeSystem(su.System):
         self.peer_halted: set[str] = set()   # peers whose self-update halted on failures
         self.published = json.loads(json.dumps(PUBLISHED))
         self.checks: dict[str, list] = {}
+        self.check_pages: dict[tuple[str, int], list] = {}
         self.workflow_runs: dict[str, list] = {}   # sha -> actions/runs entries
+        self.workflow_pages: dict[tuple[str, int], list] = {}
+        self.workflow_jobs: dict[tuple[int, int], list] = {}  # (run id, attempt) -> jobs
+        self.workflow_job_pages: dict[tuple[int, int, int], list] = {}
         self.signing_rc = 0
         self.locked = False          # dedicated keychain locked in this session
         self.unlocked = False
@@ -320,21 +324,63 @@ class FakeSystem(su.System):
             clock = self.clock if self.peer_tart_clock is None else self.peer_tart_clock
             return ok(f"{int(clock)}\n" + (json.dumps(value) if value else ""))
         if a[0] == FAKE_GH:
-            repository = a[2].removeprefix("repos/").split("/commits/")[0]
+            repository_path = a[2].removeprefix("repos/").split("/")
+            repository = "/".join(repository_path[:2])
             if self.repository_failures.get(repository):
                 return self.repository_failures[repository].pop(0)
             if repository in self.unreadable_repositories:
                 return su.Result(1, "", "not found")
             if "/actions/runs?head_sha=" in a[2]:
                 sha = a[2].split("head_sha=")[1].split("&")[0]
-                if sha not in self.workflow_runs:
+                page_match = re.search(r"(?:^|&)page=(\d+)", a[2])
+                page = int(page_match.group(1)) if page_match else 1
+                if (sha not in self.workflow_runs
+                        and (sha, page) not in self.workflow_pages):
                     return su.Result(1, "", "not recorded")
-                return ok(json.dumps({"workflow_runs": self.workflow_runs[sha]}))
+                runs = self.workflow_pages.get((sha, page),
+                                                self.workflow_runs.get(sha, []) if page == 1 else [])
+                runs = [dict(run, id=300000 + index, run_attempt=1)
+                        if isinstance(run, dict) and ("id" not in run or "run_attempt" not in run)
+                        else run for index, run in enumerate(runs)]
+                total = sum(len(items) for (key, _), items in self.workflow_pages.items()
+                            if key == sha) or len(self.workflow_runs.get(sha, []))
+                return ok(json.dumps({"total_count": total, "workflow_runs": runs}))
+            if "/actions/runs/" in a[2] and "/attempts/" in a[2] and "/jobs?per_page=100" in a[2]:
+                parts = a[2].split("/")
+                run_id = int(parts[parts.index("runs") + 1])
+                attempt = int(parts[parts.index("attempts") + 1])
+                page_match = re.search(r"(?:^|&)page=(\d+)", a[2])
+                page = int(page_match.group(1)) if page_match else 1
+                jobs = self.workflow_job_pages.get(
+                    (run_id, attempt, page),
+                    self.workflow_jobs.get((run_id, attempt), []) if page == 1 else [])
+                total = sum(len(items) for (key_run, key_attempt, _), items
+                            in self.workflow_job_pages.items()
+                            if key_run == run_id and key_attempt == attempt)
+                if not total:
+                    total = len(self.workflow_jobs.get((run_id, attempt), []))
+                return ok(json.dumps({"total_count": total, "jobs": jobs}))
             if "check-runs" in a[2]:
                 sha = a[2].split("/commits/")[1].split("/")[0]
-                runs = self.checks.get(sha, [{"name": "lint", "status": "completed",
-                                              "conclusion": "success"}])
-                return ok(json.dumps({"check_runs": runs}))
+                page_match = re.search(r"(?:^|&)page=(\d+)", a[2])
+                page = int(page_match.group(1)) if page_match else 1
+                runs = self.check_pages.get(
+                    (sha, page),
+                    self.checks.get(sha, [{"name": "lint", "status": "completed",
+                                           "conclusion": "success"}]) if page == 1 else [])
+                normalized = []
+                for index, run in enumerate(runs):
+                    if isinstance(run, dict):
+                        run = dict(run)
+                        run.setdefault("id", 100000 + index)
+                        run.setdefault("check_suite", {"id": 200000 + index})
+                    normalized.append(run)
+                runs = normalized
+                total = sum(len(items) for (key, _), items in self.check_pages.items()
+                            if key == sha) or len(self.checks.get(sha, [{"name": "lint",
+                                                                          "status": "completed",
+                                                                          "conclusion": "success"}]))
+                return ok(json.dumps({"total_count": total, "check_runs": runs}))
             if "/commits/" not in a[2]:
                 return ok(json.dumps({"full_name": self.api_repository}))
             return ok(json.dumps({"sha": a[2].split("/")[-1]}))
@@ -5928,8 +5974,8 @@ class ChecksAndTargetTests(Base):
                    "check_suite": {"id": 7}}
         self.sys.checks[T_OLD] = [lint, verdict]
         self.sys.workflow_runs[T_OLD] = [
-            {"event": "push", "check_suite_id": 1},
-            {"event": "issue_comment", "check_suite_id": 7},
+            {"event": "push", "check_suite_id": 1, "head_sha": T_OLD},
+            {"event": "issue_comment", "check_suite_id": 7, "head_sha": T_OLD},
         ]
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD), (True, "all checks green"))
         # The same run from a push is the commit's own check, and holds it.
@@ -5941,9 +5987,251 @@ class ChecksAndTargetTests(Base):
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
         # Only pull-request judgements on a commit is not a green commit.
         self.sys.checks[T_OLD] = [verdict]
-        self.sys.workflow_runs[T_OLD] = [{"event": "issue_comment", "check_suite_id": 7}]
+        self.sys.workflow_runs[T_OLD] = [{"event": "issue_comment", "check_suite_id": 7,
+                                          "head_sha": T_OLD}]
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                          (False, "no check runs recorded"))
+
+    def test_a_finished_run_github_left_in_progress_counts_by_its_conclusion(self) -> None:
+        # main 7a9694e1, 2026-12-16: python-floor read status=in_progress with
+        # conclusion=success and completed_at set, and held self-update.
+        stuck = {"name": "python-floor", "status": "in_progress", "conclusion": "success",
+                 "completed_at": "2026-12-16T13:00:58Z", "id": 153438210177,
+                 "check_suite": {"id": 134617121180}}
+        self.sys.workflow_runs[T_OLD] = [{"id": 49802549876, "check_suite_id": 134617121180,
+                                          "head_sha": T_OLD, "status": "completed",
+                                          "conclusion": "success", "run_attempt": 2}]
+        self.sys.workflow_jobs[(49802549876, 2)] = [{
+            "id": 153438210177,
+            "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+            "status": "completed", "conclusion": "success",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }]
+        self.sys.checks[T_OLD] = [stuck]
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD), (True, "all checks green"))
+        # A failed conclusion still holds it.
+        self.sys.checks[T_OLD] = [dict(stuck, conclusion="failure")]
+        self.sys.workflow_runs[T_OLD][0]["conclusion"] = "failure"
+        self.sys.workflow_jobs[(49802549876, 2)][0]["conclusion"] = "failure"
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                         (False, "not green: python-floor=failure"))
+        # A conclusion without completed_at is not proof the run finished.
+        self.sys.checks[T_OLD] = [{"name": "python-floor", "status": "in_progress",
+                                   "conclusion": "success", "completed_at": None,
+                                   "id": 153438210177, "check_suite": {"id": 134617121180}}]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        # A malformed timestamp is not completion evidence.
+        self.sys.workflow_runs[T_OLD][0]["conclusion"] = "success"
+        self.sys.workflow_jobs[(49802549876, 2)][0]["conclusion"] = "success"
+        self.sys.checks[T_OLD] = [dict(stuck, completed_at="not-a-timestamp")]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        # Evidence for another suite cannot complete this check.
+        self.sys.checks[T_OLD] = [stuck]
+        self.sys.workflow_runs[T_OLD] = [{"id": 49802549876, "check_suite_id": 999, "head_sha": T_OLD,
+                                          "status": "completed", "conclusion": "success",
+                                          "run_attempt": 2}]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        # A different positive workflow attempt in the same suite cannot
+        # complete this check when its jobs identify another check run.
+        self.sys.workflow_runs[T_OLD] = [{"id": 49802549876, "check_suite_id": 134617121180,
+                                          "head_sha": T_OLD, "status": "completed",
+                                          "conclusion": "success", "run_attempt": 1}]
+        self.sys.workflow_jobs[(49802549876, 1)] = [{
+            "id": 987654321, "check_run_url":
+            "https://api.github.com/repos/Generous-Corp/tartci/check-runs/987654321",
+            "status": "completed", "conclusion": "success",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }]
+        self.sys.checks[T_OLD] = [stuck]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        # An unexpected status still holds the check even with completion fields.
+        self.sys.checks[T_OLD] = [dict(stuck, status="queued")]
+        self.sys.workflow_runs[T_OLD] = [{"id": 49802549876, "check_suite_id": 134617121180,
+                                          "head_sha": T_OLD, "status": "completed",
+                                          "conclusion": "success", "run_attempt": 2}]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        # A genuinely running check still holds it.
+        self.sys.checks[T_OLD] = [{"name": "python-floor", "status": "in_progress",
+                                   "conclusion": None, "completed_at": None,
+                                   "id": 153438210177, "check_suite": {"id": 134617121180}}]
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                         (False, "not green: python-floor=in_progress"))
+
+    def test_checks_green_rejects_failed_api_reads_even_with_parseable_output(self) -> None:
+        stuck = {"name": "python-floor", "status": "in_progress", "conclusion": "success",
+                 "completed_at": "2026-12-16T13:00:58Z", "id": 153438210177,
+                 "check_suite": {"id": 134617121180}}
+        completed = {"name": "lint", "status": "completed", "conclusion": "success",
+                     "id": 1, "check_suite": {"id": 2}}
+        check_payload = json.dumps({"total_count": 1, "check_runs": [completed]})
+        stuck_payload = json.dumps({"total_count": 1, "check_runs": [stuck]})
+        workflow_payload = json.dumps({"workflow_runs": [{
+            "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
+            "status": "completed", "conclusion": "success", "run_attempt": 2,
+        }], "total_count": 1})
+        jobs_payload = json.dumps({"jobs": [{
+            "id": 153438210177,
+            "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+            "status": "completed", "conclusion": "success",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }], "total_count": 1})
+        # A failed command must not be treated as a successful JSON read.
+        self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(1, check_payload, "check-runs read failed")]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        self.sys.repository_failures.clear()
+        self.assertTrue(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+        self.sys.checks[T_OLD] = [stuck]
+        self.sys.workflow_runs[T_OLD] = [{
+            "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
+            "status": "completed", "conclusion": "success", "run_attempt": 2,
+        }]
+        self.sys.workflow_jobs[(49802549876, 2)] = [{
+            "id": 153438210177,
+            "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+            "status": "completed", "conclusion": "success",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }]
+        self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(0, stuck_payload),
+            su.Result(1, workflow_payload, "workflow read failed")]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        self.assertEqual(self.sys.repository_failures[su.DEFAULT_REPOSITORY], [])
+        self.sys.repository_failures.clear()
+        self.assertTrue(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+        self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(0, stuck_payload), su.Result(0, workflow_payload),
+            su.Result(1, jobs_payload, "jobs read failed")]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        self.assertEqual(self.sys.repository_failures[su.DEFAULT_REPOSITORY], [])
+        self.sys.repository_failures.clear()
+        self.assertTrue(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+    def test_checks_green_reads_later_pages_and_rejects_incomplete_inventory(self) -> None:
+        first_page = [{"name": f"check-{i}", "id": i + 1,
+                       "status": "completed", "conclusion": "success"}
+                      for i in range(100)]
+        self.sys.check_pages[(T_OLD, 1)] = first_page
+        self.sys.check_pages[(T_OLD, 2)] = [{"name": "late-failure", "status": "completed",
+                                            "conclusion": "failure"}]
+        green, reason = su.checks_green(self.cfg, self.sys, T_OLD)
+        self.assertFalse(green)
+        self.assertIn("late-failure=failure", reason)
+
+        self.sys.check_pages.clear()
+        self.sys.check_pages[(T_OLD, 1)] = [
+            {"name": f"check-{i}", "id": i + 1, "status": "completed",
+             "conclusion": "success"} for i in range(100)]
+        self.sys.check_pages[(T_OLD, 2)] = [
+            {"name": "duplicate", "id": 1, "status": "completed",
+             "conclusion": "success"}]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+        self.sys.check_pages.clear()
+        self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(0, json.dumps({"total_count": 101, "check_runs": first_page})),
+            su.Result(1, json.dumps({"total_count": 101, "check_runs": [{"name": "late-failure",
+                                                      "status": "completed",
+                                                      "conclusion": "failure"}]}),
+                      "page two unavailable"),
+        ]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        self.assertEqual(self.sys.repository_failures[su.DEFAULT_REPOSITORY], [])
+
+    def test_checks_green_malformed_records_are_unverified_not_exceptions(self) -> None:
+        malformed = [
+            [],
+            [{"name": "bad-suite", "id": 1, "status": "completed",
+              "conclusion": "success", "check_suite": []}],
+            [{"name": "bad-suite-id", "id": 1, "status": "completed",
+              "conclusion": "success", "check_suite": {"id": []}}],
+            [{"name": "bad-id", "id": 0, "status": "completed",
+              "conclusion": "success", "check_suite": {"id": 1}}],
+            [{"name": "float-id", "id": 1.0, "status": "completed",
+              "conclusion": "success", "check_suite": {"id": 1}}],
+            [{"name": "bool-suite-id", "id": 1, "status": "completed",
+              "conclusion": "success", "check_suite": {"id": True}}],
+            [{"name": "negative-suite-id", "id": 1, "status": "completed",
+              "conclusion": "success", "check_suite": {"id": -1}}],
+        ]
+        for records in malformed:
+            with self.subTest(records=records):
+                self.sys.checks[T_OLD] = records
+                self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+    def test_conflicting_workflow_records_do_not_exclude_a_failing_suite(self) -> None:
+        self.sys.checks[T_OLD] = [
+            {"name": "main-failure", "id": 1, "status": "completed",
+             "conclusion": "failure", "check_suite": {"id": 7}},
+            {"name": "lint", "id": 2, "status": "completed",
+             "conclusion": "success", "check_suite": {"id": 8}},
+        ]
+        self.sys.workflow_runs[T_OLD] = [
+            {"id": 300002, "run_attempt": 2, "check_suite_id": 7,
+             "head_sha": T_OLD, "event": "push", "status": "completed",
+             "conclusion": "failure"},
+            {"id": 300001, "run_attempt": 1, "check_suite_id": 7,
+             "head_sha": T_OLD, "event": "issue_comment", "status": "completed",
+             "conclusion": "success"},
+        ]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+    def test_stale_check_accepts_skipped_or_neutral_job_when_workflow_succeeds(self) -> None:
+        for conclusion in ("skipped", "neutral"):
+            stuck = {"name": "optional", "status": "in_progress", "conclusion": conclusion,
+                     "completed_at": "2026-12-16T13:00:58Z", "id": 153438210177,
+                     "check_suite": {"id": 134617121180}}
+            self.sys.checks[T_OLD] = [stuck]
+            self.sys.workflow_runs[T_OLD] = [{
+                "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
+                "status": "completed", "conclusion": "success", "run_attempt": 2,
+            }]
+            self.sys.workflow_jobs[(49802549876, 2)] = [{
+                "id": 153438210177,
+                "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+                "status": "completed", "conclusion": conclusion,
+                "completed_at": "2026-12-16T13:00:58Z",
+            }]
+            self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                             (True, "all checks green"))
+
+        # Conflicting duplicate job records are unverified, even when one
+        # record would otherwise match the stale check's successful conclusion.
+        stuck = {"name": "optional", "status": "in_progress", "conclusion": "success",
+                 "completed_at": "2026-12-16T13:00:58Z", "id": 153438210177,
+                 "check_suite": {"id": 134617121180}}
+        self.sys.checks[T_OLD] = [stuck]
+        self.sys.workflow_runs[T_OLD] = [{
+            "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
+            "status": "completed", "conclusion": "success", "run_attempt": 2,
+        }]
+        self.sys.workflow_jobs[(49802549876, 2)] = [{
+            "id": 153438210177,
+            "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+            "status": "completed", "conclusion": "success",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }, {
+            "id": 153438210177,
+            "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+            "status": "completed", "conclusion": "failure",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+    def test_pull_request_filter_requires_exact_sha(self) -> None:
+        verdict = {"name": "review-verdict", "status": "in_progress", "conclusion": None,
+                   "check_suite": {"id": 7}}
+        self.sys.checks[T_OLD] = [verdict]
+        self.sys.workflow_runs[T_OLD] = [{"event": "issue_comment", "check_suite_id": 7,
+                                          "head_sha": "f" * 40}]
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                         (False, "not green: review-verdict=in_progress"))
+        self.sys.workflow_runs[T_OLD] = [{"event": [], "check_suite_id": 7,
+                                          "head_sha": T_OLD}]
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                         (False, "not green: review-verdict=in_progress"))
 
     def test_default_path_falls_back_to_soaked_green_and_records_skipped(self) -> None:
         self.sys.log_lines = f"{T_NEW} {int(NOW - 7200)}\n{T_OLD} {int(NOW - 9000)}\n"
