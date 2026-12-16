@@ -3579,6 +3579,58 @@ fleet`), and check GitHub's job history against it with
   procedure). After the fix that caused the rollback lands, the next scheduled
   run on a host that still has self-update picks it up normally.
 
+#### Rolling out an urgent fix
+
+A merged fix normally waits for a light gate queue on each host, up to
+`queue_heavy_max_defer_seconds` (3 h), one host at a time. When a fix should
+reach every host sooner (a fix for the backlog itself, a host refusing work,
+a broken Tart), list it in `fleet/urgent-deploys.json` on main:
+
+```json
+{
+  "schema": "tartci.urgent-deploys/v1",
+  "entries": [
+    {"commit": "545d43afea646f787fd5b5903805c40fca221a87", "pr": 1935,
+     "reason": "VM disk floor refused every gate job on a host with a full boot disk",
+     "expires": "2026-12-18T00:00:00Z"}
+  ]
+}
+```
+
+- **Naming the change.** `commit` is the full merge commit on main (`git
+  rev-parse` it, never hand-type it). `pr` alone also works and is resolved to
+  the first-parent commit whose subject is `Merge pull request #N from ...`;
+  with both, they must agree. A Tart pin bump is `{"tart": "X.Y.Z", ...}`: it
+  applies to the turn that upgrades Tart to that version from
+  `fleet/tart.toml`. Listing the pin-bump commit itself also works for the turn
+  that installs it.
+- **Every entry needs `reason` and `expires`** (UTC, `YYYY-MM-DDTHH:MM:SSZ`, at
+  most 7 days ahead). An expired, too-distant, malformed or unknown entry is
+  ignored, and the receipt's `urgent-deploy` step says why.
+- **It goes through review.** Open a PR that adds the entry; it lands like any
+  other change. A commit trailer is not a signal: it is self-certified.
+- **When it takes effect.** Each host reads the manifest from the target it is
+  about to install, so the entry counts once the PR adding it has soaked and
+  passed checks on main, and only on hosts whose installed tartci knows the
+  manifest. The update that installs the listed commit then:
+  - skips the heavy-queue wait: the host drains at its next pass;
+  - takes the next update turn as soon as the host updating ahead of it
+    finishes, instead of stepping aside for its queue. Turns stay one host at
+    a time.
+- **What it does not skip.** The target is still the newest soaked commit with
+  green checks on main, so a listed commit that is still soaking or is red is
+  not urgent. The drain still waits for in-flight jobs; validate, install and
+  rollback on failure run as always. A host drains for an urgent deploy at
+  most once per `queue_heavy_max_defer_seconds`; a second urgent change in
+  that window waits the ordinary bound.
+- **Watching it.** Each host that drains for an entry writes an
+  `urgent_deploy` event (with the entry and its reason) to
+  `~/.tartci/state/self-update/events.jsonl`, and the receipt's `queue-light`
+  step says `urgent deploy`. `tartci fleet-macos self-update --plan` shows
+  whether an entry matches without draining.
+- **Clean up.** Remove entries once every host runs the fix; an entry for an
+  installed commit is ignored, and expiry retires a forgotten one.
+
 ### Shipyard and pulp CLI freshness (`tartci fleet-macos tool-freshness`)
 
 tartci's skew covers tartci only. The other tools every gate and agent session
