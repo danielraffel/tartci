@@ -55,14 +55,14 @@ def runner_function(name: str) -> str:
 
 
 class ProfileTests(unittest.TestCase):
-    def test_every_host_serves_three_classes_sterile_first(self) -> None:
+    def test_every_host_serves_its_classes_sterile_first(self) -> None:
         for host in PROFILES:
             with self.subTest(host=host):
                 lane = vellum_lane(host)
-                if host in ("m1", "m5"):
+                if host == "m1":
                     # m1 serves no merge-group proof (2026-11-30): its ~75 min GPU
-                    # proof blocks every queue entry behind it. m5 is a PR-class-only
-                    # overflow host.
+                    # proof blocks every queue entry behind it. Every other host,
+                    # m5 included, serves sterile, merge-group, then PR head.
                     classes = (PR_HEAD,)
                 elif host in PR_FIRST_HOSTS:
                     classes = (PR_HEAD, MERGE_GROUP)
