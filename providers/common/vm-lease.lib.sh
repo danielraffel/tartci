@@ -5,6 +5,9 @@
 : "${TARTCI_VM_LEASE_HEARTBEAT_SECS:=30}"
 : "${TARTCI_VM_DISK_GROWTH_GB:=24}"
 : "${TARTCI_VM_DISK_FREE_FLOOR_GB:=25}"
+# Floor for a host-side root that is not where the VM clone grows (the per-VM
+# log directory, the CI cache). Measured on that root's own volume.
+: "${TARTCI_LOG_DISK_FREE_FLOOR_GB:=2}"
 
 # Process-local admission state. Bash arrays are not inherited from the
 # environment, and the unconditional reset prevents a forged scalar from being
@@ -45,11 +48,16 @@ tartci_prepare_disk_root_observed(){
   return 75
 }
 
+# tartci_check_disk_floor_observed PATH PROVIDER LANE RUNNER [FLOOR_VAR DEFAULT_GB]
+# FLOOR_VAR names the env var holding the floor in GiB for this root (default
+# TARTCI_VM_DISK_FREE_FLOOR_GB, the VM clone floor). A root that is not the
+# clone's volume passes its own, smaller floor.
 tartci_check_disk_floor_observed(){
-  local path="$1" provider="$2" lane="$3" runner="$4" floor_gb avail_kb floor_kb reason
+  local path="$1" provider="$2" lane="$3" runner="$4" floor_var="${5:-TARTCI_VM_DISK_FREE_FLOOR_GB}" floor_default="${6:-25}"
+  local floor_gb avail_kb floor_kb reason
   local probe_path="" device_id="" attempt_json=""
   TARTCI_LAST_DISK_ADMISSION_ATTEMPT_JSON=""
-  if ! floor_gb="$(tartci_disk_gb_or_zero TARTCI_VM_DISK_FREE_FLOOR_GB "${TARTCI_VM_DISK_FREE_FLOOR_GB:-25}" 25)"; then
+  if ! floor_gb="$(tartci_disk_gb_or_zero "$floor_var" "${!floor_var:-$floor_default}" "$floor_default")"; then
     [ -n "${TARTCI_DISK_DENIAL_RECEIPT_DIR:-}" ] && python3 "$TARTCI_ROOT/scripts/disk_denial_receipt.py" \
       --receipt-dir "$TARTCI_DISK_DENIAL_RECEIPT_DIR" --host "${TARTCI_RECEIPT_HOST_ID:-}" \
       --provider "$provider" --lane "$lane" --runner "$runner" \
@@ -103,6 +111,7 @@ print(json.dumps({
 PY
     )"
     TARTCI_LAST_DISK_ADMISSION_ATTEMPT_JSON="$attempt_json"
+    tartci_vm_lease_note "disk: refusing, $floor_var floor not met: volume=$volume_path path=$probe_path free_bytes=$((avail_kb * 1024)) floor_bytes=$((floor_gb * 1024 * 1024 * 1024)) lane=$lane"
     tartci_observe_disk_admission "$attempt_json" "$provider" "$lane" "$runner"
     return 75
   fi
@@ -135,9 +144,10 @@ tartci_check_macos_disk_floor_with_cleanup_once(){
   tartci_check_disk_floor_observed "$path" tart-macos "$lane" "$runner"
 }
 
+# Optional 7th/8th arguments: FLOOR_VAR DEFAULT_GB (see the floor check above).
 tartci_prepare_and_check_disk_root_observed(){
-  tartci_prepare_disk_root_observed "$@" || return $?
-  tartci_check_disk_floor_observed "$1" "$4" "$5" "$6"
+  tartci_prepare_disk_root_observed "${@:1:6}" || return $?
+  tartci_check_disk_floor_observed "$1" "$4" "$5" "$6" "${7:-}" "${8:-}"
 }
 
 tartci_vm_leases_enabled(){

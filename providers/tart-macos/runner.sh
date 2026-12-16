@@ -3305,6 +3305,29 @@ retarget_after_pre_mint_denial(){
   selected_labels="$labels"
 }
 
+# disk_refusal_visible ITER RC ROOT: a disk-floor refusal in run_one used to
+# return without a note, event or heartbeat cause. Say which root, volume, free
+# bytes and floor, and mark the lane's blocked cause as disk.
+disk_refusal_visible(){
+  local iter="$1" rc="$2" root="$3" detail="" volume="" free="" floor=""
+  DISK_FLOOR_REFUSED=1
+  if [ -n "${TARTCI_LAST_DISK_ADMISSION_ATTEMPT_JSON:-}" ]; then
+    detail="$(printf '%s' "$TARTCI_LAST_DISK_ADMISSION_ATTEMPT_JSON" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin).get("disk", {})
+except Exception:
+    d = {}
+print("\t".join(str(d.get(k, "")) for k in ("volume_path", "free_bytes", "floor_bytes")))
+' 2>/dev/null)" || detail=""
+  fi
+  IFS=$'\t' read -r volume free floor <<<"$detail"
+  note "[$iter] disk: refusing to boot, $root root below its floor (rc=$rc volume=${volume:-unknown} free_bytes=${free:-unknown} floor_bytes=${floor:-unknown})"
+  event disk_floor_refused "root=$root rc=$rc volume=${volume:-unknown}" \
+    "root=$root" "volume=${volume:-}" "free_bytes=${free:-}" "floor_bytes=${floor:-}" "cause=disk"
+  heartbeat vm-lease-denied
+}
+
 run_one(){
   # Per-boot EPHEMERAL registration name (see ephemeral_boot_name) — never the bare
   # static $RUNNER_NAME, which would collide with an orphaned registration and wedge
@@ -3333,6 +3356,7 @@ run_one(){
   PRE_CLONE_DEMAND_GONE=0
   VM_DHCP_BACKOFF=0
   VM_DHCP_BLOCKED_BY=""
+  DISK_FLOOR_REFUSED=0
   # shellcheck disable=SC2034 # read by tartci_vm_dhcp_cancel (vm-dhcp.lib.sh)
   VM_DHCP_PROBE_BLOCKED_BY=""
   LAST_RUN_LEASE_DENIED=0
@@ -3483,19 +3507,35 @@ run_one(){
   fi
   if [ "${TARTCI_RUNTIME_MEASURE:-0}" = 1 ]; then
     logdir="$MACOS_LOGROOT/$vm"
+    # The log directory is not where the clone grows: judge it on its own
+    # volume with the small log floor, never the 25 GiB VM floor.
+    local logdir_rc=0
     tartci_prepare_and_check_disk_root_observed "$logdir" "" "" tart-macos \
-      "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}" "$RUNNER_NAME" || return $?
+      "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}" "$RUNNER_NAME" \
+      TARTCI_LOG_DISK_FREE_FLOOR_GB 2 || logdir_rc=$?
+    if [ "$logdir_rc" -ne 0 ]; then
+      disk_refusal_visible "$i" "$logdir_rc" log
+      return "$logdir_rc"
+    fi
   fi
   local floor_rc=0
+  # The VM floor applies to the volume the clone lives on (the Tart store).
   tartci_check_macos_disk_floor_with_cleanup_once "$TART_HOME" \
     "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}" "$RUNNER_NAME" || floor_rc=$?
   if [ "$floor_rc" -ne 0 ]; then
+    disk_refusal_visible "$i" "$floor_rc" tart_store
     # shellcheck disable=SC2034 # read by tartci_vm_dhcp_cancel (vm-dhcp.lib.sh)
     VM_DHCP_PROBE_BLOCKED_BY="$(tartci_vm_dhcp_refusal_reason "${TARTCI_LAST_DISK_ADMISSION_ATTEMPT_JSON:-}")"
     return "$floor_rc"
   fi
+  local cache_rc=0
   tartci_prepare_and_check_disk_root_observed "$CACHE_ROOT" "" "" tart-macos \
-    "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}" "$RUNNER_NAME" || return $?
+    "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}" "$RUNNER_NAME" \
+    TARTCI_LOG_DISK_FREE_FLOOR_GB 2 || cache_rc=$?
+  if [ "$cache_rc" -ne 0 ]; then
+    disk_refusal_visible "$i" "$cache_rc" cache
+    return "$cache_rc"
+  fi
   CLEANED_UP=0
   CURRENT_REGISTERED_RUNNER=""
   CURRENT_RUN_ID=""
@@ -4329,6 +4369,13 @@ if [ "$LOOP" = 1 ]; then
         SERVING_BLOCKED_STREAK=$((SERVING_BLOCKED_STREAK + 1))
         SERVING_BLOCKED_LAST_PHASE="$LAST_HEARTBEAT_PHASE"
         SERVING_BLOCKED_CAUSE="runner_breaker"
+        [ -n "$SERVING_BLOCKED_SINCE" ] \
+          || SERVING_BLOCKED_SINCE="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+      elif [ "${DISK_FLOOR_REFUSED:-0}" = 1 ]; then
+        # A disk-floor refusal inside run_one: the lane is blocked by disk.
+        SERVING_BLOCKED_STREAK=$((SERVING_BLOCKED_STREAK + 1))
+        SERVING_BLOCKED_LAST_PHASE="$LAST_HEARTBEAT_PHASE"
+        SERVING_BLOCKED_CAUSE="disk"
         [ -n "$SERVING_BLOCKED_SINCE" ] \
           || SERVING_BLOCKED_SINCE="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
       elif [ "${VM_DHCP_BREAKER_OPEN:-0}" = 1 ]; then
