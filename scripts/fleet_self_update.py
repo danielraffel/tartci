@@ -1248,22 +1248,192 @@ PULL_REQUEST_EVENTS = frozenset({
 })
 
 
+_GITHUB_PAGE_SIZE = 100
+
+
+def _positive_int(value: object) -> int | None:
+    return (value if isinstance(value, int) and not isinstance(value, bool) and value > 0
+            else None)
+
+
+def _nonnegative_int(value: object) -> int | None:
+    return (value if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            else None)
+
+
+def _read_paginated_collection(cfg: Config, sys_: System, repository: str,
+                               binding: dict[str, str], endpoint: str,
+                               key: str, identity_key: str | None = None) -> list[Any] | None:
+    """Read every API page, rejecting transport or shape failures.
+
+    The GitHub API's default page can look complete even when a later page
+    contains a failing check.  Stop only after a short page; a full page must
+    be followed by another read.  A bounded page count prevents a broken proxy
+    that ignores ``page=`` from making self-update loop forever.
+    """
+    values: list[Any] = []
+    reported_total: int | None = None
+    identities: set[int] = set()
+    for page in range(1, 1001):
+        url = endpoint if page == 1 else f"{endpoint}&page={page}"
+        result = sys_.run([gh_cli(), "api", url], cwd=str(cfg.checkout),
+                          env=binding, timeout=60)
+        if result.rc != 0:
+            return None
+        try:
+            payload = json.loads(result.out)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        page_total = _nonnegative_int(payload.get("total_count"))
+        if page_total is None or (reported_total is not None and page_total != reported_total):
+            return None
+        reported_total = page_total
+        page_values = payload.get(key)
+        if not isinstance(page_values, list):
+            return None
+        if identity_key is not None:
+            for value in page_values:
+                if not isinstance(value, dict):
+                    return None
+                identity = _positive_int(value.get(identity_key))
+                if identity is None or identity in identities:
+                    return None
+                identities.add(identity)
+        values.extend(page_values)
+        if len(values) > reported_total:
+            return None
+        if len(page_values) < _GITHUB_PAGE_SIZE:
+            return values if len(values) == reported_total else None
+    return None
+
+
+def _workflow_runs_for_sha(cfg: Config, sys_: System, repository: str,
+                           binding: dict[str, str], sha: str) -> list[Any] | None:
+    runs = _read_paginated_collection(
+        cfg, sys_, repository, binding,
+        f"repos/{repository}/actions/runs?head_sha={sha}&per_page={_GITHUB_PAGE_SIZE}",
+        "workflow_runs")
+    if runs is None:
+        return None
+    identities: set[tuple[int, int]] = set()
+    suite_events: dict[int, str | None] = {}
+    for run in runs:
+        if not isinstance(run, dict):
+            return None
+        run_id = _positive_int(run.get("id"))
+        attempt = _positive_int(run.get("run_attempt"))
+        suite_id = _positive_int(run.get("check_suite_id"))
+        if run_id is None or attempt is None or suite_id is None:
+            return None
+        identity = (run_id, attempt)
+        if identity in identities:
+            return None
+        identities.add(identity)
+        event = run.get("event") if isinstance(run.get("event"), str) else None
+        prior_event = suite_events.setdefault(suite_id, event)
+        if prior_event != event:
+            return None
+    return runs
+
+
+def _workflow_attempt_jobs(cfg: Config, sys_: System, repository: str,
+                           binding: dict[str, str], workflow: dict) -> list[Any] | None:
+    run_id = _positive_int(workflow.get("id"))
+    attempt = _positive_int(workflow.get("run_attempt"))
+    if run_id is None or attempt is None:
+        return None
+    return _read_paginated_collection(
+        cfg, sys_, repository, binding,
+        f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page={_GITHUB_PAGE_SIZE}",
+        "jobs", identity_key="id")
+
+
 def pull_request_check_suites(cfg: Config, sys_: System, repository: str,
                               binding: dict[str, str], sha: str) -> set[int]:
     """The check suites on ``sha`` whose workflow ran for a pull-request event.
     An unreadable answer names none, so every check run still counts."""
-    result = sys_.run([gh_cli(), "api",
-                       f"repos/{repository}/actions/runs?head_sha={sha}&per_page=100"],
-                      cwd=str(cfg.checkout), env=binding, timeout=60)
+    runs = _workflow_runs_for_sha(cfg, sys_, repository, binding, sha)
+    if runs is None:
+        return set()
+    return {suite_id for run in runs
+            for suite_id in [_pull_request_suite_id(run, sha)]
+            if suite_id is not None}
+
+
+def _pull_request_suite_id(run: object, sha: str) -> int | None:
+    if not isinstance(run, dict) or run.get("head_sha") != sha:
+        return None
+    event = run.get("event")
+    if not isinstance(event, str) or event not in PULL_REQUEST_EVENTS:
+        return None
+    return _positive_int(run.get("check_suite_id"))
+
+
+def _github_timestamp(value: object) -> dt.datetime | None:
+    if not isinstance(value, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value):
+        return None
     try:
-        runs = json.loads(result.out).get("workflow_runs")
-    except (json.JSONDecodeError, AttributeError):
-        return set()
-    if not isinstance(runs, list):
-        return set()
-    return {run["check_suite_id"] for run in runs
-            if isinstance(run, dict) and run.get("event") in PULL_REQUEST_EVENTS
-            and isinstance(run.get("check_suite_id"), int)}
+        timestamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return timestamp if timestamp.tzinfo is not None else None
+
+
+def _check_run_finished(run: object, workflow_runs: list[Any] | None,
+                        workflow_jobs: dict[tuple[int, int], list[Any] | None],
+                        repository: str, sha: str) -> bool:
+    """Accept a stale status only with matching, completed workflow evidence.
+
+    GitHub has left a finished run's status at ``in_progress``: python-floor on
+    main 7a9694e1 (2026-12-16) had a conclusion and completed_at, but the
+    fallback must stay narrow so fabricated fields cannot make a check green.
+    """
+    if not isinstance(run, dict):
+        return False
+    if "id" in run and _positive_int(run.get("id")) is None:
+        return False
+    suite_shape = run.get("check_suite")
+    if not isinstance(suite_shape, dict) or _positive_int(suite_shape.get("id")) is None:
+        return False
+    if run.get("status") == "completed":
+        return True
+    if run.get("status") != "in_progress":
+        return False
+    if not run.get("conclusion") or _github_timestamp(run.get("completed_at")) is None:
+        return False
+    check_id = _positive_int(run.get("id"))
+    suite_id = _positive_int(suite_shape.get("id"))
+    if check_id is None or suite_id is None or not workflow_runs:
+        return False
+    expected_url = f"https://api.github.com/repos/{repository}/check-runs/{check_id}"
+    for workflow in workflow_runs:
+        if not isinstance(workflow, dict):
+            continue
+        workflow_suite_id = _positive_int(workflow.get("check_suite_id"))
+        if (workflow_suite_id != suite_id
+                or workflow.get("head_sha") != sha
+                or workflow.get("status") != "completed"
+                or workflow.get("conclusion") != "success"):
+            continue
+        run_id = _positive_int(workflow.get("id"))
+        attempt = _positive_int(workflow.get("run_attempt"))
+        if run_id is None or attempt is None:
+            continue
+        jobs = workflow_jobs.get((run_id, attempt))
+        if jobs is None:
+            continue
+        if any(isinstance(job, dict)
+               and _positive_int(job.get("id")) == check_id
+               and job.get("check_run_url") == expected_url
+               and job.get("status") == "completed"
+               and job.get("conclusion") == run.get("conclusion")
+               and _github_timestamp(job.get("completed_at")) is not None
+               for job in jobs):
+            return True
+    return False
 
 
 def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
@@ -1277,43 +1447,64 @@ def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
     repository = canonical_repository(cfg, sys_)
     binding = {"GH_REPO": repository, "SHIPYARD_GHAPP_REPO": repository,
                "SHIPYARD_GH_APP_REPO": repository}
-    result = sys_.run([gh_cli(), "api", f"repos/{repository}/commits/{sha}/check-runs?per_page=100"],
-                      cwd=str(cfg.checkout), env=binding, timeout=60)
-    try:
-        runs = json.loads(result.out).get("check_runs")
-    except (json.JSONDecodeError, AttributeError):
-        runs = None
-    if not isinstance(runs, list):
-        return False, f"check runs unreadable (exit {result.rc}): {result.text[:160]}"
-    foreign = pull_request_check_suites(cfg, sys_, repository, binding, sha) if runs else set()
+    runs = _read_paginated_collection(
+        cfg, sys_, repository, binding,
+        f"repos/{repository}/commits/{sha}/check-runs?per_page={_GITHUB_PAGE_SIZE}",
+        "check_runs", identity_key="id")
+    if runs is None:
+        return False, "check runs unreadable (transport or malformed response)"
+    workflow_runs = _workflow_runs_for_sha(cfg, sys_, repository, binding, sha) if runs else []
+    foreign = ({suite_id for run in workflow_runs
+                for suite_id in [_pull_request_suite_id(run, sha)]
+                if suite_id is not None}
+               if workflow_runs is not None else set())
     runs = [run for run in runs
             if not (isinstance(run, dict)
-                    and (run.get("check_suite") or {}).get("id") in foreign)]
+                    and isinstance(run.get("check_suite"), dict)
+                    and _positive_int(run["check_suite"].get("id")) in foreign)]
     if not runs:
         return False, "no check runs recorded"
-    # GitHub sets a check run's conclusion only when the run completes, so a
-    # green conclusion is the verdict even when `status` still says it runs.
-    # On 2026-12-16 the python-floor job of main's 7a9694e1 finished green at
-    # 13:00Z, but its check run stayed `in_progress` with conclusion `success`
-    # (the workflow run and ci-required both concluded success). Every host
-    # refused the commit as "not green: python-floor=success" for 6.8 h, until
-    # a rerun at 19:49Z wrote a new run. A run without a conclusion is still
-    # running, and any other conclusion is red, whatever its status says.
-    bad = [run_label(run) for run in runs
-           if run.get("conclusion") not in GREEN_CONCLUSIONS]
+    workflow_jobs: dict[tuple[int, int], list[Any] | None] = {}
+    workflow_identities: set[tuple[int, int]] = set()
+    if workflow_runs is not None and any(isinstance(run, dict)
+                                         and run.get("status") == "in_progress"
+                                         for run in runs):
+        stale_suites = {_positive_int(run.get("check_suite", {}).get("id"))
+                        for run in runs if isinstance(run, dict)
+                        and isinstance(run.get("check_suite"), dict)
+                        and run.get("status") == "in_progress"}
+        for workflow in workflow_runs:
+            if (isinstance(workflow, dict)
+                    and _positive_int(workflow.get("check_suite_id")) in stale_suites
+                    and workflow.get("head_sha") == sha
+                    and workflow.get("status") == "completed"):
+                run_id = _positive_int(workflow.get("id"))
+                attempt = _positive_int(workflow.get("run_attempt"))
+                if run_id is not None and attempt is not None:
+                    identity = (run_id, attempt)
+                    if identity in workflow_identities:
+                        workflow_jobs[identity] = None
+                    else:
+                        workflow_identities.add(identity)
+                        workflow_jobs[identity] = _workflow_attempt_jobs(
+                            cfg, sys_, repository, binding, workflow)
+    bad = [run_label(run) if isinstance(run, dict) else "<malformed>=unverified" for run in runs
+           if not _check_run_finished(run, workflow_runs, workflow_jobs, repository, sha)
+           or not isinstance(run, dict)
+           or run.get("conclusion") not in ("success", "skipped", "neutral")]
     return (not bad), ("all checks green" if not bad else "not green: " + ", ".join(bad))
 
 
-GREEN_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
-
-
 def run_label(run: dict) -> str:
-    """`name=conclusion`, `name=status` while it runs, or both when GitHub
-    reports a conclusion on a run whose status is not completed."""
+    """`name=conclusion`, `name=status` while it runs, or `name=status/conclusion`
+    when a run that is not completed carries a conclusion. The bare conclusion
+    read "not green: python-floor=success" for a run held back only by its
+    status (2026-12-16)."""
+    name = run.get("name", "<malformed>")
     status, conclusion = run.get("status"), run.get("conclusion")
     if conclusion and status != "completed":
-        return f"{run.get('name')}={status}/{conclusion}"
-    return f"{run.get('name')}={conclusion or status}"
+        return f"{name}={status}/{conclusion}"
+    return f"{name}={conclusion or status}"
 
 
 def measure_skew(cfg: Config, sys_: System, installed: str, now: float,
