@@ -44,6 +44,17 @@ class CiLaneTests(unittest.TestCase):
         self.assertNotIn("! python3 -c 'import tomllib'", job)
         self.assertIn("python3 -m unittest discover -s scripts -p 'test_*.py'", job)
 
+    def test_the_3_9_suite_skips_only_push_runs(self) -> None:
+        text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        job = text.split("  python-39-tests:", 1)[1].split("\n  python-floor:", 1)[0]
+        # The job runs on every event, so ci-required never sees it skipped.
+        header = job.split("    steps:", 1)[0]
+        self.assertNotRegex(header, r"(?m)^    if:")
+        # Only the suite step skips, and only on push: pull_request and
+        # merge_group runs keep the full 3.9 suite.
+        step = job.split("Run the unit tests under Python 3.9", 1)[1]
+        self.assertIn("if: github.event_name != 'push'", step.split("run:", 1)[0])
+
     def test_pull_request_and_main_runs_are_superseded_but_not_merge_group(self) -> None:
         text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         # merge_group runs must key on the run id: a shared group would drop
