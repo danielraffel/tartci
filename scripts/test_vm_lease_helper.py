@@ -1788,5 +1788,80 @@ class ClaimMacosSlotUnknownInventoryTests(unittest.TestCase):
             self.assertEqual(proc.stdout.strip(), "recovered")
 
 
+class SplitVolumeDiskFloorTests(unittest.TestCase):
+    """The VM floor is judged where the clone grows; the log root has its own.
+
+    A host with a nearly full boot volume (log directory) and a roomy Tart store
+    refused every macOS job, silently. Free space is faked per path by a `df`
+    stub, so each test names which volume is low.
+    """
+
+    LOG_LOW_KB = 15 * 1024 * 1024      # 15 GiB
+    ROOMY_KB = 1400 * 1024 * 1024      # 1.4 TiB
+
+    def _run(self, *, log_kb: int, tart_kb: int, env: str = "") -> subprocess.CompletedProcess[str]:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        tmp = Path(td.name)
+        (tmp / "bin").mkdir()
+        (tmp / "logs").mkdir()
+        (tmp / "tart").mkdir()
+        _write_exec(tmp / "bin" / "df", f"""#!/bin/sh
+case "$2" in
+  */logs*) k={log_kb} ;;
+  *) k={tart_kb} ;;
+esac
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 9 9 %s 1%% /\n' "$k"
+""")
+        script = f"""
+          export TARTCI_ROOT={ROOT} PATH={tmp}/bin:$PATH
+          {env}
+          source {HELPER}; source {STATE_HELPER}
+          notes=""; note() {{ notes="$notes$*;"; }}
+          # The two checks run_one makes: the log root with its own floor, the
+          # VM floor on the Tart store.
+          lrc=0; trc=0
+          tartci_prepare_and_check_disk_root_observed {tmp}/logs "" "" tart-macos lane runner \
+            TARTCI_LOG_DISK_FREE_FLOOR_GB 2 || lrc=$?
+          tartci_check_macos_disk_floor_with_cleanup_once {tmp}/tart lane runner || trc=$?
+          printf 'log=%s tart=%s\n%s\n' "$lrc" "$trc" "$notes"
+        """
+        return _run_bash(script)
+
+    def test_low_log_volume_with_roomy_tart_store_admits(self) -> None:
+        proc = self._run(log_kb=self.LOG_LOW_KB, tart_kb=self.ROOMY_KB)
+        self.assertEqual(proc.stdout.splitlines()[0], "log=0 tart=0", proc.stderr)
+
+    def test_low_tart_store_denies(self) -> None:
+        proc = self._run(log_kb=self.ROOMY_KB, tart_kb=self.LOG_LOW_KB)
+        self.assertEqual(proc.stdout.splitlines()[0], "log=0 tart=75", proc.stderr)
+
+    def test_log_volume_below_its_own_floor_denies_with_a_logged_cause(self) -> None:
+        proc = self._run(log_kb=1024 * 1024, tart_kb=self.ROOMY_KB)  # 1 GiB < 2 GiB
+        lines = proc.stdout.splitlines()
+        self.assertEqual(lines[0], "log=75 tart=0", proc.stderr)
+        self.assertIn("disk: refusing", lines[1])
+        self.assertIn("TARTCI_LOG_DISK_FREE_FLOOR_GB", lines[1])
+        self.assertIn("free_bytes=1073741824", lines[1])
+        self.assertIn("floor_bytes=2147483648", lines[1])
+        self.assertIn("volume=", lines[1])
+
+    def test_log_floor_is_configurable(self) -> None:
+        proc = self._run(log_kb=self.LOG_LOW_KB, tart_kb=self.ROOMY_KB,
+                         env="export TARTCI_LOG_DISK_FREE_FLOOR_GB=20")
+        self.assertEqual(proc.stdout.splitlines()[0], "log=75 tart=0", proc.stderr)
+
+    def test_macos_runner_gives_host_roots_the_log_floor_and_surfaces_refusals(self) -> None:
+        body = MACOS_RUNNER.read_text()
+        for root in ('"$logdir"', '"$CACHE_ROOT"'):
+            m = re.search(r'tartci_prepare_and_check_disk_root_observed ' + re.escape(root)
+                          + r'.*?\|\| \w+=\$\?', body, re.S)
+            self.assertIsNotNone(m, root)
+            self.assertIn("TARTCI_LOG_DISK_FREE_FLOOR_GB", m.group(0), root)
+        self.assertIn("disk_refusal_visible", body)
+        self.assertIn("event disk_floor_refused", body)
+        self.assertIn('SERVING_BLOCKED_CAUSE="disk"', body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

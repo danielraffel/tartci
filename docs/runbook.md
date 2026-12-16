@@ -4720,6 +4720,12 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   it off for a lane; `TARTCI_HOME_VOLUME_FLOOR_HOURS` (default 1, the reclaim
   agent's interval) sets the pass horizon.
 
+  The macOS lane judges that VM floor on the Tart store (`$TART_HOME`), where
+  the clone grows. The per-VM log directory and the CI cache are host-side
+  roots on their own volume and use `TARTCI_LOG_DISK_FREE_FLOOR_GB` (default 2).
+  A refusal logs `disk: refusing ...` with the volume, free bytes and floor,
+  writes a `disk_floor_refused` event and reports `serving_blocked_cause=disk`.
+
   Defaults retain `TARTCI_VM_DISK_FREE_FLOOR_GB=25` after all reservations and
   charge `TARTCI_VM_DISK_GROWTH_GB=24` per VM. The 24 GiB value deliberately
   exceeds the approximately 19 GiB store growth observed during a Pulp full
