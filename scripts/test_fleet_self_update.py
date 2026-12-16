@@ -364,8 +364,14 @@ class FakeSystem(su.System):
                     (sha, page),
                     self.checks.get(sha, [{"name": "lint", "status": "completed",
                                            "conclusion": "success"}]) if page == 1 else [])
-                runs = [dict(run, id=100000 + index) if isinstance(run, dict) and "id" not in run
-                        else run for index, run in enumerate(runs)]
+                normalized = []
+                for index, run in enumerate(runs):
+                    if isinstance(run, dict):
+                        run = dict(run)
+                        run.setdefault("id", 100000 + index)
+                        run.setdefault("check_suite", {"id": 200000 + index})
+                    normalized.append(run)
+                runs = normalized
                 total = sum(len(items) for (key, _), items in self.check_pages.items()
                             if key == sha) or len(self.checks.get(sha, [{"name": "lint",
                                                                           "status": "completed",

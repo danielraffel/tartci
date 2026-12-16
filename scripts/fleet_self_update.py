@@ -1374,12 +1374,9 @@ def _check_run_finished(run: object, workflow_runs: list[Any] | None,
         return False
     if "id" in run and _positive_int(run.get("id")) is None:
         return False
-    if "check_suite" in run:
-        suite_shape = run.get("check_suite")
-        if not isinstance(suite_shape, dict):
-            return False
-        if "id" in suite_shape and _positive_int(suite_shape.get("id")) is None:
-            return False
+    suite_shape = run.get("check_suite")
+    if not isinstance(suite_shape, dict) or _positive_int(suite_shape.get("id")) is None:
+        return False
     if run.get("status") == "completed":
         return True
     if run.get("status") != "in_progress":
@@ -1387,8 +1384,7 @@ def _check_run_finished(run: object, workflow_runs: list[Any] | None,
     if not run.get("conclusion") or _github_timestamp(run.get("completed_at")) is None:
         return False
     check_id = _positive_int(run.get("id"))
-    suite = run.get("check_suite")
-    suite_id = _positive_int(suite.get("id")) if isinstance(suite, dict) else None
+    suite_id = _positive_int(suite_shape.get("id"))
     if check_id is None or suite_id is None or not workflow_runs:
         return False
     expected_url = f"https://api.github.com/repos/{repository}/check-runs/{check_id}"
