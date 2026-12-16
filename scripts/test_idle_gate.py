@@ -217,6 +217,49 @@ esac
         self.assertEqual(self._merge_group_demand(
             "pulp-build-pr-head", self.VELLUM_MERGE_GROUP, None), "1")
 
+    # Vellum's sterile-consumer journey: one class label for both events, no
+    # -merge-group suffix (m5s, 2026-12-16T04:06Z).
+    VELLUM_STERILE = "self-hosted,macOS,ARM64,vellum-host-m5studio,vellum-sterile-consumer"
+
+    def _event_demand(self, events: dict) -> str:
+        """Pulp has a PR head queued; the Vellum lane's selected class has
+        `events` queued, recorded in its scan's slot-demand detail."""
+        import datetime as dt
+        import json
+        import tempfile
+        home = Path(tempfile.mkdtemp())
+        env = {"TARTCI_RUNNER_REPO": "Generous-Corp/vellum",
+               "TARTCI_YIELD_TO_REPO": "Generous-Corp/pulp",
+               "TARTCI_YIELD_TO_LABELS_MERGE_GROUP": self.PULP_YIELD_MERGE_GROUP,
+               "TARTCI_RUNNER_NAME": "vellum-lane"}
+        base = [b for b in ("/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin")
+                if Path(b).exists()]
+        ident = subprocess.run(
+            ["bash", str(SCRIPT), "--print-identity", "--labels", self.VELLUM_STERILE],
+            capture_output=True, text=True, check=False,
+            env={"HOME": str(home), "PATH": os.pathsep.join(base),
+                 "TARTCI_STATE_DIR": str(home / "state"), **env})
+        self.assertEqual(ident.returncode, 0, ident.stderr)
+        identity = json.loads(ident.stdout)
+        state = Path(identity["state_dir"])
+        state.mkdir(parents=True, exist_ok=True)
+        now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        classes = {event: {"count": count, "oldest_created_at": now if count else None}
+                   for event, count in events.items()}
+        (state / f"{identity['runner_name']}.slot-demand.lane.json").write_text(json.dumps(
+            {"schema": 1, "written_at": now, "witness_only": False, "classes": classes}))
+        r = self._run(self.STUB_PULP_DEMAND, yield_labels=self.PULP_YIELD_ALL,
+                      extra_env=env, lane_labels=self.VELLUM_STERILE, home=home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_merge_group_demand_under_a_shared_class_does_not_yield_to_a_pr_head(self) -> None:
+        self.assertEqual(self._event_demand({"merge_group": 1, "pull_request": 0}), "0")
+
+    def test_pull_request_demand_under_a_shared_class_still_yields(self) -> None:
+        # Control: the same lane with only pull-request work yields as before.
+        self.assertEqual(self._event_demand({"merge_group": 0, "pull_request": 1}), "1")
+
     def test_a_failed_merge_group_scan_still_yields(self) -> None:
         env = {"TARTCI_RUNNER_REPO": "Generous-Corp/vellum",
                "TARTCI_YIELD_TO_REPO": "Generous-Corp/pulp",
