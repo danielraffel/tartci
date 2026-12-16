@@ -1291,10 +1291,29 @@ def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
                     and (run.get("check_suite") or {}).get("id") in foreign)]
     if not runs:
         return False, "no check runs recorded"
-    bad = [f"{run.get('name')}={run.get('conclusion') or run.get('status')}" for run in runs
-           if run.get("status") != "completed"
-           or run.get("conclusion") not in ("success", "skipped", "neutral")]
+    # GitHub sets a check run's conclusion only when the run completes, so a
+    # green conclusion is the verdict even when `status` still says it runs.
+    # On 2026-12-16 the python-floor job of main's 7a9694e1 finished green at
+    # 13:00Z, but its check run stayed `in_progress` with conclusion `success`
+    # (the workflow run and ci-required both concluded success). Every host
+    # refused the commit as "not green: python-floor=success" for 6.8 h, until
+    # a rerun at 19:49Z wrote a new run. A run without a conclusion is still
+    # running, and any other conclusion is red, whatever its status says.
+    bad = [run_label(run) for run in runs
+           if run.get("conclusion") not in GREEN_CONCLUSIONS]
     return (not bad), ("all checks green" if not bad else "not green: " + ", ".join(bad))
+
+
+GREEN_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
+
+
+def run_label(run: dict) -> str:
+    """`name=conclusion`, `name=status` while it runs, or both when GitHub
+    reports a conclusion on a run whose status is not completed."""
+    status, conclusion = run.get("status"), run.get("conclusion")
+    if conclusion and status != "completed":
+        return f"{run.get('name')}={status}/{conclusion}"
+    return f"{run.get('name')}={conclusion or status}"
 
 
 def measure_skew(cfg: Config, sys_: System, installed: str, now: float,

@@ -5945,6 +5945,43 @@ class ChecksAndTargetTests(Base):
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                          (False, "no check runs recorded"))
 
+    def test_a_green_conclusion_is_green_while_its_status_lags(self) -> None:
+        # 2026-12-16: main's 7a9694e1 python-floor job finished green, but its
+        # check run stayed in_progress with conclusion success, and every host
+        # refused the commit as "not green: python-floor=success" for 6.8 h.
+        lint = {"name": "lint", "status": "completed", "conclusion": "success"}
+        stuck = {"name": "python-floor", "status": "in_progress", "conclusion": "success"}
+        self.sys.checks[T_OLD] = [lint, stuck]
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD), (True, "all checks green"))
+        # Negative controls: a run without a conclusion is still running, and
+        # a red conclusion is red, whatever the status says.
+        for status, conclusion, label in (
+                ("in_progress", None, "python-floor=in_progress"),
+                ("queued", None, "python-floor=queued"),
+                ("completed", None, "python-floor=completed"),
+                ("in_progress", "failure", "python-floor=in_progress/failure"),
+                ("completed", "cancelled", "python-floor=cancelled"),
+                ("completed", "timed_out", "python-floor=timed_out")):
+            with self.subTest(status=status, conclusion=conclusion):
+                self.sys.checks[T_OLD] = [lint, {"name": "python-floor", "status": status,
+                                                 "conclusion": conclusion}]
+                self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                                 (False, f"not green: {label}"))
+
+    def test_a_stale_green_check_run_does_not_hold_the_update(self) -> None:
+        self.sys.log_lines = f"{T_NEW} {int(NOW - 7200)}\n{T_OLD} {int(NOW - 9000)}\n"
+        self.sys.checks[T_NEW] = [
+            {"name": "lint", "status": "completed", "conclusion": "success"},
+            {"name": "python-floor", "status": "in_progress", "conclusion": "success"}]
+        skew = su.measure_skew(self.cfg, self.sys, INSTALLED, NOW, T_NEW, explicit=True)
+        self.assertNotEqual(skew["state"], "unverified")
+        self.assertNotIn("not green", skew.get("selection_reason") or "")
+        # Control: the same run with no conclusion yet holds the commit.
+        self.sys.checks[T_NEW][1]["conclusion"] = None
+        skew = su.measure_skew(self.cfg, self.sys, INSTALLED, NOW, T_NEW, explicit=True)
+        self.assertEqual(skew["state"], "unverified")
+        self.assertIn("python-floor=in_progress", skew["selection_reason"])
+
     def test_default_path_falls_back_to_soaked_green_and_records_skipped(self) -> None:
         self.sys.log_lines = f"{T_NEW} {int(NOW - 7200)}\n{T_OLD} {int(NOW - 9000)}\n"
         self.sys.checks[T_NEW] = [{"name": "lint", "status": "completed", "conclusion": "failure"}]
