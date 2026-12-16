@@ -1391,7 +1391,8 @@ def _check_run_finished(run: object, workflow_runs: list[Any] | None,
     for workflow in workflow_runs:
         if not isinstance(workflow, dict):
             continue
-        if (workflow.get("check_suite_id") != suite_id
+        workflow_suite_id = _positive_int(workflow.get("check_suite_id"))
+        if (workflow_suite_id != suite_id
                 or workflow.get("head_sha") != sha
                 or workflow.get("status") != "completed"
                 or workflow.get("conclusion") != "success"):
@@ -1443,6 +1444,7 @@ def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
     if not runs:
         return False, "no check runs recorded"
     workflow_jobs: dict[tuple[int, int], list[Any] | None] = {}
+    workflow_identities: set[tuple[int, int]] = set()
     if workflow_runs is not None and any(isinstance(run, dict)
                                          and run.get("status") == "in_progress"
                                          for run in runs):
@@ -1458,8 +1460,13 @@ def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
                 run_id = _positive_int(workflow.get("id"))
                 attempt = _positive_int(workflow.get("run_attempt"))
                 if run_id is not None and attempt is not None:
-                    workflow_jobs[(run_id, attempt)] = _workflow_attempt_jobs(
-                        cfg, sys_, repository, binding, workflow)
+                    identity = (run_id, attempt)
+                    if identity in workflow_identities:
+                        workflow_jobs[identity] = None
+                    else:
+                        workflow_identities.add(identity)
+                        workflow_jobs[identity] = _workflow_attempt_jobs(
+                            cfg, sys_, repository, binding, workflow)
     bad = [f"{run.get('name', '<malformed>')}={run.get('conclusion') or run.get('status')}"
            if isinstance(run, dict) else "<malformed>=unverified" for run in runs
            if not _check_run_finished(run, workflow_runs, workflow_jobs, repository, sha)

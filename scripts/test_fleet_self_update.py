@@ -324,7 +324,8 @@ class FakeSystem(su.System):
             clock = self.clock if self.peer_tart_clock is None else self.peer_tart_clock
             return ok(f"{int(clock)}\n" + (json.dumps(value) if value else ""))
         if a[0] == FAKE_GH:
-            repository = a[2].removeprefix("repos/").split("/commits/")[0]
+            repository_path = a[2].removeprefix("repos/").split("/")
+            repository = "/".join(repository_path[:2])
             if self.repository_failures.get(repository):
                 return self.repository_failures[repository].pop(0)
             if repository in self.unreadable_repositories:
@@ -6060,6 +6061,7 @@ class ChecksAndTargetTests(Base):
         completed = {"name": "lint", "status": "completed", "conclusion": "success",
                      "id": 1, "check_suite": {"id": 2}}
         check_payload = json.dumps({"total_count": 1, "check_runs": [completed]})
+        stuck_payload = json.dumps({"total_count": 1, "check_runs": [stuck]})
         workflow_payload = json.dumps({"workflow_runs": [{
             "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
             "status": "completed", "conclusion": "success", "run_attempt": 2,
@@ -6072,7 +6074,6 @@ class ChecksAndTargetTests(Base):
         }], "total_count": 1})
         # A failed command must not be treated as a successful JSON read.
         self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
-            su.Result(0, json.dumps({"full_name": su.DEFAULT_REPOSITORY})),
             su.Result(1, check_payload, "check-runs read failed")]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
         self.sys.repository_failures.clear()
@@ -6090,18 +6091,18 @@ class ChecksAndTargetTests(Base):
             "completed_at": "2026-12-16T13:00:58Z",
         }]
         self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
-            su.Result(0, json.dumps({"full_name": su.DEFAULT_REPOSITORY})),
-            su.Result(0, check_payload),
+            su.Result(0, stuck_payload),
             su.Result(1, workflow_payload, "workflow read failed")]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        self.assertEqual(self.sys.repository_failures[su.DEFAULT_REPOSITORY], [])
         self.sys.repository_failures.clear()
         self.assertTrue(su.checks_green(self.cfg, self.sys, T_OLD)[0])
 
         self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
-            su.Result(0, json.dumps({"full_name": su.DEFAULT_REPOSITORY})),
-            su.Result(0, check_payload), su.Result(0, workflow_payload),
+            su.Result(0, stuck_payload), su.Result(0, workflow_payload),
             su.Result(1, jobs_payload, "jobs read failed")]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        self.assertEqual(self.sys.repository_failures[su.DEFAULT_REPOSITORY], [])
         self.sys.repository_failures.clear()
         self.assertTrue(su.checks_green(self.cfg, self.sys, T_OLD)[0])
 
