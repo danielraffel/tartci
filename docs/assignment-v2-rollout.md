@@ -854,7 +854,8 @@ restart the lanes at an idle boundary.
 ## Fair share between repositories (on every macOS fleet host)
 
 Every VM lane leases at its repository's priority: Pulp's gate derives 100 (PR
-head) or 110 (merge group), Vellum leases at `vm` (60). Admission and ranked
+head) or 110 (merge group), Vellum leases at `vm` (60) except for its
+merge-group tier, which leases at 110 like any `*-merge-group` tier. Admission and ranked
 waiters both follow that priority, so while Pulp has a steady queue every VM a
 host frees goes back to a Pulp lane. A Vellum lane is held to the non-gate
 budget, so lease_fit answers `not_now` and it never reaches an acquire, never

@@ -339,6 +339,19 @@ tartci_vm_lease_priority(){
       return 0
       ;;
   esac
+  # Any other repository's merge-group tier (a label ending in -merge-group)
+  # leases at merge-group gate class, ahead of the lane's fixed
+  # TARTCI_VM_LEASE_PRIORITY. Held to the non-gate budget, a merge-group VM
+  # cannot boot beside the same lane's PR-class VMs, so one long PR job stalls
+  # the merge queue for its whole run while the gate reserve sits idle.
+  # pulp-build-merge-group keeps its exact-label rule below, override included.
+  case ",$labels," in
+    *,pulp-build-merge-group,*) ;;
+    *-merge-group,*)
+      printf '%s' 110
+      return 0
+      ;;
+  esac
   if [ -n "${TARTCI_VM_LEASE_PRIORITY:-}" ]; then
     printf '%s' "$TARTCI_VM_LEASE_PRIORITY"
     return 0
