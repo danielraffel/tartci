@@ -1485,9 +1485,28 @@ def live_waiters(
 
 
 def admits(
-    cfg: dict[str, int], records: list[dict[str, Any]], priority: int, cores: int, mem_mb: int
+    cfg: dict[str, int],
+    records: list[dict[str, Any]],
+    priority: int,
+    cores: int,
+    mem_mb: int,
+    kind: str | None = None,
 ) -> bool:
-    verdict = core_and_memory_verdict(cfg, usage(records, cfg), priority, cores, mem_mb)
+    """Whether acquire would admit this lease on `records`.
+
+    `kind` is the lease's command kind: a non-gate macOS guest that would take
+    the host's last guest slot is held to the host totals (VM slot lending),
+    the same model acquire uses, so a simulation never refuses a waiter that
+    acquire would admit.
+    """
+    vm_slot_open = (
+        holds_macos_slot(kind)
+        and priority < cfg["gate_priority"]
+        and vm_slot_lending_open(records, cfg, adding=1)
+    )
+    verdict = core_and_memory_verdict(
+        cfg, usage(records, cfg), priority, cores, mem_mb, vm_slot_open=vm_slot_open
+    )
     return not (
         verdict["total_exceeded"] or verdict["class_exceeded"] or verdict["mem_exceeded"]
     )
@@ -1537,9 +1556,10 @@ def fair_share_blocker(
             cfg, waiter, active=before, waiters=waiters, vm_slot_cap=vm_slot_cap, now=now
         )
         cores, mem = lease["lease_size_cores"], lease["lease_size_mem_mb"]
-        if not admits(cfg, before, lease["priority"], cores, mem):
+        kind = lease.get("command_kind")
+        if not admits(cfg, before, lease["priority"], cores, mem, kind):
             continue
-        if not admits(cfg, after, lease["priority"], cores, mem):
+        if not admits(cfg, after, lease["priority"], cores, mem, kind):
             return dict(waiter, **{FAIR_SHARE_YIELD_MARK: True})
         fitting.append(waiter)
     if fitting and fair_share.vm_slot_taken(before, len(fitting), vm_slot_cap):
@@ -1675,9 +1695,10 @@ def blocking_waiter(
         fit_base = (
             without_builds(before) if ranks_vm_ahead_of_build and drain_builds else before
         )
-        if not admits(cfg, fit_base, waiter_priority, cores, mem):
+        waiter_kind = waiter.get("command_kind")
+        if not admits(cfg, fit_base, waiter_priority, cores, mem, waiter_kind):
             continue
-        if admits(cfg, after, waiter_priority, cores, mem):
+        if admits(cfg, after, waiter_priority, cores, mem, waiter_kind):
             continue
         return waiter
     return None

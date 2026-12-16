@@ -1007,3 +1007,71 @@ class LinuxVmIsNotASlotTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SlotLendingWaiterModelTests(unittest.TestCase):
+    """The waiter simulation uses the admission model acquire uses.
+
+    With VM slot lending on, a non-gate guest that takes the host's last guest
+    slot is held to the host totals, not to the non-gate budget. A starved
+    waiter whose own acquire would be admitted that way must block a rival
+    that would take the slot, however the plain non-gate budget reads.
+    """
+
+    NOW = 1_800_000_000
+
+    def cfg(self, *, lending: bool) -> dict:
+        return {
+            "total": CAPACITY, "reserved_gate_cores": RESERVED, "gate_priority": 100,
+            "total_mem_mb": 0, "per_job_mem_mb": 2048, "reserved_gate_mem_mb": 0,
+            "fair_share_after_secs": AFTER, "fair_share_claim_secs": 300,
+            "vm_slot_lending": int(lending), "macos_vm_cap": 2,
+        }
+
+    def lease(self, lease_id: str, repo: str, cores: int = 6) -> dict:
+        return {"id": lease_id, "repo": repo, "lease_size_cores": cores,
+                "lease_size_mem_mb": 0, "priority": 60, "command_kind": VM_KIND}
+
+    def blocker(self, *, lending: bool, rival_cores: int = 6):
+        import leases
+        held = self.lease("held-vellum", VELLUM)
+        grant = self.lease("grant-pulp", PULP, rival_cores)
+        waiter = dict(self.lease("waiter-vellum", VELLUM), priority=60,
+                      demand_since=self.NOW - 4 * 3600)
+        return leases.fair_share_blocker(
+            self.cfg(lending=lending), [waiter], [held], [held, grant], repo=PULP,
+            since=self.NOW, self_waiter_id="", vm_slot_cap=4, now=self.NOW)
+
+    def test_a_waiter_that_lending_admits_blocks_the_rival_taking_the_slot(self) -> None:
+        # Its own acquire: 6 held + 6 wanted = 12 cores, over the non-gate
+        # budget (6) but inside the host total (14), as the last guest slot.
+        blocker = self.blocker(lending=True)
+        self.assertIsNotNone(blocker)
+        self.assertEqual(blocker["id"], "waiter-vellum")
+
+    def test_without_lending_the_same_waiter_displaces_nobody(self) -> None:
+        # Control: acquire would refuse it (12 > 6), so nobody yields.
+        self.assertIsNone(self.blocker(lending=False))
+
+    def test_a_rival_that_leaves_the_waiter_room_does_not_yield(self) -> None:
+        # Control: a 2-core rival still leaves the waiter inside the host
+        # total (6 + 2 + 6 = 14), so the waiter is not displaced.
+        self.assertIsNone(self.blocker(lending=True, rival_cores=2))
+
+    def ranked(self, *, lending: bool):
+        import leases
+        cfg = dict(self.cfg(lending=lending), fair_share_after_secs=0, rank_vm_waiters=1)
+        held = self.lease("held-vellum", VELLUM)
+        grant = dict(self.lease("grant-pulp", PULP), priority=40)
+        waiter = self.lease("waiter-vellum", VELLUM)
+        return leases.blocking_waiter(
+            cfg, [waiter], [held], [held, grant], VM_KIND, 40, "vm", "")
+
+    def test_the_ranked_waiter_check_uses_the_same_model(self) -> None:
+        # blocking_waiter's priority ranking simulated the waiter with the plain
+        # non-gate budget too: a lower-priority grant took the last slot from a
+        # higher-priority waiter that lending would admit.
+        blocker = self.ranked(lending=True)
+        self.assertIsNotNone(blocker)
+        self.assertEqual(blocker["id"], "waiter-vellum")
+        self.assertIsNone(self.ranked(lending=False))
