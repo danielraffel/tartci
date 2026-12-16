@@ -338,7 +338,9 @@ class FakeSystem(su.System):
                     return su.Result(1, "", "not recorded")
                 runs = self.workflow_pages.get((sha, page),
                                                 self.workflow_runs.get(sha, []) if page == 1 else [])
-                return ok(json.dumps({"workflow_runs": runs}))
+                total = sum(len(items) for (key, _), items in self.workflow_pages.items()
+                            if key == sha) or len(self.workflow_runs.get(sha, []))
+                return ok(json.dumps({"total_count": total, "workflow_runs": runs}))
             if "/actions/runs/" in a[2] and "/attempts/" in a[2] and "/jobs?per_page=100" in a[2]:
                 parts = a[2].split("/")
                 run_id = int(parts[parts.index("runs") + 1])
@@ -348,7 +350,12 @@ class FakeSystem(su.System):
                 jobs = self.workflow_job_pages.get(
                     (run_id, attempt, page),
                     self.workflow_jobs.get((run_id, attempt), []) if page == 1 else [])
-                return ok(json.dumps({"jobs": jobs}))
+                total = sum(len(items) for (key_run, key_attempt, _), items
+                            in self.workflow_job_pages.items()
+                            if key_run == run_id and key_attempt == attempt)
+                if not total:
+                    total = len(self.workflow_jobs.get((run_id, attempt), []))
+                return ok(json.dumps({"total_count": total, "jobs": jobs}))
             if "check-runs" in a[2]:
                 sha = a[2].split("/commits/")[1].split("/")[0]
                 page_match = re.search(r"(?:^|&)page=(\d+)", a[2])
@@ -357,7 +364,11 @@ class FakeSystem(su.System):
                     (sha, page),
                     self.checks.get(sha, [{"name": "lint", "status": "completed",
                                            "conclusion": "success"}]) if page == 1 else [])
-                return ok(json.dumps({"check_runs": runs}))
+                total = sum(len(items) for (key, _), items in self.check_pages.items()
+                            if key == sha) or len(self.checks.get(sha, [{"name": "lint",
+                                                                          "status": "completed",
+                                                                          "conclusion": "success"}]))
+                return ok(json.dumps({"total_count": total, "check_runs": runs}))
             if "/commits/" not in a[2]:
                 return ok(json.dumps({"full_name": self.api_repository}))
             return ok(json.dumps({"sha": a[2].split("/")[-1]}))
@@ -6038,17 +6049,17 @@ class ChecksAndTargetTests(Base):
         stuck = {"name": "python-floor", "status": "in_progress", "conclusion": "success",
                  "completed_at": "2026-12-16T13:00:58Z", "id": 153438210177,
                  "check_suite": {"id": 134617121180}}
-        check_payload = json.dumps({"check_runs": [stuck]})
+        check_payload = json.dumps({"total_count": 1, "check_runs": [stuck]})
         workflow_payload = json.dumps({"workflow_runs": [{
             "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
             "status": "completed", "conclusion": "success", "run_attempt": 2,
-        }]})
+        }], "total_count": 1})
         jobs_payload = json.dumps({"jobs": [{
             "id": 153438210177,
             "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
             "status": "completed", "conclusion": "success",
             "completed_at": "2026-12-16T13:00:58Z",
-        }]})
+        }], "total_count": 1})
         # A failed command must not be treated as a successful JSON read.
         self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
             su.Result(1, check_payload, "jobs read failed")]
@@ -6076,8 +6087,8 @@ class ChecksAndTargetTests(Base):
 
         self.sys.check_pages.clear()
         self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
-            su.Result(0, json.dumps({"check_runs": first_page})),
-            su.Result(1, json.dumps({"check_runs": [{"name": "late-failure",
+            su.Result(0, json.dumps({"total_count": 101, "check_runs": first_page})),
+            su.Result(1, json.dumps({"total_count": 101, "check_runs": [{"name": "late-failure",
                                                       "status": "completed",
                                                       "conclusion": "failure"}]}),
                       "page two unavailable"),
@@ -6122,6 +6133,10 @@ class ChecksAndTargetTests(Base):
         self.sys.checks[T_OLD] = [verdict]
         self.sys.workflow_runs[T_OLD] = [{"event": "issue_comment", "check_suite_id": 7,
                                           "head_sha": "f" * 40}]
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                         (False, "not green: review-verdict=in_progress"))
+        self.sys.workflow_runs[T_OLD] = [{"event": [], "check_suite_id": 7,
+                                          "head_sha": T_OLD}]
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                          (False, "not green: review-verdict=in_progress"))
 

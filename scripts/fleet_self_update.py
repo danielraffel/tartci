@@ -1256,6 +1256,11 @@ def _positive_int(value: object) -> int | None:
             else None)
 
 
+def _nonnegative_int(value: object) -> int | None:
+    return (value if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            else None)
+
+
 def _read_paginated_collection(cfg: Config, sys_: System, repository: str,
                                binding: dict[str, str], endpoint: str,
                                key: str) -> list[Any] | None:
@@ -1267,6 +1272,7 @@ def _read_paginated_collection(cfg: Config, sys_: System, repository: str,
     that ignores ``page=`` from making self-update loop forever.
     """
     values: list[Any] = []
+    reported_total: int | None = None
     for page in range(1, 1001):
         url = endpoint if page == 1 else f"{endpoint}&page={page}"
         result = sys_.run([gh_cli(), "api", url], cwd=str(cfg.checkout),
@@ -1279,12 +1285,18 @@ def _read_paginated_collection(cfg: Config, sys_: System, repository: str,
             return None
         if not isinstance(payload, dict):
             return None
+        page_total = _nonnegative_int(payload.get("total_count"))
+        if page_total is None or (reported_total is not None and page_total != reported_total):
+            return None
+        reported_total = page_total
         page_values = payload.get(key)
         if not isinstance(page_values, list):
             return None
         values.extend(page_values)
+        if len(values) > reported_total:
+            return None
         if len(page_values) < _GITHUB_PAGE_SIZE:
-            return values
+            return values if len(values) == reported_total else None
     return None
 
 
@@ -1315,11 +1327,18 @@ def pull_request_check_suites(cfg: Config, sys_: System, repository: str,
     runs = _workflow_runs_for_sha(cfg, sys_, repository, binding, sha)
     if runs is None:
         return set()
-    return {suite_id for run in runs if isinstance(run, dict)
-            and run.get("head_sha") == sha
-            and run.get("event") in PULL_REQUEST_EVENTS
-            for suite_id in [_positive_int(run.get("check_suite_id"))]
+    return {suite_id for run in runs
+            for suite_id in [_pull_request_suite_id(run, sha)]
             if suite_id is not None}
+
+
+def _pull_request_suite_id(run: object, sha: str) -> int | None:
+    if not isinstance(run, dict) or run.get("head_sha") != sha:
+        return None
+    event = run.get("event")
+    if not isinstance(event, str) or event not in PULL_REQUEST_EVENTS:
+        return None
+    return _positive_int(run.get("check_suite_id"))
 
 
 def _github_timestamp(value: object) -> dt.datetime | None:
@@ -1408,10 +1427,8 @@ def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
     if runs is None:
         return False, "check runs unreadable (transport or malformed response)"
     workflow_runs = _workflow_runs_for_sha(cfg, sys_, repository, binding, sha) if runs else []
-    foreign = ({suite_id for run in workflow_runs if isinstance(run, dict)
-                and run.get("head_sha") == sha
-                and run.get("event") in PULL_REQUEST_EVENTS
-                for suite_id in [_positive_int(run.get("check_suite_id"))]
+    foreign = ({suite_id for run in workflow_runs
+                for suite_id in [_pull_request_suite_id(run, sha)]
                 if suite_id is not None}
                if workflow_runs is not None else set())
     runs = [run for run in runs
