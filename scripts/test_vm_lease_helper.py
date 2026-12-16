@@ -1813,6 +1813,15 @@ case "$2" in
 esac
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 9 9 %s 1%% /\n' "$k"
 """)
+        # The floor reads disk_available.py first and df when it fails. Fail it
+        # here so the per-path df stub decides (test_disk_floor_purgeable.py
+        # covers the purgeable-aware reading on both layouts).
+        real_python = subprocess.run(["/bin/sh", "-c", "command -v python3"], capture_output=True,
+                                     text=True, check=True).stdout.strip()
+        _write_exec(tmp / "bin" / "python3", f"""#!/bin/sh
+case "$1" in */disk_available.py) exit 1 ;; esac
+exec {real_python} "$@"
+""")
         script = f"""
           export TARTCI_ROOT={ROOT} PATH={tmp}/bin:$PATH
           {env}
