@@ -1266,6 +1266,16 @@ def pull_request_check_suites(cfg: Config, sys_: System, repository: str,
             and isinstance(run.get("check_suite_id"), int)}
 
 
+def _check_run_finished(run: dict) -> bool:
+    """A check run is finished when GitHub says so, or when it recorded both a
+    conclusion and a completed_at. GitHub sets those only at completion, but
+    has left a finished run's status at "in_progress": python-floor on main
+    7a9694e1 (2026-12-16) read status=in_progress, conclusion=success,
+    completed_at 13:00:58Z, and held every host's self-update as
+    "not green: python-floor=success"."""
+    return run.get("status") == "completed" or bool(run.get("conclusion") and run.get("completed_at"))
+
+
 def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
     """Every check run on main's commit completed successfully (and there is one).
 
@@ -1292,7 +1302,7 @@ def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
     if not runs:
         return False, "no check runs recorded"
     bad = [f"{run.get('name')}={run.get('conclusion') or run.get('status')}" for run in runs
-           if run.get("status") != "completed"
+           if not _check_run_finished(run)
            or run.get("conclusion") not in ("success", "skipped", "neutral")]
     return (not bad), ("all checks green" if not bad else "not green: " + ", ".join(bad))
 

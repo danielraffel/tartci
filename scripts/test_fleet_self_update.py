@@ -5945,6 +5945,27 @@ class ChecksAndTargetTests(Base):
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                          (False, "no check runs recorded"))
 
+    def test_a_finished_run_github_left_in_progress_counts_by_its_conclusion(self) -> None:
+        # main 7a9694e1, 2026-12-16: python-floor read status=in_progress with
+        # conclusion=success and completed_at set, and held self-update.
+        stuck = {"name": "python-floor", "status": "in_progress", "conclusion": "success",
+                 "completed_at": "2026-12-16T13:00:58Z"}
+        self.sys.checks[T_OLD] = [stuck]
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD), (True, "all checks green"))
+        # A failed conclusion still holds it.
+        self.sys.checks[T_OLD] = [dict(stuck, conclusion="failure")]
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                         (False, "not green: python-floor=failure"))
+        # A conclusion without completed_at is not proof the run finished.
+        self.sys.checks[T_OLD] = [{"name": "python-floor", "status": "in_progress",
+                                   "conclusion": "success", "completed_at": None}]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        # A genuinely running check still holds it.
+        self.sys.checks[T_OLD] = [{"name": "python-floor", "status": "in_progress",
+                                   "conclusion": None, "completed_at": None}]
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                         (False, "not green: python-floor=in_progress"))
+
     def test_default_path_falls_back_to_soaked_green_and_records_skipped(self) -> None:
         self.sys.log_lines = f"{T_NEW} {int(NOW - 7200)}\n{T_OLD} {int(NOW - 9000)}\n"
         self.sys.checks[T_NEW] = [{"name": "lint", "status": "completed", "conclusion": "failure"}]
