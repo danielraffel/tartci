@@ -1559,7 +1559,13 @@ def fair_share_blocker(
         kind = lease.get("command_kind")
         if not admits(cfg, before, lease["priority"], cores, mem, kind):
             continue
-        if not admits(cfg, after, lease["priority"], cores, mem, kind):
+        # The grant changes contention: another repository now holds a VM, so
+        # acquire would promote this waiter. Rank it as acquire would after
+        # the grant, not at its pre-grant priority.
+        after_priority = fair_share.as_waiter_lease(
+            cfg, waiter, active=after, waiters=waiters, vm_slot_cap=vm_slot_cap, now=now
+        )["priority"]
+        if not admits(cfg, after, after_priority, cores, mem, kind):
             return dict(waiter, **{FAIR_SHARE_YIELD_MARK: True})
         fitting.append(waiter)
     if fitting and fair_share.vm_slot_taken(before, len(fitting), vm_slot_cap):
@@ -1584,6 +1590,10 @@ def stamp_fair_share_yield_locked(
     for row in waiters:
         if str(row.get("id")) != str(blocker.get("id")):
             continue
+        # A withdrawn and re-registered lane of the same id is a different
+        # waiter: it has not been yielded to.
+        if str(row.get("waiting_since") or "") != str(blocker.get("waiting_since") or ""):
+            return
         stamp = fair_share.yield_stamp(cfg, row)
         if stamp is not None:
             row[fair_share.YIELD_STAMP_KEY] = stamp
@@ -2338,6 +2348,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 "lease_size_mem_mb": req_mem,
                 "priority": priority,
                 "command_kind": args.kind,
+                "repo": fair_repo,
             }
             blocker, waiter_problems = rank_check(
                 store_dir,

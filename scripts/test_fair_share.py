@@ -707,6 +707,23 @@ class YieldClaimWindowTests(FairShareCase):
         self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
         self.assertEqual(self.stamp_of("waiter-vellum"), stamp)
 
+    def test_a_deferred_acquire_starts_the_claim_window(self) -> None:
+        self.yielding_host()
+        self.assertIsNone(self.stamp_of("waiter-vellum"))
+        rc, body = self.vm("vm-pulp-c", "110", PULP)
+        self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
+        self.assertIsNotNone(self.stamp_of("waiter-vellum"))
+
+    def test_a_replacement_waiter_is_not_stamped_for_a_yield_to_its_predecessor(self) -> None:
+        import leases
+        self.yielding_host()
+        rows = self.waiters()
+        blocker = dict(next(r for r in rows if r["id"] == "waiter-vellum"),
+                       waiting_since="2020-01-01T00:00:00Z")
+        blocker[leases.FAIR_SHARE_YIELD_MARK] = True
+        leases.stamp_fair_share_yield_locked(self.store, {"fair_share_claim_secs": 300}, blocker)
+        self.assertIsNone(self.stamp_of("waiter-vellum"))
+
     def test_a_probe_that_may_be_overridden_does_not_stamp(self) -> None:
         """--no-stamp: the shell's queue-head scan may still cancel the yield."""
         self.yielding_host()
@@ -765,11 +782,13 @@ class YieldClaimWindowTests(FairShareCase):
     def test_the_profile_knob_and_validator(self) -> None:
         import host_profile
         self.knobs(fair=AFTER, claim=120)
-        self.assertEqual(host_profile.lease_policy_settings(str(self.profile))
-                         ["fair_share_claim_secs"], 120)
-        self.knobs(fair=AFTER)
-        self.assertEqual(host_profile.lease_policy_settings(str(self.profile))
-                         ["fair_share_claim_secs"], fair_share.DEFAULT_CLAIM_SECS)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("TARTCI_FAIR_SHARE_CLAIM_SECS", None)
+            self.assertEqual(host_profile.lease_policy_settings(str(self.profile))
+                             ["fair_share_claim_secs"], 120)
+            self.knobs(fair=AFTER)
+            self.assertEqual(host_profile.lease_policy_settings(str(self.profile))
+                             ["fair_share_claim_secs"], fair_share.DEFAULT_CLAIM_SECS)
         if not testing_support.HAVE_TOMLLIB:
             return
         import macos_fleet_lanes as fleet
@@ -1002,6 +1021,98 @@ class ShellQueueHeadHoldTests(unittest.TestCase):
 
 
 
+class ShellYieldStampSequencingTests(unittest.TestCase):
+    """The real tartci_lease_fit_probe against a stubbed lease_fit.py.
+
+    The stub records its arguments and stamps exactly as lease_fit does: on a
+    yield answer, unless `--no-stamp` was passed. The yield's claim window
+    must start only once the lane commits to yielding.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def run_gate(self, queued: dict, *, stale: bool = True, drop_flag: bool = False,
+                 ) -> subprocess.CompletedProcess:
+        written = _iso(-1800) if stale else ""
+        (self.tmp / "lane.slot-demand.vellum-build-macos.json").write_text(
+            json.dumps(_detail(queued, written)))
+        fresh = json.dumps(_detail(queued))
+        lib = LEASE_FIT_LIB.read_text()
+        if drop_flag:
+            lib = lib.replace("${TARTCI_LEASE_FIT_NO_STAMP:+--no-stamp}", "")
+        lib_path = self.tmp / "lease-fit.lib.sh"
+        lib_path.write_text(lib)
+        script = (
+            "set -euo pipefail\n"
+            f"TARTCI_ROOT={ROOT}\nREPO={VELLUM}\nSTATE_DIR={self.tmp}\nRUNNER_NAME=lane\n"
+            "note(){ :; }\nevent(){ :; }\nheartbeat(){ :; }\n"
+            f"source {VM_LEASE_LIB}\nsource {lib_path}\n"
+            "tartci_profile_value(){ case \"$1\" in fair_share_after_secs) echo 1800;; "
+            "fair_share_hold_queue_head) echo True;; *) echo False;; esac; }\n"
+            "tartci_vm_leases_enabled(){ return 0; }\n"
+            "tartci_vm_lease_cores(){ echo 4; }\ntartci_vm_lease_mem_mb(){ echo 4096; }\n"
+            "tartci_vm_lease_priority(){ echo vm; }\ntartci_lease_fit_candidate_labels(){ echo x; }\n"
+            "tartci_effective_cap(){ echo 2; }\n"
+            # lease_fit.py: log the call; yield (5) unless told the lane holds
+            # the queue head; stamp as lease_fit does.
+            "python3(){\n"
+            "  case \"${1:-}\" in *lease_fit.py)\n"
+            f"    echo \"CALL $*\" >> {self.tmp}/calls\n"
+            "    case \" $* \" in *\" --fair-share-hold \"*)\n"
+            "      echo '{\"requested_cores\":4,\"fair_share_yield_skipped\":{\"reason\":\"x\","
+            "\"yield_to\":{\"lane\":\"w\",\"repo\":\"r\"}}}'; return 0;; esac\n"
+            "    case \" $* \" in *\" --no-stamp \"*) ;; *) "
+            f"echo STAMP >> {self.tmp}/calls;; esac\n"
+            "    echo '{\"requested_cores\":4,\"yield_to\":{\"lane\":\"w\",\"repo\":\"r\"}}'; return 5;;\n"
+            "  esac\n  command python3 \"$@\"\n}\n"
+            "tartci_heartbeat_keepalive_start(){ :; }\ntartci_heartbeat_keepalive_stop(){ :; }\n"
+            "fair_share_detail_file(){ :; }\nFAIR_SHARE_HOLD_PROBE_AT=0\n"
+            f"select_work(){{ printf '%s' '{fresh}' > "
+            f"{self.tmp}/lane.slot-demand.vellum-build-macos.json; "
+            "echo '1|self-hosted,vellum-build-macos|1'; }\n"
+            + runner_function("fair_share_hold_probe") + "\n"
+            "tartci_lease_fit_gate && echo GO || echo WAIT\n"
+        )
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc
+
+    def calls(self) -> list:
+        return (self.tmp / "calls").read_text().splitlines()
+
+    def test_a_confirmed_yield_stamps_on_the_second_probe(self) -> None:
+        proc = self.run_gate(PR_QUEUED)
+        self.assertIn("WAIT", proc.stdout)
+        calls = self.calls()
+        self.assertEqual(len(calls), 3, calls)  # probe, probe, the stamp the 2nd makes
+        self.assertIn("--no-stamp", calls[0])
+        self.assertNotIn("--no-stamp", calls[1])
+        self.assertEqual(calls[2], "STAMP")
+
+    def test_the_queue_head_override_never_stamps(self) -> None:
+        proc = self.run_gate(MERGE_GROUP_QUEUED)
+        self.assertIn("GO", proc.stdout)
+        calls = self.calls()
+        self.assertNotIn("STAMP", calls)
+        self.assertIn("--no-stamp", calls[0])
+        self.assertIn("--fair-share-hold", calls[1])
+
+    def test_a_known_queue_state_stamps_on_the_one_probe(self) -> None:
+        proc = self.run_gate(PR_QUEUED, stale=False)
+        self.assertIn("WAIT", proc.stdout)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertNotIn("--no-stamp", calls[0])
+        self.assertEqual(calls[1], "STAMP")
+
+    def test_dropping_the_shell_flag_is_caught(self) -> None:
+        # Negative control: without the flag the override path stamps.
+        self.run_gate(MERGE_GROUP_QUEUED, drop_flag=True)
+        self.assertIn("STAMP", self.calls())
+
+
 class LinuxVmIsNotASlotTests(unittest.TestCase):
     """A Linux VM takes cores, not one of the two macOS slots."""
 
@@ -1128,17 +1239,41 @@ class ProposedGuestKindTests(FairShareCase):
                                  "--demand-since", "0", *self.common(), *self.LEND)
         self.assertEqual((rc, body["verdict"]), (0, "fits_now"), body)
 
-    def test_control_without_lending_the_guest_does_yield(self) -> None:
-        # Without lending the waiter (4 + 4 > 6) would not fit after the guest,
-        # so deferring it is right, at both entry points.
+    def test_a_grant_that_promotes_the_waiter_is_judged_at_the_promoted_priority(self) -> None:
+        """Lending off, two free slots, 14 cores, a 6-core non-gate budget.
+
+        The starved Vellum waiter (4 cores, priority 60) is not contended
+        before the grant. Pulp's 4-core guest makes it contended, so acquire
+        would promote it to gate priority, where both guests fit: the grant is
+        not a displacement. Judging the waiter at its pre-grant priority (4 + 4
+        > 6) deferred it falsely, at both entry points.
+        """
         self.knobs(fair=AFTER)
         starved = self.now - 4 * 3600
         self.assertEqual(self.wait("waiter-vellum", "vm", VELLUM, starved, cores=4)[0], 0)
+        rc, body = self.run_json(LEASE_FIT, "--cores", "4", "--priority", "vm", "--repo", PULP,
+                                 "--demand-since", "0", *self.common())
+        self.assertEqual((rc, body["verdict"]), (0, "fits_now"), body)
         rc, body = self.leases("acquire", "--id", "vm-pulp", "--cores", "4", "--priority", "vm",
                                "--kind", VM_KIND, "--pid", str(os.getpid()),
                                "--disk-path", str(self.disk), "--repo", PULP)
+        self.assertEqual(rc, 0, body)
+        rc, body = self.vm("vm-vellum", "vm", VELLUM, since=starved, waiter="waiter-vellum",
+                           cores=4)
+        self.assertEqual(rc, 0, body)
+        self.assertEqual(body["lease"]["priority"], 100)
+
+    def test_control_a_grant_the_promoted_waiter_cannot_fit_after_still_yields(self) -> None:
+        # Promoted to gate priority the 6-core waiter still does not fit beside
+        # a 10-core gate guest (16 > 14), so deferring the grant is right.
+        self.knobs(fair=AFTER)
+        starved = self.now - 4 * 3600
+        self.assertEqual(self.wait("waiter-vellum", "vm", VELLUM, starved, cores=6)[0], 0)
+        rc, body = self.leases("acquire", "--id", "vm-pulp", "--cores", "10", "--priority", "110",
+                               "--kind", VM_KIND, "--pid", str(os.getpid()),
+                               "--disk-path", str(self.disk), "--repo", PULP)
         self.assertEqual((rc, body["reason"]), (75, "deferred_to_waiter"), body)
-        rc, body = self.run_json(LEASE_FIT, "--cores", "4", "--priority", "vm", "--repo", PULP,
+        rc, body = self.run_json(LEASE_FIT, "--cores", "10", "--priority", "110", "--repo", PULP,
                                  "--demand-since", "0", *self.common())
         self.assertEqual((rc, body["verdict"]), (5, "yield"), body)
 

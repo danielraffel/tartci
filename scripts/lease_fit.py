@@ -245,6 +245,7 @@ def run(argv: list[str] | None = None) -> tuple[dict[str, Any], int]:
             "lease_size_mem_mb": best["requested_mem_mb"],
             "priority": best["priority"],
             "command_kind": ours.kind,
+            "repo": ours.repo,
         }
         blocker = leases.fair_share_blocker(
             cfg, live_waiters, active, [*active, mine], repo=ours.repo,
