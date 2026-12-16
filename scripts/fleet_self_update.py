@@ -1326,7 +1326,7 @@ def _workflow_attempt_jobs(cfg: Config, sys_: System, repository: str,
     return _read_paginated_collection(
         cfg, sys_, repository, binding,
         f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page={_GITHUB_PAGE_SIZE}",
-        "jobs")
+        "jobs", identity_key="id")
 
 
 def pull_request_check_suites(cfg: Config, sys_: System, repository: str,

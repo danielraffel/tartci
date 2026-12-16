@@ -6128,7 +6128,6 @@ class ChecksAndTargetTests(Base):
 
         self.sys.check_pages.clear()
         self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
-            su.Result(0, json.dumps({"full_name": su.DEFAULT_REPOSITORY})),
             su.Result(0, json.dumps({"total_count": 101, "check_runs": first_page})),
             su.Result(1, json.dumps({"total_count": 101, "check_runs": [{"name": "late-failure",
                                                       "status": "completed",
@@ -6136,6 +6135,7 @@ class ChecksAndTargetTests(Base):
                       "page two unavailable"),
         ]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        self.assertEqual(self.sys.repository_failures[su.DEFAULT_REPOSITORY], [])
 
     def test_checks_green_malformed_records_are_unverified_not_exceptions(self) -> None:
         self.sys.checks[T_OLD] = [
@@ -6168,6 +6168,29 @@ class ChecksAndTargetTests(Base):
             }]
             self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                              (True, "all checks green"))
+
+        # Conflicting duplicate job records are unverified, even when one
+        # record would otherwise match the stale check's successful conclusion.
+        stuck = {"name": "optional", "status": "in_progress", "conclusion": "success",
+                 "completed_at": "2026-12-16T13:00:58Z", "id": 153438210177,
+                 "check_suite": {"id": 134617121180}}
+        self.sys.checks[T_OLD] = [stuck]
+        self.sys.workflow_runs[T_OLD] = [{
+            "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
+            "status": "completed", "conclusion": "success", "run_attempt": 2,
+        }]
+        self.sys.workflow_jobs[(49802549876, 2)] = [{
+            "id": 153438210177,
+            "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+            "status": "completed", "conclusion": "success",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }, {
+            "id": 153438210177,
+            "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+            "status": "completed", "conclusion": "failure",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
 
     def test_pull_request_filter_requires_exact_sha(self) -> None:
         verdict = {"name": "review-verdict", "status": "in_progress", "conclusion": None,
