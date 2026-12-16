@@ -705,6 +705,10 @@ and the `pulp-release-pr-gate` class `115` (tagged releases `120`), so all can
 use reserved gate cores while the higher classes sort and rank first.
 Other required-gate supervisors may explicitly advertise `gate`; advisory
 supervisors must yield to that class.
+Any other tier whose labels end in `-merge-group` leases at `110` too, ahead
+of a fixed `TARTCI_VM_LEASE_PRIORITY`: a merge-group VM held to the non-gate
+budget could not boot beside its own lane's PR-class VM and waited out the
+whole PR job. The lane's other tiers keep the fixed class.
 Pulp's exclusive `pulp-release-tagged` class also receives a gate-priority
 lease automatically, so a queued tagged release can use the reserved capacity
 while an advisory VM holds the non-gate budget. The lower-priority
