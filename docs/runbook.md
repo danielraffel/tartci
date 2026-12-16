@@ -4400,6 +4400,15 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   pull-request demand yields as before. Release ranking and slot priority are
   unchanged. Rollback: `[leases] fair_share_hold_queue_head = false` (or
   `TARTCI_FAIR_SHARE_HOLD_QUEUE_HEAD=0`), re-render.
+  A lane yields only to a waiter its own acquire would admit: the waiter is
+  ranked at the priority acquire would give it (gate only while promoted),
+  against the same budget, so a starved lane held to the non-gate budget
+  makes nobody yield. A yield must also be claimed: the first yield stamps
+  the waiter (`fair_share_yield_since` in waiters.json), and if it still has
+  no VM `fair_share_claim_secs` later (default 300, 60-3600, 0 off;
+  `TARTCI_FAIR_SHARE_CLAIM_SECS`) other lanes stop yielding to it for one
+  more window, then it may hold a yield again. A grant withdraws the waiter
+  and its stamp.
 
 - **A VM lease's memory is the guest's memory** — for a Tart lane, the figure
   charged on the memory axis is the figure the clone is booted with

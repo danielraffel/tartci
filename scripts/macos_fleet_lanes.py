@@ -81,6 +81,8 @@ LEASES_KEYS = {
     # Fair share never takes the turn of a lane holding merge-group or
     # short-job demand (default true; false restores the old yield).
     "fair_share_hold_queue_head",
+    # A yield a starved waiter does not claim lapses after this long.
+    "fair_share_claim_secs",
     # A non-gate guest taking the last slot may use the gate reserve (leases.py).
     "vm_slot_lending",
     # Starvation bound of slot priority's short-job-first rule.
@@ -1049,6 +1051,9 @@ def load(path: Path) -> dict:
             fail("leases.fair_share_after_secs must be 0 or an integer from 300 to 14400")
         if type(lease_policy.get("fair_share_hold_queue_head", True)) is not bool:
             fail("leases.fair_share_hold_queue_head must be a boolean")
+        claim = lease_policy.get("fair_share_claim_secs", 300)
+        if type(claim) is not int or not (claim == 0 or 60 <= claim <= 3600):
+            fail("leases.fair_share_claim_secs must be 0 or an integer from 60 to 3600")
         passes = lease_policy.get("short_job_first_max_passes", 1)
         if type(passes) is not int or not 1 <= passes <= 10:
             fail("leases.short_job_first_max_passes must be an integer from 1 to 10")

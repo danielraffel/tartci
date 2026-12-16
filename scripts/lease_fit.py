@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Would a VM lease of this size be granted -- now, and ever?
 
-Read-only companion to leases.py acquire. It answers with the same capacity
+Companion to leases.py acquire. It answers with the same capacity
 model (the same profile, the same reservations, the same core and memory axes)
-without writing a record, so a VM supervisor can learn that its lease cannot be
+without writing a lease record (its one write is the fair-share yield stamp
+on a waiter, below, taken without waiting for the store lock), so a VM supervisor can learn that its lease cannot be
 granted BEFORE it spends a Shipyard admission call and a GitHub queue scan on
 work it could not boot.
 
@@ -24,7 +25,9 @@ With fair share on (scripts/fair_share.py) and --repo given, two more answers
 follow the acquire rules: a starved lane is asked about at gate priority, and a
 lane whose lease fits but would displace a starved lane of another repository
 answers yield, so it neither scans nor asks Shipyard for a VM it would be
-refused at acquire. With --fair-share-hold the lane holds the queue head
+refused at acquire. A yield stamps the waiter (the only write this check
+makes), so a yield the waiter never claims lapses after
+`fair_share_claim_secs`. With --fair-share-hold the lane holds the queue head
 (merge-group or short-job demand): it keeps fits_now and the answer names
 the yield it skipped (fair_share_yield_skipped).
 
@@ -186,6 +189,9 @@ def run(argv: list[str] | None = None) -> tuple[dict[str, Any], int]:
     parser.add_argument("--fair-share-hold", default="", choices=("", *fair_share.HOLD_REASONS),
                         help="this lane holds the queue head: report a fair-share yield as "
                              "skipped instead of yielding")
+    parser.add_argument("--no-stamp", action="store_true",
+                        help="do not stamp the yield's claim window (the caller may still "
+                             "decide not to yield, and stamps on a later probe)")
     ours, rest = parser.parse_known_args(argv)
     # Everything else (store dir, role, capacity overrides) is leases.py's own
     # grammar, so the capacity model is the one acquire would use.
@@ -238,7 +244,8 @@ def run(argv: list[str] | None = None) -> tuple[dict[str, Any], int]:
             "lease_size_cores": best["requested_cores"],
             "lease_size_mem_mb": best["requested_mem_mb"],
             "priority": best["priority"],
-            "command_kind": "lease-fit-vm",
+            "command_kind": ours.kind,
+            "repo": ours.repo,
         }
         blocker = leases.fair_share_blocker(
             cfg, live_waiters, active, [*active, mine], repo=ours.repo,
@@ -251,6 +258,12 @@ def run(argv: list[str] | None = None) -> tuple[dict[str, Any], int]:
                 "reason": ours.fair_share_hold, "yield_to": leases.waiter_summary(blocker)})
         elif blocker is not None:
             best = dict(best, verdict="yield", yield_to=leases.waiter_summary(blocker))
+            # The one write lease_fit makes: the yield's claim-window stamp, so
+            # a waiter that never claims a slot it is yielded is not yielded to
+            # forever (fair_share.yield_lapsed). Best effort.
+            if not ours.no_stamp:
+                leases.stamp_fair_share_yield(
+                    pathlib.Path(lease_args.store_dir).expanduser(), cfg, blocker)
     rc = {"fits_now": FITS_NOW, "not_now": NOT_NOW, "never": NEVER,
           "yield": YIELD}[best["verdict"]]
     if ours.record:

@@ -45,6 +45,12 @@ lane logs `fair_share_yield_skipped`. `[leases]
 fair_share_hold_queue_head = false` (or TARTCI_FAIR_SHARE_HOLD_QUEUE_HEAD=0)
 restores the old yield.
 
+A lane yields only to a waiter its own acquire would admit (as_waiter_lease
+ranks it at the priority promoted_priority would give it, not at gate
+priority regardless), and a yield the waiter leaves unclaimed for
+`[leases] fair_share_claim_secs` (default 300, 0 off) lapses for one window
+(yield_lapsed), so a waiter that cannot start never idles a VM slot for long.
+
 CLI: `fair_share.py oldest-queued <detail-file>` prints the oldest queued
 job's created_at as epoch seconds, or nothing when the file is missing,
 stale or names no job. `fair_share.py hold-reason <detail-file>...` prints
@@ -203,16 +209,84 @@ def vm_slot_taken(
     return vm_slot_cap - running <= rivals_ahead
 
 
-def as_waiter_lease(cfg: Dict[str, Any], waiter: Dict[str, Any]) -> Dict[str, Any]:
-    """The lease a starved waiter would hold: its size at gate priority."""
+def as_waiter_lease(
+    cfg: Dict[str, Any],
+    waiter: Dict[str, Any],
+    *,
+    active: List[Dict[str, Any]],
+    waiters: List[Dict[str, Any]],
+    vm_slot_cap: int = 0,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """The lease a starved waiter's own acquire would ask for.
+
+    Its priority is the one acquire would give it (promoted_priority on the
+    same host), not gate priority unconditionally: a waiter that acquire would
+    hold to the non-gate budget must not be ranked as if it could use the gate
+    reserve, or a lane yields to a waiter that is then refused, and the VM slot
+    sits idle while both wait.
+    """
+    priority = promoted_priority(
+        cfg, int(waiter.get("priority") or 0), repo=str(waiter.get("repo") or ""),
+        since=waiter.get("demand_since"), active=active, waiters=waiters,
+        now=now, vm_slot_cap=vm_slot_cap,
+    )
     return {
         "id": str(waiter.get("id") or ""),
         "lease_size_cores": int(waiter.get("lease_size_cores") or 0),
         "lease_size_mem_mb": int(waiter.get("lease_size_mem_mb") or 0),
-        "priority": max(int(waiter.get("priority") or 0), int(cfg["gate_priority"])),
+        "priority": priority,
         "command_kind": waiter.get("command_kind"),
         "repo": waiter.get("repo"),
     }
+
+
+# A yield must be claimed. The first time a lane yields to a starved waiter the
+# store stamps the waiter with YIELD_STAMP_KEY. If the waiter still has not
+# taken a VM `fair_share_claim_secs` later, while it fits, something the store
+# cannot see is stopping it (its lane is admitted under a smaller budget, its
+# clock was reset, its admission is backing off), so the yield lapses: for the
+# next claim window other lanes stop yielding to it and the slot is used. After
+# that window the waiter may hold a yield again with a fresh stamp. A grant
+# withdraws the waiter and with it the stamp. 0 turns the window off.
+YIELD_STAMP_KEY = "fair_share_yield_since"
+DEFAULT_CLAIM_SECS = 300
+MIN_CLAIM_SECS = 60
+MAX_CLAIM_SECS = 3600
+
+
+def claim_secs(cfg: Dict[str, Any]) -> int:
+    raw = cfg.get("fair_share_claim_secs", DEFAULT_CLAIM_SECS)
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_CLAIM_SECS
+
+
+def yield_age(waiter: Dict[str, Any], now: float) -> Optional[float]:
+    stamp = demand_since(waiter.get(YIELD_STAMP_KEY))
+    return None if stamp <= 0 else now - stamp
+
+
+def yield_lapsed(cfg: Dict[str, Any], waiter: Dict[str, Any], now: Optional[float] = None) -> bool:
+    """The waiter was yielded to and left the capacity unclaimed for a claim window."""
+    window = claim_secs(cfg)
+    if window <= 0:
+        return False
+    age = yield_age(waiter, time.time() if now is None else now)
+    return age is not None and window <= age < 2 * window
+
+
+def yield_stamp(cfg: Dict[str, Any], waiter: Dict[str, Any], now: Optional[float] = None) -> Optional[int]:
+    """The stamp to record when a lane yields to `waiter` now, or None to keep it."""
+    window = claim_secs(cfg)
+    if window <= 0:
+        return None
+    now = time.time() if now is None else now
+    age = yield_age(waiter, now)
+    if age is not None and age < 2 * window:
+        return None
+    return int(now)
 
 
 DETAIL_MAX_AGE_SECS = 300
