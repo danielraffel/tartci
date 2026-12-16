@@ -333,6 +333,13 @@ supervisors = 2
 # took the free slot for a Pulp PR head (2026-12-13T02:34Z: Vellum merge
 # group queued since 02:10 lost it). Stop rule: Pulp PR-head "macos" queue
 # wait p90 above 30 min. Rollback: delete merge_group_labels and re-render.
+# merge_group_labels leaves out pulp-build-merge-group (2026-12-16), so a
+# Vellum merge group no longer hands the last slot to a Pulp merge group:
+# slot priority decides, the older of the two wins and a Pulp tagged release
+# still wins. On 2026-12-16 slot2 yielded 28 times to Pulp merge groups while
+# Vellum merge groups queued up to 56 min. Stop rule: Pulp merge_group queue
+# wait p90 on m5studio above 30 min. Rollback: restore pulp-build-merge-group
+# to merge_group_labels and re-render.
 last_slot_yield = { repo = "Generous-Corp/pulp", workflow = "Build and Test", labels = [
   "self-hosted",
   "macOS",
@@ -348,7 +355,6 @@ last_slot_yield = { repo = "Generous-Corp/pulp", workflow = "Build and Test", la
   "ARM64",
   "pulp-build",
   "pulp-build-vm",
-  "pulp-build-merge-group",
 ] }
 min_queued_age_seconds = 0
 # Vellum's merge-group sterile job appears only when its GPU job ends, long
