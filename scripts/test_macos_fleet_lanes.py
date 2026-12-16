@@ -304,7 +304,11 @@ class MacosFleetLaneTests(unittest.TestCase):
         self.assertEqual(len(envs), 2)
         for env in envs:
             merge_group = env["TARTCI_YIELD_TO_LABELS_MERGE_GROUP"].split(",")
-            self.assertIn("pulp-build-merge-group", merge_group)
+            # A Vellum merge group no longer yields the last slot to a Pulp
+            # merge group (2026-12-16); slot priority decides between them.
+            self.assertEqual(merge_group,
+                             ["self-hosted", "macOS", "ARM64", "pulp-build", "pulp-build-vm"])
+            self.assertNotIn("pulp-build-merge-group", merge_group)
             self.assertNotIn("pulp-build-pr-head", merge_group)
             self.assertIn("pulp-build-pr-head", env["TARTCI_YIELD_TO_LABELS"].split(","))
         # Control: a lane without the key renders no narrower set.
@@ -320,8 +324,8 @@ class MacosFleetLaneTests(unittest.TestCase):
             path = Path(td) / "m5studio.toml"
             for old, new in (
                     # Not a subset of labels: it could widen the yield.
-                    ('  "pulp-build-vm",\n  "pulp-build-merge-group",\n] }',
-                     '  "pulp-build-vm",\n  "pulp-build-merge-group",\n  "pulp-other",\n] }'),
+                    ('  "pulp-build-vm",\n] }',
+                     '  "pulp-build-vm",\n  "pulp-other",\n] }'),
                     # Missing a required base label.
                     (key, '], merge_group_labels = [\n  "macOS",\n  "ARM64",\n'),
                     # Duplicate labels.
@@ -390,7 +394,6 @@ class MacosFleetLaneTests(unittest.TestCase):
                     "ARM64",
                     "pulp-build",
                     "pulp-build-vm",
-                    "pulp-build-merge-group",
                 ],
             },
         )
@@ -4221,7 +4224,7 @@ replaces_launchd_labels=REPLACEMENT
                          ["pulp-build-merge-group", "pulp-build-pr-head"])
         self.assertEqual(
             [tier["label"] for tier in lanes["vellum-gate"]["tier"]],
-            ["vellum-sterile-consumer", "vellum-build-macos"],
+            ["vellum-sterile-consumer", "vellum-build-macos-merge-group", "vellum-build-macos"],
         )
         self.assertEqual(lanes["spectr-gate"]["workflows"], ["Spectr M5 Product Acceptance", "Spectr Release"])
         self.assertEqual(lanes["forge-gate"]["workflows"], ["build", "protected macOS build"])
@@ -4233,7 +4236,8 @@ replaces_launchd_labels=REPLACEMENT
                 self.assertIn("pulp-build-merge-group|Build and Test", env["TARTCI_RUNNER_WORKFLOW_TIERS"])
                 self.assertNotIn("pulp-release", env["TARTCI_RUNNER_WORKFLOW_TIERS"])
             if ".vellum-gate." in name:
-                self.assertNotIn("vellum-build-macos-merge-group", env["TARTCI_RUNNER_WORKFLOW_TIERS"])
+                self.assertIn("vellum-build-macos-merge-group|Locked macOS GPU proof",
+                              env["TARTCI_RUNNER_WORKFLOW_TIERS"])
 
 class ServingBlockedTests(unittest.TestCase):
     """A fresh heartbeat proves a supervisor is alive, never that it serves.
