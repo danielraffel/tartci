@@ -1311,10 +1311,26 @@ def _read_paginated_collection(cfg: Config, sys_: System, repository: str,
 
 def _workflow_runs_for_sha(cfg: Config, sys_: System, repository: str,
                            binding: dict[str, str], sha: str) -> list[Any] | None:
-    return _read_paginated_collection(
+    runs = _read_paginated_collection(
         cfg, sys_, repository, binding,
         f"repos/{repository}/actions/runs?head_sha={sha}&per_page={_GITHUB_PAGE_SIZE}",
         "workflow_runs")
+    if runs is None:
+        return None
+    identities: set[tuple[int, int]] = set()
+    for run in runs:
+        if not isinstance(run, dict):
+            return None
+        run_id = _positive_int(run.get("id"))
+        attempt = _positive_int(run.get("run_attempt"))
+        suite_id = _positive_int(run.get("check_suite_id"))
+        if run_id is None or attempt is None or suite_id is None:
+            return None
+        identity = (run_id, attempt)
+        if identity in identities:
+            return None
+        identities.add(identity)
+    return runs
 
 
 def _workflow_attempt_jobs(cfg: Config, sys_: System, repository: str,

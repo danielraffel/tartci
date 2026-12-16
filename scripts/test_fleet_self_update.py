@@ -339,6 +339,9 @@ class FakeSystem(su.System):
                     return su.Result(1, "", "not recorded")
                 runs = self.workflow_pages.get((sha, page),
                                                 self.workflow_runs.get(sha, []) if page == 1 else [])
+                runs = [dict(run, id=300000 + index, run_attempt=1)
+                        if isinstance(run, dict) and ("id" not in run or "run_attempt" not in run)
+                        else run for index, run in enumerate(runs)]
                 total = sum(len(items) for (key, _), items in self.workflow_pages.items()
                             if key == sha) or len(self.workflow_runs.get(sha, []))
                 return ok(json.dumps({"total_count": total, "workflow_runs": runs}))
@@ -6138,17 +6141,42 @@ class ChecksAndTargetTests(Base):
         self.assertEqual(self.sys.repository_failures[su.DEFAULT_REPOSITORY], [])
 
     def test_checks_green_malformed_records_are_unverified_not_exceptions(self) -> None:
-        self.sys.checks[T_OLD] = [
+        malformed = [
             [],
-            {"name": "bad-suite", "status": "completed", "conclusion": "success",
-             "check_suite": []},
-            {"name": "bad-id", "status": "in_progress", "conclusion": "success",
-             "completed_at": "2026-12-16T13:00:58Z", "id": [],
-             "check_suite": {"id": {}}},
+            [{"name": "bad-suite", "id": 1, "status": "completed",
+              "conclusion": "success", "check_suite": []}],
+            [{"name": "bad-suite-id", "id": 1, "status": "completed",
+              "conclusion": "success", "check_suite": {"id": []}}],
+            [{"name": "bad-id", "id": 0, "status": "completed",
+              "conclusion": "success", "check_suite": {"id": 1}}],
+            [{"name": "float-id", "id": 1.0, "status": "completed",
+              "conclusion": "success", "check_suite": {"id": 1}}],
+            [{"name": "bool-suite-id", "id": 1, "status": "completed",
+              "conclusion": "success", "check_suite": {"id": True}}],
+            [{"name": "negative-suite-id", "id": 1, "status": "completed",
+              "conclusion": "success", "check_suite": {"id": -1}}],
         ]
-        green, reason = su.checks_green(self.cfg, self.sys, T_OLD)
-        self.assertFalse(green)
-        self.assertIn("check runs unreadable", reason)
+        for records in malformed:
+            with self.subTest(records=records):
+                self.sys.checks[T_OLD] = records
+                self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+    def test_conflicting_workflow_records_do_not_exclude_a_failing_suite(self) -> None:
+        self.sys.checks[T_OLD] = [
+            {"name": "main-failure", "id": 1, "status": "completed",
+             "conclusion": "failure", "check_suite": {"id": 7}},
+            {"name": "lint", "id": 2, "status": "completed",
+             "conclusion": "success", "check_suite": {"id": 8}},
+        ]
+        self.sys.workflow_runs[T_OLD] = [
+            {"id": 300001, "run_attempt": 1, "check_suite_id": 7,
+             "head_sha": T_OLD, "event": "push", "status": "completed",
+             "conclusion": "failure"},
+            {"id": 300001, "run_attempt": 1, "check_suite_id": 7,
+             "head_sha": T_OLD, "event": "issue_comment", "status": "completed",
+             "conclusion": "success"},
+        ]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
 
     def test_stale_check_accepts_skipped_or_neutral_job_when_workflow_succeeds(self) -> None:
         for conclusion in ("skipped", "neutral"):
