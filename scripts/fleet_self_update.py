@@ -3369,21 +3369,118 @@ def served_by_blind_lanes_only(cfg: Config, me: str, jobs: list[dict]
         regs = gate_job_demand.registrations(advertised, me)
     except Exception:  # noqa: BLE001 - fail closed: every job counts
         return [], []
+    return _served_only_by(regs, jobs, blind)
+
+
+def _served_only_by(regs: list[dict], jobs: list[dict], lanes: set[str]
+                    ) -> tuple[list[dict], list[str]]:
+    """(the jobs every serving registration of which names a lane in `lanes`,
+    those lanes). A registration that names no lane may be a lane outside the
+    set: its job counts."""
     idle: list[dict] = []
-    lanes: set[str] = set()
+    used: set[str] = set()
     for job in jobs:
         regs_for_job = [reg for reg in regs
                         if gate_job_demand.serving_hosts(job, str(job.get("repo") or ""),
                                                          str(job.get("workflow") or ""), [reg])]
-        # A registration that names no lane may be served by a lane that sees:
-        # the job counts.
         if any(not reg.get("lane") for reg in regs_for_job):
             continue
         serving = {str(reg["lane"]) for reg in regs_for_job}
-        if serving and serving <= blind:
+        if serving and serving <= lanes:
             idle.append(job)
-            lanes.update(serving)
-    return idle, sorted(lanes)
+            used.update(serving)
+    return idle, sorted(used)
+
+
+# A lane whose every installed slot's latest lease attempt was refused
+# admission within this window serves nothing now.
+QUEUE_REFUSED_LANE_WINDOW_SECONDS = 30 * 60
+# Clock skew tolerated on a receipt's observed_at.
+QUEUE_REFUSED_LANE_SKEW_SECONDS = 5 * 60
+
+
+def _disk_admission_dir(cfg: Config) -> Path:
+    """The receipt directory the lanes are rendered with (macos_fleet_lanes.py,
+    TARTCI_DISK_DENIAL_RECEIPT_DIR)."""
+    return Path(os.environ.get("TARTCI_DISK_DENIAL_RECEIPT_DIR")
+                or str(cfg.home / ".tartci" / "state" / "disk-admission"))
+
+
+def refused_lanes(cfg: Config, me: str, now: float) -> dict[str, str]:
+    """{lane id: why} for the lanes on this host every installed slot of which
+    was refused admission on its latest lease attempt, within
+    QUEUE_REFUSED_LANE_WINDOW_SECONDS of now.
+
+    The runner rewrites <runner>.disk-admission.json on every lease attempt
+    (scripts/disk_denial_receipt.py) and a granted lease replaces a denial, so
+    a fresh `denied` receipt means the slot has not been admitted since. A
+    slot with no receipt, an unreadable one, an old denial or a granted lease
+    is serving, so its lane is not refused. Raises when it cannot tell which
+    slots are installed.
+    """
+    import scan_blind_status  # noqa: PLC0415 - the installed-slot reader scan_blind_lanes uses
+    receipt = _read_json(cfg.install_receipt)
+    if not isinstance(receipt, dict):
+        raise ValueError(f"no readable install receipt at {cfg.install_receipt}")
+    installed = {name.removeprefix(SCAN_BLIND_LOG_PREFIX).removesuffix(".log")
+                 for name in scan_blind_status.active_log_names(receipt)}
+    latest: dict[str, tuple[float, dict]] = {}
+    directory = _disk_admission_dir(cfg)
+    for path in sorted(directory.glob("*.disk-admission.json")) if directory.is_dir() else ():
+        value = _read_json(path)
+        if not isinstance(value, dict) or value.get("kind") != "tartci.disk-admission":
+            continue
+        observed = gate_job_demand.epoch(value.get("observed_at"))
+        lane = str(value.get("lane") or "")
+        if observed is None or not lane.startswith(f"{me}-"):
+            continue
+        slot = lane.removeprefix(f"{me}-")
+        if slot not in latest or observed > latest[slot][0]:
+            latest[slot] = (observed, value)
+
+    def refused(slot: str) -> str | None:
+        observed, value = latest.get(slot, (None, None))
+        if observed is None or not isinstance(value, dict) or value.get("status") != "denied":
+            return None
+        age = now - observed
+        if not -QUEUE_REFUSED_LANE_SKEW_SECONDS <= age <= QUEUE_REFUSED_LANE_WINDOW_SECONDS:
+            return None
+        return f"{slot} {value.get('reason') or 'denied'} {max(0.0, age) / 60:.0f} min ago"
+
+    lanes: dict[str, str] = {}
+    for lane in {re.sub(r"-slot\d+$", "", name) for name in installed}:
+        slots = sorted(name for name in installed
+                       if name == lane or re.fullmatch(re.escape(lane) + r"-slot\d+", name))
+        whys = [refused(slot) for slot in slots]
+        if slots and all(whys):
+            lanes[lane] = ", ".join(str(why) for why in whys)
+    return lanes
+
+
+def served_by_refused_lanes_only(cfg: Config, me: str, jobs: list[dict], now: float
+                                 ) -> tuple[list[dict], dict[str, str]]:
+    """(the jobs whose every serving lane on this host is refusing admission,
+    {those lanes: why}).
+
+    A lane refused admission serves nothing, so draining it idles nothing:
+    deferring the update for its queue protects no throughput and starves the
+    fix. m5studio's lanes refused every job for about 20 h on a false disk
+    floor while the host stepped aside for the very queue they could not
+    serve (2026-12-16). A job with no lane known to serve it, or a refusal
+    reading that fails, still counts: an unread lane is not an idle one.
+    """
+    if not jobs:
+        return [], {}
+    try:
+        refused = refused_lanes(cfg, me, now)
+        if not refused:
+            return [], {}
+        advertised = _read_json(fleet_source.resolve(cfg.checkout).published_supply)
+        regs = gate_job_demand.registrations(advertised, me)
+    except Exception:  # noqa: BLE001 - fail closed: every job counts
+        return [], {}
+    idle, lanes = _served_only_by(regs, jobs, set(refused))
+    return idle, {lane: refused[lane] for lane in lanes}
 
 
 def queue_light(cfg: Config, me: str, now: float) -> tuple[bool, str]:
@@ -3406,6 +3503,16 @@ def queue_light(cfg: Config, me: str, now: float) -> tuple[bool, str]:
     aside = (f"; {len(idle)} more served only by scan-blind lane(s) {', '.join(blind)}, which "
              "serve nothing, not counted" if idle else "")
     jobs = [job for job in jobs if job not in idle]
+    refused_jobs, refused = served_by_refused_lanes_only(cfg, me, jobs, now)
+    if refused_jobs:
+        aside += (f"; queue_excluded_refused_lane: {len(refused_jobs)} more ("
+                  + ", ".join(str(job.get("id")) for job in refused_jobs[:10])
+                  + (", ..." if len(refused_jobs) > 10 else "")
+                  + ") served only by lane(s) refused admission on every slot's latest "
+                  f"attempt in the last {QUEUE_REFUSED_LANE_WINDOW_SECONDS // 60} min ("
+                  + "; ".join(f"{lane}: {why}" for lane, why in sorted(refused.items()))
+                  + "), which serve nothing, not counted")
+        jobs = [job for job in jobs if job not in refused_jobs]
     if len(jobs) > cfg.queue_light_max_jobs:
         oldest = min((gate_job_demand.epoch(job.get("created_at")) or now) for job in jobs)
         return False, (f"{len(jobs)} queued gate jobs this host serves (light is at most "
