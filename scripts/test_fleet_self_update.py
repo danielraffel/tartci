@@ -364,6 +364,8 @@ class FakeSystem(su.System):
                     (sha, page),
                     self.checks.get(sha, [{"name": "lint", "status": "completed",
                                            "conclusion": "success"}]) if page == 1 else [])
+                runs = [dict(run, id=100000 + index) if isinstance(run, dict) and "id" not in run
+                        else run for index, run in enumerate(runs)]
                 total = sum(len(items) for (key, _), items in self.check_pages.items()
                             if key == sha) or len(self.checks.get(sha, [{"name": "lint",
                                                                           "status": "completed",
@@ -6049,7 +6051,9 @@ class ChecksAndTargetTests(Base):
         stuck = {"name": "python-floor", "status": "in_progress", "conclusion": "success",
                  "completed_at": "2026-12-16T13:00:58Z", "id": 153438210177,
                  "check_suite": {"id": 134617121180}}
-        check_payload = json.dumps({"total_count": 1, "check_runs": [stuck]})
+        completed = {"name": "lint", "status": "completed", "conclusion": "success",
+                     "id": 1, "check_suite": {"id": 2}}
+        check_payload = json.dumps({"total_count": 1, "check_runs": [completed]})
         workflow_payload = json.dumps({"workflow_runs": [{
             "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
             "status": "completed", "conclusion": "success", "run_attempt": 2,
@@ -6062,21 +6066,42 @@ class ChecksAndTargetTests(Base):
         }], "total_count": 1})
         # A failed command must not be treated as a successful JSON read.
         self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
-            su.Result(1, check_payload, "jobs read failed")]
+            su.Result(0, json.dumps({"full_name": su.DEFAULT_REPOSITORY})),
+            su.Result(1, check_payload, "check-runs read failed")]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        self.sys.repository_failures.clear()
+        self.assertTrue(su.checks_green(self.cfg, self.sys, T_OLD)[0])
 
+        self.sys.checks[T_OLD] = [stuck]
+        self.sys.workflow_runs[T_OLD] = [{
+            "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
+            "status": "completed", "conclusion": "success", "run_attempt": 2,
+        }]
+        self.sys.workflow_jobs[(49802549876, 2)] = [{
+            "id": 153438210177,
+            "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+            "status": "completed", "conclusion": "success",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }]
         self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(0, json.dumps({"full_name": su.DEFAULT_REPOSITORY})),
             su.Result(0, check_payload),
             su.Result(1, workflow_payload, "workflow read failed")]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        self.sys.repository_failures.clear()
+        self.assertTrue(su.checks_green(self.cfg, self.sys, T_OLD)[0])
 
         self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(0, json.dumps({"full_name": su.DEFAULT_REPOSITORY})),
             su.Result(0, check_payload), su.Result(0, workflow_payload),
             su.Result(1, jobs_payload, "jobs read failed")]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        self.sys.repository_failures.clear()
+        self.assertTrue(su.checks_green(self.cfg, self.sys, T_OLD)[0])
 
     def test_checks_green_reads_later_pages_and_rejects_incomplete_inventory(self) -> None:
-        first_page = [{"name": f"check-{i}", "status": "completed", "conclusion": "success"}
+        first_page = [{"name": f"check-{i}", "id": i + 1,
+                       "status": "completed", "conclusion": "success"}
                       for i in range(100)]
         self.sys.check_pages[(T_OLD, 1)] = first_page
         self.sys.check_pages[(T_OLD, 2)] = [{"name": "late-failure", "status": "completed",
@@ -6086,7 +6111,17 @@ class ChecksAndTargetTests(Base):
         self.assertIn("late-failure=failure", reason)
 
         self.sys.check_pages.clear()
+        self.sys.check_pages[(T_OLD, 1)] = [
+            {"name": f"check-{i}", "id": i + 1, "status": "completed",
+             "conclusion": "success"} for i in range(100)]
+        self.sys.check_pages[(T_OLD, 2)] = [
+            {"name": "duplicate", "id": 1, "status": "completed",
+             "conclusion": "success"}]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+        self.sys.check_pages.clear()
         self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(0, json.dumps({"full_name": su.DEFAULT_REPOSITORY})),
             su.Result(0, json.dumps({"total_count": 101, "check_runs": first_page})),
             su.Result(1, json.dumps({"total_count": 101, "check_runs": [{"name": "late-failure",
                                                       "status": "completed",
@@ -6106,7 +6141,7 @@ class ChecksAndTargetTests(Base):
         ]
         green, reason = su.checks_green(self.cfg, self.sys, T_OLD)
         self.assertFalse(green)
-        self.assertIn("<malformed>=unverified", reason)
+        self.assertIn("check runs unreadable", reason)
 
     def test_stale_check_accepts_skipped_or_neutral_job_when_workflow_succeeds(self) -> None:
         for conclusion in ("skipped", "neutral"):

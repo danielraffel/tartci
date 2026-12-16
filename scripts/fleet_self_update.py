@@ -1263,7 +1263,7 @@ def _nonnegative_int(value: object) -> int | None:
 
 def _read_paginated_collection(cfg: Config, sys_: System, repository: str,
                                binding: dict[str, str], endpoint: str,
-                               key: str) -> list[Any] | None:
+                               key: str, identity_key: str | None = None) -> list[Any] | None:
     """Read every API page, rejecting transport or shape failures.
 
     The GitHub API's default page can look complete even when a later page
@@ -1273,6 +1273,7 @@ def _read_paginated_collection(cfg: Config, sys_: System, repository: str,
     """
     values: list[Any] = []
     reported_total: int | None = None
+    identities: set[int] = set()
     for page in range(1, 1001):
         url = endpoint if page == 1 else f"{endpoint}&page={page}"
         result = sys_.run([gh_cli(), "api", url], cwd=str(cfg.checkout),
@@ -1292,6 +1293,14 @@ def _read_paginated_collection(cfg: Config, sys_: System, repository: str,
         page_values = payload.get(key)
         if not isinstance(page_values, list):
             return None
+        if identity_key is not None:
+            for value in page_values:
+                if not isinstance(value, dict):
+                    return None
+                identity = _positive_int(value.get(identity_key))
+                if identity is None or identity in identities:
+                    return None
+                identities.add(identity)
         values.extend(page_values)
         if len(values) > reported_total:
             return None
@@ -1423,7 +1432,7 @@ def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
     runs = _read_paginated_collection(
         cfg, sys_, repository, binding,
         f"repos/{repository}/commits/{sha}/check-runs?per_page={_GITHUB_PAGE_SIZE}",
-        "check_runs")
+        "check_runs", identity_key="id")
     if runs is None:
         return False, "check runs unreadable (transport or malformed response)"
     workflow_runs = _workflow_runs_for_sha(cfg, sys_, repository, binding, sha) if runs else []
