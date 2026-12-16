@@ -116,6 +116,7 @@ class FakeSystem(su.System):
         self.published = json.loads(json.dumps(PUBLISHED))
         self.checks: dict[str, list] = {}
         self.workflow_runs: dict[str, list] = {}   # sha -> actions/runs entries
+        self.workflow_jobs: dict[tuple[int, int], list] = {}  # (run id, attempt) -> jobs
         self.signing_rc = 0
         self.locked = False          # dedicated keychain locked in this session
         self.unlocked = False
@@ -330,6 +331,11 @@ class FakeSystem(su.System):
                 if sha not in self.workflow_runs:
                     return su.Result(1, "", "not recorded")
                 return ok(json.dumps({"workflow_runs": self.workflow_runs[sha]}))
+            if "/actions/runs/" in a[2] and "/attempts/" in a[2] and a[2].endswith("/jobs?per_page=100"):
+                parts = a[2].split("/")
+                run_id = int(parts[parts.index("runs") + 1])
+                attempt = int(parts[parts.index("attempts") + 1])
+                return ok(json.dumps({"jobs": self.workflow_jobs.get((run_id, attempt), [])}))
             if "check-runs" in a[2]:
                 sha = a[2].split("/commits/")[1].split("/")[0]
                 runs = self.checks.get(sha, [{"name": "lint", "status": "completed",
@@ -5954,11 +5960,18 @@ class ChecksAndTargetTests(Base):
         self.sys.workflow_runs[T_OLD] = [{"id": 49802549876, "check_suite_id": 134617121180,
                                           "head_sha": T_OLD, "status": "completed",
                                           "conclusion": "success", "run_attempt": 2}]
+        self.sys.workflow_jobs[(49802549876, 2)] = [{
+            "id": 153438210177,
+            "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+            "status": "completed", "conclusion": "success",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }]
         self.sys.checks[T_OLD] = [stuck]
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD), (True, "all checks green"))
         # A failed conclusion still holds it.
         self.sys.checks[T_OLD] = [dict(stuck, conclusion="failure")]
         self.sys.workflow_runs[T_OLD][0]["conclusion"] = "failure"
+        self.sys.workflow_jobs[(49802549876, 2)][0]["conclusion"] = "failure"
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                          (False, "not green: python-floor=failure"))
         # A conclusion without completed_at is not proof the run finished.
@@ -5967,6 +5980,8 @@ class ChecksAndTargetTests(Base):
                                    "id": 153438210177, "check_suite": {"id": 134617121180}}]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
         # A malformed timestamp is not completion evidence.
+        self.sys.workflow_runs[T_OLD][0]["conclusion"] = "success"
+        self.sys.workflow_jobs[(49802549876, 2)][0]["conclusion"] = "success"
         self.sys.checks[T_OLD] = [dict(stuck, completed_at="not-a-timestamp")]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
         # Evidence for another suite cannot complete this check.
@@ -5975,10 +5990,18 @@ class ChecksAndTargetTests(Base):
                                           "status": "completed", "conclusion": "success",
                                           "run_attempt": 2}]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
-        # A missing/invalid workflow attempt is not trusted either.
+        # A different positive workflow attempt in the same suite cannot
+        # complete this check when its jobs identify another check run.
         self.sys.workflow_runs[T_OLD] = [{"id": 49802549876, "check_suite_id": 134617121180,
                                           "head_sha": T_OLD, "status": "completed",
-                                          "conclusion": "success", "run_attempt": 0}]
+                                          "conclusion": "success", "run_attempt": 1}]
+        self.sys.workflow_jobs[(49802549876, 1)] = [{
+            "id": 987654321, "check_run_url":
+            "https://api.github.com/repos/Generous-Corp/tartci/check-runs/987654321",
+            "status": "completed", "conclusion": "success",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }]
+        self.sys.checks[T_OLD] = [stuck]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
         # An unexpected status still holds the check even with completion fields.
         self.sys.checks[T_OLD] = [dict(stuck, status="queued")]

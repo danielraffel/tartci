@@ -1262,6 +1262,25 @@ def _workflow_runs_for_sha(cfg: Config, sys_: System, repository: str,
     return [run for run in runs if isinstance(run, dict)]
 
 
+def _workflow_attempt_jobs(cfg: Config, sys_: System, repository: str,
+                           binding: dict[str, str], workflow: dict) -> list[dict] | None:
+    run_id = workflow.get("id")
+    attempt = workflow.get("run_attempt")
+    if (not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0
+            or not isinstance(attempt, int) or isinstance(attempt, bool) or attempt <= 0):
+        return None
+    result = sys_.run([gh_cli(), "api",
+                       f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"],
+                      cwd=str(cfg.checkout), env=binding, timeout=60)
+    try:
+        jobs = json.loads(result.out).get("jobs")
+    except (json.JSONDecodeError, AttributeError):
+        return None
+    if not isinstance(jobs, list):
+        return None
+    return [job for job in jobs if isinstance(job, dict)]
+
+
 def pull_request_check_suites(cfg: Config, sys_: System, repository: str,
                               binding: dict[str, str], sha: str) -> set[int]:
     """The check suites on ``sha`` whose workflow ran for a pull-request event.
@@ -1275,7 +1294,8 @@ def pull_request_check_suites(cfg: Config, sys_: System, repository: str,
 
 
 def _github_timestamp(value: object) -> dt.datetime | None:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value):
         return None
     try:
         timestamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -1285,7 +1305,8 @@ def _github_timestamp(value: object) -> dt.datetime | None:
 
 
 def _check_run_finished(run: dict, workflow_runs: list[dict] | None,
-                        sha: str) -> bool:
+                        workflow_jobs: dict[tuple[int, int], list[dict] | None],
+                        repository: str, sha: str) -> bool:
     """Accept a stale status only with matching, completed workflow evidence.
 
     GitHub has left a finished run's status at ``in_progress``: python-floor on
@@ -1305,18 +1326,29 @@ def _check_run_finished(run: dict, workflow_runs: list[dict] | None,
             or not isinstance(suite_id, int) or isinstance(suite_id, bool) or suite_id <= 0
             or not workflow_runs):
         return False
-    return any(
-        workflow.get("check_suite_id") == suite_id
-        and workflow.get("head_sha") == sha
-        and workflow.get("status") == "completed"
-        and workflow.get("conclusion") == run.get("conclusion")
-        and isinstance(workflow.get("id"), int)
-        and not isinstance(workflow.get("id"), bool)
-        and workflow.get("id") > 0
-        and isinstance(workflow.get("run_attempt"), int)
-        and not isinstance(workflow.get("run_attempt"), bool)
-        and workflow.get("run_attempt") > 0
-        for workflow in workflow_runs)
+    expected_url = f"https://api.github.com/repos/{repository}/check-runs/{check_id}"
+    for workflow in workflow_runs:
+        if (workflow.get("check_suite_id") != suite_id
+                or workflow.get("head_sha") != sha
+                or workflow.get("status") != "completed"
+                or workflow.get("conclusion") != run.get("conclusion")):
+            continue
+        run_id = workflow.get("id")
+        attempt = workflow.get("run_attempt")
+        if (not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0
+                or not isinstance(attempt, int) or isinstance(attempt, bool) or attempt <= 0):
+            continue
+        jobs = workflow_jobs.get((run_id, attempt))
+        if jobs is None:
+            continue
+        if any(job.get("id") == check_id
+               and job.get("check_run_url") == expected_url
+               and job.get("status") == "completed"
+               and job.get("conclusion") == run.get("conclusion")
+               and _github_timestamp(job.get("completed_at")) is not None
+               for job in jobs):
+            return True
+    return False
 
 
 def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
@@ -1348,8 +1380,22 @@ def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
                     and (run.get("check_suite") or {}).get("id") in foreign)]
     if not runs:
         return False, "no check runs recorded"
+    workflow_jobs: dict[tuple[int, int], list[dict] | None] = {}
+    if workflow_runs is not None and any(run.get("status") == "in_progress" for run in runs):
+        stale_suites = {(run.get("check_suite") or {}).get("id") for run in runs
+                        if isinstance(run, dict) and run.get("status") == "in_progress"}
+        for workflow in workflow_runs:
+            if (workflow.get("check_suite_id") in stale_suites
+                    and workflow.get("head_sha") == sha
+                    and workflow.get("status") == "completed"):
+                run_id = workflow.get("id")
+                attempt = workflow.get("run_attempt")
+                if (isinstance(run_id, int) and not isinstance(run_id, bool) and run_id > 0
+                        and isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 0):
+                    workflow_jobs[(run_id, attempt)] = _workflow_attempt_jobs(
+                        cfg, sys_, repository, binding, workflow)
     bad = [f"{run.get('name')}={run.get('conclusion') or run.get('status')}" for run in runs
-           if not _check_run_finished(run, workflow_runs, sha)
+           if not _check_run_finished(run, workflow_runs, workflow_jobs, repository, sha)
            or run.get("conclusion") not in ("success", "skipped", "neutral")]
     return (not bad), ("all checks green" if not bad else "not green: " + ", ".join(bad))
 
