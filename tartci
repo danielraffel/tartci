@@ -1678,6 +1678,9 @@ try:
     import status  # the store attribution line only; status output never depends on it
 except Exception:  # noqa: BLE001
     status = None
+# A lane blocked this long is an error, not a warning; the launchd watchdog
+# pages the lead about it (scripts/blocked_lane_alarm.py, ALARM_SECONDS).
+LANE_BLOCKED_ERROR_SECONDS = 1800
 fleet = json.loads(sys.argv[1])
 if fleet["managed"]:
     print(f"fleet ready: {'yes' if fleet['fleet_ready'] else 'NO'}")
@@ -1732,7 +1735,12 @@ if fleet["managed"]:
                 f"streak={'unknown' if streak is None else streak} "
                 f"last_phase={lane.get('last_phase') or '-'}{extra}"
             )
-            if lane.get("cause") == "disk" and int(lane.get("blocked_seconds") or 0) > 600:
+            blocked_seconds = int(lane.get("blocked_seconds") or 0)
+            if blocked_seconds > LANE_BLOCKED_ERROR_SECONDS:
+                print(f"  ERROR: lane {lane['label']} blocked {blocked_seconds // 60} min "
+                      f"(over {LANE_BLOCKED_ERROR_SECONDS // 60} min; cause="
+                      f"{lane.get('cause') or 'unserved'})")
+            elif lane.get("cause") == "disk" and blocked_seconds > 600:
                 print(f"  WARNING: lane blocked on disk >10 min ({lane['label']})")
     else:
         print("serving: ok")

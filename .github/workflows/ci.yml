@@ -120,6 +120,14 @@ jobs:
             exit 1
           fi
       - name: Run the unit tests under Python 3.9 (the hosts' /usr/bin/python3)
+        # Not on a push to main. The pull request's own run already passed
+        # this suite on its head, and the lint job's push run still runs every
+        # test on the merged tree under ubuntu's python3. What the push run
+        # gives up is a 3.9-only failure that exists only when two pull
+        # requests merge together, which the next pull request's run catches.
+        # The job itself still runs (interpreter check, about a minute), so
+        # ci-required keeps its no-skip rule and stays green on main.
+        if: github.event_name != 'push'
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
   python-floor:

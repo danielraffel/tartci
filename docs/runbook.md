@@ -4267,7 +4267,9 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   repositories" below).
   `last_slot_yield.merge_group_labels` (optional, a subset of `labels`)
   narrows the probe while the supervisor's selected class is a merge group
-  (a tier label ending in `-merge-group`): it then yields only to the Pulp
+  (a tier label ending in `-merge-group`, or a class whose scan's slot-demand
+  detail counts a `merge_group` job, such as a class label that serves both
+  events): it then yields only to the Pulp
   jobs those labels serve. m5studio sets it to Pulp's merge-group labels, so
   a Vellum merge group still leaves the last slot to a Pulp merge group but
   not to a Pulp PR head. Without it the two yields cancelled out:

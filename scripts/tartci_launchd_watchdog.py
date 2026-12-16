@@ -1827,6 +1827,31 @@ def linux_lane_queue_pass(now: float | None = None) -> str | None:
     return None
 
 
+def blocked_lane_pass(now: float | None = None) -> str | None:
+    """ERROR for every lane on this host blocked past 30 min, and one page to
+    the lead per lane per 30 min (scripts/blocked_lane_alarm.py). A status that
+    cannot be read is a WARN, never silence. Never raises.
+    """
+    try:
+        import blocked_lane_alarm  # noqa: PLC0415 - sibling module
+        out = blocked_lane_alarm.alert_pass(now=now)
+    except Exception as exc:  # noqa: BLE001 - the heal pass must go on
+        return (f"{_iso(utcnow())} launchd-watchdog: WARN blocked-lane check FAILED "
+                f"({type(exc).__name__}: {exc}); a blocked lane would not be reported")
+    if out.get("skipped"):
+        return None
+    if out.get("error"):
+        return (f"{_iso(utcnow())} launchd-watchdog: WARN blocked-lane check FAILED "
+                f"({out['error']}); a blocked lane would not be reported")
+    lines = [f"{label} blocked {seconds // 60} min"
+             for label, seconds in sorted(out.get("overdue", {}).items())]
+    lines += [f"{label}: lead message NOT sent ({why})"
+              for label, why in sorted(out.get("failed", {}).items())]
+    if lines:
+        return f"{_iso(utcnow())} launchd-watchdog: ERROR blocked lane: " + "; ".join(lines)
+    return None
+
+
 def peer_stall_pass(now: float | None = None) -> str | None:
     """Tell someone when a PEER's launchd has stalled (scripts/peer_stall_alert.py).
 
@@ -2543,6 +2568,9 @@ def main(argv: list[str] | None = None) -> int:
         linux_queue_line = linux_lane_queue_pass()
         if linux_queue_line:
             print(linux_queue_line)
+        blocked_lane_line = blocked_lane_pass()
+        if blocked_lane_line:
+            print(blocked_lane_line)
         tailnet_line = tailnet_pass()
         if tailnet_line:
             print(tailnet_line)

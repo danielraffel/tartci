@@ -1703,11 +1703,31 @@ last_slot_occupancy(){
 # (yield_pr_head_to) and this yield cancelled out, and the slot went to a Pulp
 # supervisor that has no such yield. Any other class, or the key unset, keeps
 # YIELD_LABELS.
+#
+# A merge group is the demanded job's event, not only a class label: a lane
+# whose class serves both events (Vellum's sterile-consumer journey, which
+# every merge-queue group needs) selected a merge_group job under a label with
+# no -merge-group suffix, so it yielded to Pulp PR heads and the merge queue
+# stalled behind them (m5s, 2026-12-16T04:06Z). The scan's slot-demand detail
+# for the selected class records each job's event; merge_group demand there
+# selects the merge-group list too.
+selection_has_merge_group_demand(){
+  local detail
+  detail="$(fair_share_detail_file "${selected_tier:-0}" 2>/dev/null)" || return 1
+  [ -n "$detail" ] && [ -r "$detail" ] || return 1
+  [ "$(python3 "$TARTCI_ROOT/scripts/fair_share.py" hold-reason "$detail" 2>/dev/null)" \
+    = merge_group_demand ]
+}
+
 yield_labels_for_selection(){
   if [ -n "$YIELD_LABELS_MERGE_GROUP" ]; then
     case ",${selected_labels:-$LABELS}," in
       *-merge-group,*) printf '%s\n' "$YIELD_LABELS_MERGE_GROUP"; return 0 ;;
     esac
+    if selection_has_merge_group_demand; then
+      printf '%s\n' "$YIELD_LABELS_MERGE_GROUP"
+      return 0
+    fi
   fi
   printf '%s\n' "$YIELD_LABELS"
 }

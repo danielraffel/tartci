@@ -45,7 +45,7 @@ SELF_DECLARED = "3.9-safe"
 # dropping the declaration is a visible edit here rather than a silent change
 # to which tests must run on 3.9.
 EXPECTED_SELF_DECLARED = frozenset({
-    "denial_reclaim", "disk_available", "disk_watchdog", "external_only_policy", "gate_reserve_fit", "home_volume_floor", "launchd_interval_guard",
+    "blocked_lane_alarm", "denial_reclaim", "disk_available", "disk_watchdog", "external_only_policy", "gate_reserve_fit", "home_volume_floor", "launchd_interval_guard",
     "pool_log", "runner_breaker", "state_age", "vm_dhcp_breaker",
 })
 
