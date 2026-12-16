@@ -6169,7 +6169,7 @@ class ChecksAndTargetTests(Base):
              "conclusion": "success", "check_suite": {"id": 8}},
         ]
         self.sys.workflow_runs[T_OLD] = [
-            {"id": 300001, "run_attempt": 1, "check_suite_id": 7,
+            {"id": 300002, "run_attempt": 2, "check_suite_id": 7,
              "head_sha": T_OLD, "event": "push", "status": "completed",
              "conclusion": "failure"},
             {"id": 300001, "run_attempt": 1, "check_suite_id": 7,

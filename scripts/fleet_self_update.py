@@ -1318,6 +1318,7 @@ def _workflow_runs_for_sha(cfg: Config, sys_: System, repository: str,
     if runs is None:
         return None
     identities: set[tuple[int, int]] = set()
+    suite_events: dict[int, str | None] = {}
     for run in runs:
         if not isinstance(run, dict):
             return None
@@ -1330,6 +1331,10 @@ def _workflow_runs_for_sha(cfg: Config, sys_: System, repository: str,
         if identity in identities:
             return None
         identities.add(identity)
+        event = run.get("event") if isinstance(run.get("event"), str) else None
+        prior_event = suite_events.setdefault(suite_id, event)
+        if prior_event != event:
+            return None
     return runs
 
 
