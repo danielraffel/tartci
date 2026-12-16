@@ -196,6 +196,49 @@ def iso(delta_secs: int) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class MergeGroupTierLeaseClassTests(StoreCase):
+    """A merge-group tier must not wait out a PR-class VM of its own lane.
+
+    A host with 26 cores and 14 reserved for gate work leaves a 12-core
+    non-gate budget: one 7-core VM. A lane whose plist fixes
+    TARTCI_VM_LEASE_PRIORITY=vm used to lease its merge-group tier against
+    that budget too, so while a 7-core PR-class VM ran, the merge-group tier
+    answered not_now (and the lane waited without scanning) for the whole PR
+    job while the gate reserve sat idle.
+    """
+
+    HELPER = ROOT / "providers/common/vm-lease.lib.sh"
+    BASE = "self-hosted,macOS,ARM64"
+
+    def lease_priority(self, labels: str) -> str:
+        proc = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail\nsource "$1"\ntartci_vm_lease_priority "$2"\n',
+             "priority", str(self.HELPER), labels],
+            capture_output=True, text=True, check=False,
+            env={**os.environ, "TARTCI_VM_LEASE_PRIORITY": "vm"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip()
+
+    def test_merge_group_tier_fits_beside_a_pr_class_vm(self) -> None:
+        cfg = self.common(26, 14, 0, 0)
+        self.assertEqual(self.acquire("pr-class", 7, "vm", 12288, cfg), 0)
+        merge = self.lease_priority(f"{self.BASE},acme-build-macos-merge-group")
+        result, rc = self.fit(7, [merge], 12288, cfg)
+        self.assertEqual((result["verdict"], rc), ("fits_now", 0), result)
+        self.assertEqual(result["core_budget"], 26)
+        # Acquisition agrees: the lease the probe promised is granted.
+        self.assertEqual(self.acquire("merge-group", 7, merge, 12288, cfg), 0)
+
+    def test_pr_class_tier_still_waits_for_the_non_gate_budget(self) -> None:
+        cfg = self.common(26, 14, 0, 0)
+        self.assertEqual(self.acquire("pr-class", 7, "vm", 12288, cfg), 0)
+        pr = self.lease_priority(f"{self.BASE},acme-build-macos")
+        self.assertEqual(pr, "vm")
+        result, rc = self.fit(7, [pr], 12288, cfg)
+        self.assertEqual((result["verdict"], rc), ("not_now", 3), result)
+        self.assertEqual(result["core_budget"], 12)
+
+
 class FleetPlistTests(unittest.TestCase):
     """Records are found the way installed fleet plists name them."""
 

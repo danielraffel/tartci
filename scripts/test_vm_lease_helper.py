@@ -1104,6 +1104,36 @@ PY
             ["merge=110", "pr=100", "conflict=vm", "explicit=vm"],
         )
 
+    def test_any_merge_group_tier_leases_at_gate_class_over_a_fixed_lane_class(self) -> None:
+        # A lane that fixes TARTCI_VM_LEASE_PRIORITY=vm still leases its
+        # merge-group tier at merge-group gate class; its other tiers keep the
+        # fixed class, and Pulp's exact-label classes are unchanged.
+        script = textwrap.dedent(
+            f"""
+            set -euo pipefail
+            source {HELPER}
+            base=self-hosted,macOS,ARM64
+            printf 'merge=%s\n' "$(TARTCI_VM_LEASE_PRIORITY=vm tartci_vm_lease_priority $base,acme-build-macos-merge-group)"
+            printf 'merge-unset=%s\n' "$(tartci_vm_lease_priority $base,acme-build-macos-merge-group)"
+            printf 'pr=%s\n' "$(TARTCI_VM_LEASE_PRIORITY=vm tartci_vm_lease_priority $base,acme-build-macos)"
+            printf 'not-a-suffix=%s\n' "$(TARTCI_VM_LEASE_PRIORITY=vm tartci_vm_lease_priority $base,acme-merge-group-canary)"
+            printf 'pulp-merge=%s\n' "$(tartci_vm_lease_priority $base,pulp-build-vm,pulp-build-merge-group)"
+            printf 'pulp-merge-explicit=%s\n' "$(TARTCI_VM_LEASE_PRIORITY=vm tartci_vm_lease_priority $base,pulp-build-merge-group)"
+            printf 'pulp-pr=%s\n' "$(tartci_vm_lease_priority $base,pulp-build-vm,pulp-build-pr-head)"
+            printf 'pulp-conflict=%s\n' "$(tartci_vm_lease_priority $base,pulp-build-merge-group,pulp-build-pr-head)"
+            printf 'pulp-tagged=%s\n' "$(tartci_vm_lease_priority $base,pulp-build,pulp-build-vm,pulp-release-tagged)"
+            tartci_vm_lease_is_non_gate_priority "$(tartci_vm_lease_priority $base,acme-build-macos-merge-group)" && echo merge-nongate || echo merge-gate
+            """
+        )
+        proc = _run_bash(script, env={"TARTCI_VM_LEASE_PRIORITY": ""})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            proc.stdout.strip().splitlines(),
+            ["merge=110", "merge-unset=110", "pr=vm", "not-a-suffix=vm",
+             "pulp-merge=110", "pulp-merge-explicit=vm", "pulp-pr=100",
+             "pulp-conflict=vm", "pulp-tagged=120", "merge-gate"],
+        )
+
     def test_non_gate_lease_clamped_to_budget(self) -> None:
         # A non-gate VM lane requesting more than the non-gate budget is clamped
         # down, so it can never be denied for exceeding it nor touch the gate reserve.
