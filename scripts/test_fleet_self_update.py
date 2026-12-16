@@ -5949,20 +5949,47 @@ class ChecksAndTargetTests(Base):
         # main 7a9694e1, 2026-12-16: python-floor read status=in_progress with
         # conclusion=success and completed_at set, and held self-update.
         stuck = {"name": "python-floor", "status": "in_progress", "conclusion": "success",
-                 "completed_at": "2026-12-16T13:00:58Z"}
+                 "completed_at": "2026-12-16T13:00:58Z", "id": 153438210177,
+                 "check_suite": {"id": 134617121180}}
+        self.sys.workflow_runs[T_OLD] = [{"id": 49802549876, "check_suite_id": 134617121180,
+                                          "head_sha": T_OLD, "status": "completed",
+                                          "conclusion": "success", "run_attempt": 2}]
         self.sys.checks[T_OLD] = [stuck]
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD), (True, "all checks green"))
         # A failed conclusion still holds it.
         self.sys.checks[T_OLD] = [dict(stuck, conclusion="failure")]
+        self.sys.workflow_runs[T_OLD][0]["conclusion"] = "failure"
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                          (False, "not green: python-floor=failure"))
         # A conclusion without completed_at is not proof the run finished.
         self.sys.checks[T_OLD] = [{"name": "python-floor", "status": "in_progress",
-                                   "conclusion": "success", "completed_at": None}]
+                                   "conclusion": "success", "completed_at": None,
+                                   "id": 153438210177, "check_suite": {"id": 134617121180}}]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        # A malformed timestamp is not completion evidence.
+        self.sys.checks[T_OLD] = [dict(stuck, completed_at="not-a-timestamp")]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        # Evidence for another suite cannot complete this check.
+        self.sys.checks[T_OLD] = [stuck]
+        self.sys.workflow_runs[T_OLD] = [{"id": 49802549876, "check_suite_id": 999, "head_sha": T_OLD,
+                                          "status": "completed", "conclusion": "success",
+                                          "run_attempt": 2}]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        # A missing/invalid workflow attempt is not trusted either.
+        self.sys.workflow_runs[T_OLD] = [{"id": 49802549876, "check_suite_id": 134617121180,
+                                          "head_sha": T_OLD, "status": "completed",
+                                          "conclusion": "success", "run_attempt": 0}]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+        # An unexpected status still holds the check even with completion fields.
+        self.sys.checks[T_OLD] = [dict(stuck, status="queued")]
+        self.sys.workflow_runs[T_OLD] = [{"id": 49802549876, "check_suite_id": 134617121180,
+                                          "head_sha": T_OLD, "status": "completed",
+                                          "conclusion": "success", "run_attempt": 2}]
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
         # A genuinely running check still holds it.
         self.sys.checks[T_OLD] = [{"name": "python-floor", "status": "in_progress",
-                                   "conclusion": None, "completed_at": None}]
+                                   "conclusion": None, "completed_at": None,
+                                   "id": 153438210177, "check_suite": {"id": 134617121180}}]
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                          (False, "not green: python-floor=in_progress"))
 

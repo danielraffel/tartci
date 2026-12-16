@@ -1248,32 +1248,75 @@ PULL_REQUEST_EVENTS = frozenset({
 })
 
 
-def pull_request_check_suites(cfg: Config, sys_: System, repository: str,
-                              binding: dict[str, str], sha: str) -> set[int]:
-    """The check suites on ``sha`` whose workflow ran for a pull-request event.
-    An unreadable answer names none, so every check run still counts."""
+def _workflow_runs_for_sha(cfg: Config, sys_: System, repository: str,
+                           binding: dict[str, str], sha: str) -> list[dict] | None:
     result = sys_.run([gh_cli(), "api",
                        f"repos/{repository}/actions/runs?head_sha={sha}&per_page=100"],
                       cwd=str(cfg.checkout), env=binding, timeout=60)
     try:
         runs = json.loads(result.out).get("workflow_runs")
     except (json.JSONDecodeError, AttributeError):
-        return set()
+        return None
     if not isinstance(runs, list):
+        return None
+    return [run for run in runs if isinstance(run, dict)]
+
+
+def pull_request_check_suites(cfg: Config, sys_: System, repository: str,
+                              binding: dict[str, str], sha: str) -> set[int]:
+    """The check suites on ``sha`` whose workflow ran for a pull-request event.
+    An unreadable answer names none, so every check run still counts."""
+    runs = _workflow_runs_for_sha(cfg, sys_, repository, binding, sha)
+    if runs is None:
         return set()
     return {run["check_suite_id"] for run in runs
-            if isinstance(run, dict) and run.get("event") in PULL_REQUEST_EVENTS
+            if run.get("event") in PULL_REQUEST_EVENTS
             and isinstance(run.get("check_suite_id"), int)}
 
 
-def _check_run_finished(run: dict) -> bool:
-    """A check run is finished when GitHub says so, or when it recorded both a
-    conclusion and a completed_at. GitHub sets those only at completion, but
-    has left a finished run's status at "in_progress": python-floor on main
-    7a9694e1 (2026-12-16) read status=in_progress, conclusion=success,
-    completed_at 13:00:58Z, and held every host's self-update as
-    "not green: python-floor=success"."""
-    return run.get("status") == "completed" or bool(run.get("conclusion") and run.get("completed_at"))
+def _github_timestamp(value: object) -> dt.datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return timestamp if timestamp.tzinfo is not None else None
+
+
+def _check_run_finished(run: dict, workflow_runs: list[dict] | None,
+                        sha: str) -> bool:
+    """Accept a stale status only with matching, completed workflow evidence.
+
+    GitHub has left a finished run's status at ``in_progress``: python-floor on
+    main 7a9694e1 (2026-12-16) had a conclusion and completed_at, but the
+    fallback must stay narrow so fabricated fields cannot make a check green.
+    """
+    if run.get("status") == "completed":
+        return True
+    if run.get("status") != "in_progress":
+        return False
+    if not run.get("conclusion") or _github_timestamp(run.get("completed_at")) is None:
+        return False
+    check_id = run.get("id")
+    suite = run.get("check_suite")
+    suite_id = suite.get("id") if isinstance(suite, dict) else None
+    if (not isinstance(check_id, int) or isinstance(check_id, bool) or check_id <= 0
+            or not isinstance(suite_id, int) or isinstance(suite_id, bool) or suite_id <= 0
+            or not workflow_runs):
+        return False
+    return any(
+        workflow.get("check_suite_id") == suite_id
+        and workflow.get("head_sha") == sha
+        and workflow.get("status") == "completed"
+        and workflow.get("conclusion") == run.get("conclusion")
+        and isinstance(workflow.get("id"), int)
+        and not isinstance(workflow.get("id"), bool)
+        and workflow.get("id") > 0
+        and isinstance(workflow.get("run_attempt"), int)
+        and not isinstance(workflow.get("run_attempt"), bool)
+        and workflow.get("run_attempt") > 0
+        for workflow in workflow_runs)
 
 
 def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
@@ -1295,14 +1338,18 @@ def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
         runs = None
     if not isinstance(runs, list):
         return False, f"check runs unreadable (exit {result.rc}): {result.text[:160]}"
-    foreign = pull_request_check_suites(cfg, sys_, repository, binding, sha) if runs else set()
+    workflow_runs = _workflow_runs_for_sha(cfg, sys_, repository, binding, sha) if runs else []
+    foreign = ({run["check_suite_id"] for run in workflow_runs
+                if run.get("event") in PULL_REQUEST_EVENTS
+                and isinstance(run.get("check_suite_id"), int)}
+               if workflow_runs is not None else set())
     runs = [run for run in runs
             if not (isinstance(run, dict)
                     and (run.get("check_suite") or {}).get("id") in foreign)]
     if not runs:
         return False, "no check runs recorded"
     bad = [f"{run.get('name')}={run.get('conclusion') or run.get('status')}" for run in runs
-           if not _check_run_finished(run)
+           if not _check_run_finished(run, workflow_runs, sha)
            or run.get("conclusion") not in ("success", "skipped", "neutral")]
     return (not bad), ("all checks green" if not bad else "not green: " + ", ".join(bad))
 
