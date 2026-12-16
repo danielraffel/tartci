@@ -4862,6 +4862,10 @@ class CapacityDeployClassTests(Base):
         super().setUp()
         self.sys.diff_names = {sha: list(paths) for sha, paths in self.PATHS.items()}
         self.demand(20)  # m3's 08:33Z attempt: 20 queued gate jobs this host serves
+        # The checked-in profile turns the bound on; these cases set it
+        # themselves, so the flag-off controls stay off.
+        profile = self.cfg.installed_profile
+        profile.write_text(without_self_update_table(profile.read_text()))
 
     def at(self, hhmmss: str, *commits: str, newer: str = "") -> None:
         """Attempt at `hhmmss` with `commits` (newest first) undeployed."""
@@ -5037,6 +5041,11 @@ class CapacityDeployClassTests(Base):
         self.assertNotIn("capacity change", self.receipt()["error"])
 
 
+def without_self_update_table(text: str) -> str:
+    """A profile's text without its [self_update] table."""
+    return re.sub(r"(?ms)^\[self_update\]\n.*?(?=^\[|\Z)", "", text)
+
+
 class DeployClassTests(unittest.TestCase):
     PROFILE = "profiles/m3-macos-fleet.toml"
 
@@ -5067,6 +5076,43 @@ class DeployClassTests(unittest.TestCase):
         self.assertFalse(dc.is_capacity(["scripts/test_slot_priority.py"], self.PROFILE))
         self.assertFalse(dc.is_capacity([], self.PROFILE))
 
+    def test_lease_admission_code_is_capacity(self) -> None:
+        # 2026-12-16: #1934 (merge-group lease class) changed only the lease
+        # helper, its tests and docs, and waited the 3 h ordinary bound.
+        import deploy_class as dc
+        for path in ("providers/common/vm-lease.lib.sh", "scripts/leases.py",
+                     "scripts/fair_share.py"):
+            with self.subTest(path=path):
+                self.assertTrue(dc.is_capacity([path, "scripts/test_vm_lease_helper.py",
+                                                "docs/reference.md"], self.PROFILE))
+                self.assertTrue(dc.is_capacity([path], None), "no host profile needed")
+                # Negative controls: an ordinary path beside it keeps the
+                # commit ordinary, and so does the runner it ships with.
+                self.assertFalse(dc.is_capacity([path, "scripts/fleet_self_update.py"],
+                                                self.PROFILE))
+                self.assertFalse(dc.is_capacity([path, "providers/tart-macos/runner.sh"],
+                                                self.PROFILE))
+        # #1935 changed the runner too: ordinary, as before.
+        self.assertFalse(dc.is_capacity(
+            ["providers/common/vm-lease.lib.sh", "providers/tart-macos/runner.sh",
+             "docs/runbook.md", "scripts/test_vm_lease_helper.py"], self.PROFILE))
+        # Look-alikes outside the set stay ordinary.
+        for path in ("providers/common/vm-lease.lib.sh.bak", "scripts/leases_cli.py",
+                     "providers/linux/vm-lease.lib.sh", "scripts/gate_reserve_fit.py"):
+            self.assertFalse(dc.is_capacity([path], self.PROFILE), path)
+
+    @unittest.skipIf(su.tomllib is None, "reads the checked-in profiles")
+    def test_repo_sourced_profiles_turn_the_capacity_bound_on(self) -> None:
+        import deploy_class as dc
+        for name in ("m3", "m5studio"):
+            with self.subTest(profile=name):
+                path = ROOT / "profiles" / f"{name}-macos-fleet.toml"
+                data = su.tomllib.loads(path.read_text())
+                self.assertEqual([], dc.validate_table(data.get(dc.TABLE)))
+                self.assertEqual(1800, dc.max_defer_seconds(data))
+                # At least the soak, or the orchestrator treats it as off.
+                self.assertGreaterEqual(dc.max_defer_seconds(data), su.DEFAULT_SOAK_SECONDS)
+
     def test_profile_table(self) -> None:
         import deploy_class as dc
         self.assertEqual(0, dc.max_defer_seconds({}))
@@ -5095,7 +5141,7 @@ class DeployClassTests(unittest.TestCase):
     def test_the_profile_validator_accepts_the_table_and_refuses_a_bad_value(self) -> None:
         # The later m3 canary PR adds this table; prepare's validate must take it.
         import macos_fleet_lanes as lanes
-        base = (ROOT / self.PROFILE).read_text()
+        base = without_self_update_table((ROOT / self.PROFILE).read_text())
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "m3-macos-fleet.toml"
             path.write_text(base + "\n[self_update]\ncapacity_max_defer_seconds = 1800\n")

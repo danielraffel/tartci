@@ -520,3 +520,10 @@ enabled = true
 roots = ["/Volumes/Workshop/Code/agent-worktrees"]
 lanes_roots = ["/Volumes/Workshop/Code/agent-worktrees/lanes"]
 primary_repos = ["/Volumes/Workshop/Code/pulp"]
+
+# A heavy gate queue holds a capacity-class update (this profile, the slot
+# scheduler or the lease admission code; scripts/deploy_class.py) 30 min past
+# its soak instead of the 3 h ordinary bound, at most once per 3 h. Rollback:
+# delete this table.
+[self_update]
+capacity_max_defer_seconds = 1800

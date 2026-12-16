@@ -9,8 +9,15 @@ fixes the queue from one that does not, so on 2026-12-06 the Pulp slot reserve
 A commit is `capacity` for a host when every path it changes is one of:
 
 - this host's checked-in profile (`profiles/<name>-macos-fleet.toml`), and at
-  least one change is there or in a scheduler script below;
+  least one change is there, in a scheduler script or in the admission code
+  below;
 - the shared slot scheduler scripts (CAPACITY_SCRIPTS);
+- the lease admission code (ADMISSION_PATHS): the VM lease helper every lane
+  calls before it boots a guest, the lease broker and the fair-share rule.
+  They decide whether a lane takes or refuses the job it picked up, so a fix
+  there is the kind of change a heavy queue waits for. On 2026-12-16 the
+  merge-group lease class (#1934) was ordinary and waited the 3 h bound in the
+  backlog it was merged to relieve;
 - riders that change nothing a host runs: another host's profile, the
   generated `fleet/advertised-labels.json`, `scripts/test_*.py`, `docs/`.
 
@@ -25,7 +32,11 @@ one-host-at-a-time turn.
 
 The scheduler scripts are not inert: the lane renderer and self-update
 import them, so a bad change there runs in the host's own update. That is
-acceptable because this class only moves the drain earlier. The changed
+acceptable because this class only moves the drain earlier. The admission
+code runs on every lease, so a bad change there can refuse jobs; it gets the
+same soak, green checks, validate, install and rollback as any commit, and
+the provider's runner (`runner.sh`) stays ordinary because nearly every
+runner change would otherwise qualify. The changed
 script still has to pass the soak, green checks on main and the target's
 validate and install before any host runs it, and a failed install rolls
 back as for any other commit.
@@ -51,6 +62,11 @@ CAPACITY_SCRIPTS = frozenset({
     "scripts/slot_priority.py",
     "scripts/slot_demand.py",
     "scripts/queue_scan.py",
+})
+ADMISSION_PATHS = frozenset({
+    "providers/common/vm-lease.lib.sh",
+    "scripts/leases.py",
+    "scripts/fair_share.py",
 })
 RIDERS = frozenset({"fleet/advertised-labels.json"})
 # The smallest bound a profile may set. Any edit to the host's own profile is
@@ -80,7 +96,8 @@ def is_capacity(paths: Iterable[str], host_profile: Optional[str]) -> bool:
         if not path:
             continue
         seen = True
-        if path in CAPACITY_SCRIPTS or (host_profile is not None and path == host_profile):
+        if (path in CAPACITY_SCRIPTS or path in ADMISSION_PATHS
+                or (host_profile is not None and path == host_profile)):
             hit = True
         elif not _is_rider(path):
             return False
