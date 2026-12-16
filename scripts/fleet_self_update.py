@@ -3311,10 +3311,13 @@ URGENT_DEPLOY_MARK = "urgent deploy"
 
 def last_urgent_drain_at(state_dir: Path) -> float:
     """When this host last drained for an urgent deploy: the newest apply
-    receipt whose queue-light step names it. 0.0 when it never has."""
+    receipt whose queue-light step names it and that drained. A pass refused
+    before the drain (a slow store volume) leaves the window unspent. 0.0
+    when it never has."""
     return max((_ts(value.get("started_at") or "") or 0.0
                 for _, value in _attempts(state_dir)
                 if value.get("mode") == "apply"
+                and any(step.get("step") == "drain" for step in value.get("steps") or ())
                 and any(step.get("step") == "queue-light"
                         and URGENT_DEPLOY_MARK in str(step.get("detail") or "")
                         for step in value.get("steps") or ())),
@@ -3375,6 +3378,19 @@ def urgency(cfg: Config, sys_: System, installed: str, target: str, now: float) 
 
     matched, more = urgent_deploy.match(entries, commits, now, tart_version=tart_version,
                                         deployed=deployed)
+    # An entry cannot list the change that adds it: a PR naming its own
+    # number would certify itself. Unread means not urgent.
+    for entry in list(matched):
+        if not entry.get("commit"):
+            continue
+        names = sys_.run([*git, "diff", "--name-only", "--no-renames",
+                          f"{entry['commit']}^1", entry["commit"]])
+        if names.rc != 0 or str(urgent_deploy.MANIFEST) in names.out.split():
+            matched.remove(entry)
+            more.append(f"{urgent_deploy.describe(entry)} ignored: "
+                        + ("its diff is unread" if names.rc != 0 else
+                           f"it adds its own entry to {urgent_deploy.MANIFEST}; list it "
+                           "from a later PR"))
     used = last_urgent_drain_at(cfg.state_dir)
     spent = used if used > 0 and now - used < cfg.queue_heavy_max_defer_seconds else 0.0
     return Urgency(matched, notes + more, spent)
@@ -5445,12 +5461,11 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
             receipt.step("queue-light", f"{why_light}; {URGENT_DEPLOY_MARK}: {urgent.names()} "
                          f"is listed in {urgent_deploy.MANIFEST}, so it drains anyway")
             print(f"self-update: urgent deploy: {urgent.names()}")
-            if apply:
-                import host_off  # noqa: PLC0415 - sibling module; owns the event log format
-                host_off.event(cfg.state_dir, "urgent_deploy",
-                               f"draining past a heavy queue for {urgent.names()}"[:300],
-                               {**urgent_deploy.event_fields(urgent.matched, target),
-                                "host_id": me, "queue": why_light[:200]}, sys_.now())
+            # The event is written when the turn starts (Run._update), so a
+            # pass refused after this point logs none.
+            receipt.value["urgent_deploy"] = {
+                **urgent_deploy.event_fields(urgent.matched, target),
+                "host_id": me, "queue": why_light[:200]}
         elif capacity_sha is not None and capacity_waited >= capacity_cap and not capacity_spent:
             receipt.step("queue-light", f"{why_light}; {capacity_sha[:12]} changes this host's "
                          f"capacity or priority ({CAPACITY_FAST_PATH_MARK}) and has waited "
@@ -6126,6 +6141,14 @@ class Run:
         return True
 
     def _update(self) -> None:
+        urgent = self.receipt.value.get("urgent_deploy")
+        if isinstance(urgent, dict):
+            import host_off  # noqa: PLC0415 - sibling module; owns the event log format
+            names = ", ".join(f"{urgent_deploy.describe(entry)} ({entry.get('reason')})"
+                              for entry in urgent.get("entries") or ())
+            host_off.event(self.cfg.state_dir, "urgent_deploy",
+                           f"taking the update turn past a heavy queue for {names}"[:300],
+                           urgent, self.sys.now())
         if self.held:
             self._update_held()
             return

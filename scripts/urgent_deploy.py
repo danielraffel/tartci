@@ -19,7 +19,7 @@ An entry names its change in one of three ways:
   ride along and must then agree with the commit's subject
   ("Merge pull request #N from ..."), or the entry is ignored.
 - `pr` alone: resolved to the first-parent commit in the update's range whose
-  subject is "Merge pull request #N from ..." (or ends in "(#N)").
+  subject is "Merge pull request #N from ...".
 - `tart`: a Tart version. It applies while this turn upgrades Tart to that
   version from the pin in `fleet/tart.toml`, so a Tart bump can be rolled out
   the same way.
@@ -44,9 +44,11 @@ Why reading the manifest from the target is safe. Self-update reads the file
 from the target generation's checkout, as deploy_class classifies a range from
 the target's own copy. An entry reaches main only through a reviewed PR, so it
 is not self-certified the way a commit trailer would be. A merge commit's sha
-does not exist until it merges, so an entry for it is always a later reviewed
-PR, and that PR must itself soak and pass checks before any host reads it from
-a target. Urgency only moves the drain earlier: every check that decides
+does not exist until it merges, and self-update ignores an entry whose commit
+itself changes the manifest (a PR naming its own number), so an entry is always
+a later reviewed PR. That PR must itself soak and pass checks before any host
+reads it from a target, and a host must already run a generation that knows
+the manifest. Urgency only moves the drain earlier: every check that decides
 whether the target is safe to install still runs.
 """
 
@@ -66,7 +68,6 @@ MAX_LIFETIME_SECONDS = 7 * 86400
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _VERSION = re.compile(r"\d+\.\d+\.\d+")
 _MERGE_SUBJECT = re.compile(r"^Merge pull request #(\d+) from ")
-_SQUASH_SUBJECT = re.compile(r"\(#(\d+)\)\s*$")
 
 
 def _epoch(value: Any) -> Optional[float]:
@@ -151,7 +152,7 @@ def describe(entry: dict) -> str:
 
 
 def _subject_pr(subject: str) -> Optional[int]:
-    found = _MERGE_SUBJECT.match(subject) or _SQUASH_SUBJECT.search(subject)
+    found = _MERGE_SUBJECT.match(subject)
     return int(found.group(1)) if found else None
 
 

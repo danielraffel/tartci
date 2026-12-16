@@ -174,11 +174,12 @@ class UrgentDeployTests(harness.Base):
 
     # The per-window limit.
 
-    def urgent_receipt(self, started: float) -> None:
+    def urgent_receipt(self, started: float, drained: bool = True) -> None:
         name = self.cfg.state_dir / "attempts" / "urgent.json"
         su._write_json(name, {
             "mode": "apply", "started_at": su._iso(started), "finished_at": su._iso(started + 600),
-            "steps": [{"step": "queue-light", "detail": f"30 queued; {su.URGENT_DEPLOY_MARK}: x"}]})
+            "steps": [{"step": "queue-light", "detail": f"30 queued; {su.URGENT_DEPLOY_MARK}: x"},
+                      *([{"step": "drain", "detail": "draining"}] if drained else [])]})
         os.utime(name, (0, 0))
 
     def test_one_urgent_drain_per_heavy_queue_window(self) -> None:
@@ -196,6 +197,30 @@ class UrgentDeployTests(harness.Base):
         self.sys.peer_markers["m5"] = {"host_id": "m5", "target": T_OLD, "ts": NOW - 60}
         self.assertEqual(su.EXIT_DEFERRED, self.apply())
         self.assertFalse((self.cfg.state_dir / "waiting.json").exists())
+
+    def test_an_urgent_pass_refused_before_the_drain_does_not_spend_the_window(self) -> None:
+        # A slow store volume refuses after the queue-light step: no drain,
+        # so the next pass still drains for the entry.
+        self.urgent_receipt(NOW - 3600, drained=False)
+        self.manifest(entry(T_OLD))
+        self.assertDrainedAnyway(self.apply())
+
+    def test_a_refused_urgent_pass_logs_no_event(self) -> None:
+        self.manifest(entry(T_OLD))
+        self.sys.peer_markers["m5"] = {"host_id": "m5", "target": T_OLD, "ts": NOW - 60}
+        self.assertDeferred(self.apply())
+        self.assertEqual([], self.events())
+
+    def test_an_entry_cannot_list_the_change_that_adds_it(self) -> None:
+        self.manifest({"pr": 1935, "reason": "self", "expires": su._iso(NOW + DAY)})
+        self.sys.log_lines = f"{T_OLD} Merge pull request #1935 from someone/branch\n"
+        self.sys.diff_names[T_OLD] = ["scripts/runner.sh", str(ud.MANIFEST)]
+        urgent = su.urgency(self.cfg, self.sys, INSTALLED, T_OLD, NOW)
+        self.assertFalse(urgent.applies)
+        self.assertIn("adds its own entry", "; ".join(urgent.notes))
+        # Control, same instrument: the fix alone, listed by a later PR.
+        self.sys.diff_names[T_OLD] = ["scripts/runner.sh"]
+        self.assertTrue(su.urgency(self.cfg, self.sys, INSTALLED, T_OLD, NOW).applies)
 
     def test_an_urgent_drain_older_than_the_window_does_not_count(self) -> None:
         # Control, same instrument.
@@ -256,8 +281,9 @@ class MatchTests(unittest.TestCase):
         commits = [(self.MERGE, "Merge pull request #1935 from a/b")]
         matched, _ = ud.match(self.entries(entry(pr=1935)), commits, NOW)
         self.assertEqual(self.MERGE, matched[0]["commit"])
-        squash = [(self.MERGE, "Judge the VM disk floor on the Tart store (#1935)")]
-        self.assertEqual(1, len(ud.match(self.entries(entry(pr=1935)), squash, NOW)[0]))
+        # A revert or a PR-internal commit that names #1935 is not its merge.
+        revert = [(self.MERGE, 'Revert "Judge the VM disk floor on the Tart store (#1935)"')]
+        self.assertEqual([], ud.match(self.entries(entry(pr=1935)), revert, NOW)[0])
         matched, notes = ud.match(self.entries(entry(self.MERGE, pr=1934)), commits, NOW)
         self.assertEqual([], matched)
         self.assertIn("merges #1935, not #1934", notes[0])
