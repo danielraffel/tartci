@@ -115,8 +115,11 @@ class FakeSystem(su.System):
         self.peer_halted: set[str] = set()   # peers whose self-update halted on failures
         self.published = json.loads(json.dumps(PUBLISHED))
         self.checks: dict[str, list] = {}
+        self.check_pages: dict[tuple[str, int], list] = {}
         self.workflow_runs: dict[str, list] = {}   # sha -> actions/runs entries
+        self.workflow_pages: dict[tuple[str, int], list] = {}
         self.workflow_jobs: dict[tuple[int, int], list] = {}  # (run id, attempt) -> jobs
+        self.workflow_job_pages: dict[tuple[int, int, int], list] = {}
         self.signing_rc = 0
         self.locked = False          # dedicated keychain locked in this session
         self.unlocked = False
@@ -328,18 +331,32 @@ class FakeSystem(su.System):
                 return su.Result(1, "", "not found")
             if "/actions/runs?head_sha=" in a[2]:
                 sha = a[2].split("head_sha=")[1].split("&")[0]
-                if sha not in self.workflow_runs:
+                page_match = re.search(r"(?:^|&)page=(\d+)", a[2])
+                page = int(page_match.group(1)) if page_match else 1
+                if (sha not in self.workflow_runs
+                        and (sha, page) not in self.workflow_pages):
                     return su.Result(1, "", "not recorded")
-                return ok(json.dumps({"workflow_runs": self.workflow_runs[sha]}))
-            if "/actions/runs/" in a[2] and "/attempts/" in a[2] and a[2].endswith("/jobs?per_page=100"):
+                runs = self.workflow_pages.get((sha, page),
+                                                self.workflow_runs.get(sha, []) if page == 1 else [])
+                return ok(json.dumps({"workflow_runs": runs}))
+            if "/actions/runs/" in a[2] and "/attempts/" in a[2] and "/jobs?per_page=100" in a[2]:
                 parts = a[2].split("/")
                 run_id = int(parts[parts.index("runs") + 1])
                 attempt = int(parts[parts.index("attempts") + 1])
-                return ok(json.dumps({"jobs": self.workflow_jobs.get((run_id, attempt), [])}))
+                page_match = re.search(r"(?:^|&)page=(\d+)", a[2])
+                page = int(page_match.group(1)) if page_match else 1
+                jobs = self.workflow_job_pages.get(
+                    (run_id, attempt, page),
+                    self.workflow_jobs.get((run_id, attempt), []) if page == 1 else [])
+                return ok(json.dumps({"jobs": jobs}))
             if "check-runs" in a[2]:
                 sha = a[2].split("/commits/")[1].split("/")[0]
-                runs = self.checks.get(sha, [{"name": "lint", "status": "completed",
-                                              "conclusion": "success"}])
+                page_match = re.search(r"(?:^|&)page=(\d+)", a[2])
+                page = int(page_match.group(1)) if page_match else 1
+                runs = self.check_pages.get(
+                    (sha, page),
+                    self.checks.get(sha, [{"name": "lint", "status": "completed",
+                                           "conclusion": "success"}]) if page == 1 else [])
                 return ok(json.dumps({"check_runs": runs}))
             if "/commits/" not in a[2]:
                 return ok(json.dumps({"full_name": self.api_repository}))
@@ -5934,8 +5951,8 @@ class ChecksAndTargetTests(Base):
                    "check_suite": {"id": 7}}
         self.sys.checks[T_OLD] = [lint, verdict]
         self.sys.workflow_runs[T_OLD] = [
-            {"event": "push", "check_suite_id": 1},
-            {"event": "issue_comment", "check_suite_id": 7},
+            {"event": "push", "check_suite_id": 1, "head_sha": T_OLD},
+            {"event": "issue_comment", "check_suite_id": 7, "head_sha": T_OLD},
         ]
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD), (True, "all checks green"))
         # The same run from a push is the commit's own check, and holds it.
@@ -5947,7 +5964,8 @@ class ChecksAndTargetTests(Base):
         self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
         # Only pull-request judgements on a commit is not a green commit.
         self.sys.checks[T_OLD] = [verdict]
-        self.sys.workflow_runs[T_OLD] = [{"event": "issue_comment", "check_suite_id": 7}]
+        self.sys.workflow_runs[T_OLD] = [{"event": "issue_comment", "check_suite_id": 7,
+                                          "head_sha": T_OLD}]
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                          (False, "no check runs recorded"))
 
@@ -6015,6 +6033,97 @@ class ChecksAndTargetTests(Base):
                                    "id": 153438210177, "check_suite": {"id": 134617121180}}]
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                          (False, "not green: python-floor=in_progress"))
+
+    def test_checks_green_rejects_failed_api_reads_even_with_parseable_output(self) -> None:
+        stuck = {"name": "python-floor", "status": "in_progress", "conclusion": "success",
+                 "completed_at": "2026-12-16T13:00:58Z", "id": 153438210177,
+                 "check_suite": {"id": 134617121180}}
+        check_payload = json.dumps({"check_runs": [stuck]})
+        workflow_payload = json.dumps({"workflow_runs": [{
+            "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
+            "status": "completed", "conclusion": "success", "run_attempt": 2,
+        }]})
+        jobs_payload = json.dumps({"jobs": [{
+            "id": 153438210177,
+            "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+            "status": "completed", "conclusion": "success",
+            "completed_at": "2026-12-16T13:00:58Z",
+        }]})
+        # A failed command must not be treated as a successful JSON read.
+        self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(1, check_payload, "jobs read failed")]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+        self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(0, check_payload),
+            su.Result(1, workflow_payload, "workflow read failed")]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+        self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(0, check_payload), su.Result(0, workflow_payload),
+            su.Result(1, jobs_payload, "jobs read failed")]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+    def test_checks_green_reads_later_pages_and_rejects_incomplete_inventory(self) -> None:
+        first_page = [{"name": f"check-{i}", "status": "completed", "conclusion": "success"}
+                      for i in range(100)]
+        self.sys.check_pages[(T_OLD, 1)] = first_page
+        self.sys.check_pages[(T_OLD, 2)] = [{"name": "late-failure", "status": "completed",
+                                            "conclusion": "failure"}]
+        green, reason = su.checks_green(self.cfg, self.sys, T_OLD)
+        self.assertFalse(green)
+        self.assertIn("late-failure=failure", reason)
+
+        self.sys.check_pages.clear()
+        self.sys.repository_failures[su.DEFAULT_REPOSITORY] = [
+            su.Result(0, json.dumps({"check_runs": first_page})),
+            su.Result(1, json.dumps({"check_runs": [{"name": "late-failure",
+                                                      "status": "completed",
+                                                      "conclusion": "failure"}]}),
+                      "page two unavailable"),
+        ]
+        self.assertFalse(su.checks_green(self.cfg, self.sys, T_OLD)[0])
+
+    def test_checks_green_malformed_records_are_unverified_not_exceptions(self) -> None:
+        self.sys.checks[T_OLD] = [
+            [],
+            {"name": "bad-suite", "status": "completed", "conclusion": "success",
+             "check_suite": []},
+            {"name": "bad-id", "status": "in_progress", "conclusion": "success",
+             "completed_at": "2026-12-16T13:00:58Z", "id": [],
+             "check_suite": {"id": {}}},
+        ]
+        green, reason = su.checks_green(self.cfg, self.sys, T_OLD)
+        self.assertFalse(green)
+        self.assertIn("<malformed>=unverified", reason)
+
+    def test_stale_check_accepts_skipped_or_neutral_job_when_workflow_succeeds(self) -> None:
+        for conclusion in ("skipped", "neutral"):
+            stuck = {"name": "optional", "status": "in_progress", "conclusion": conclusion,
+                     "completed_at": "2026-12-16T13:00:58Z", "id": 153438210177,
+                     "check_suite": {"id": 134617121180}}
+            self.sys.checks[T_OLD] = [stuck]
+            self.sys.workflow_runs[T_OLD] = [{
+                "id": 49802549876, "check_suite_id": 134617121180, "head_sha": T_OLD,
+                "status": "completed", "conclusion": "success", "run_attempt": 2,
+            }]
+            self.sys.workflow_jobs[(49802549876, 2)] = [{
+                "id": 153438210177,
+                "check_run_url": "https://api.github.com/repos/Generous-Corp/tartci/check-runs/153438210177",
+                "status": "completed", "conclusion": conclusion,
+                "completed_at": "2026-12-16T13:00:58Z",
+            }]
+            self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                             (True, "all checks green"))
+
+    def test_pull_request_filter_requires_exact_sha(self) -> None:
+        verdict = {"name": "review-verdict", "status": "in_progress", "conclusion": None,
+                   "check_suite": {"id": 7}}
+        self.sys.checks[T_OLD] = [verdict]
+        self.sys.workflow_runs[T_OLD] = [{"event": "issue_comment", "check_suite_id": 7,
+                                          "head_sha": "f" * 40}]
+        self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                         (False, "not green: review-verdict=in_progress"))
 
     def test_default_path_falls_back_to_soaked_green_and_records_skipped(self) -> None:
         self.sys.log_lines = f"{T_NEW} {int(NOW - 7200)}\n{T_OLD} {int(NOW - 9000)}\n"
