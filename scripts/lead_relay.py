@@ -58,14 +58,18 @@ def _write(state: Path, receipt: dict) -> None:
 
 
 def page(state: Path, host: str, alarm_class: str, text: str, *, now: float | None = None,
-         send: Callable[[Sequence[str], str], tuple[int, str]] | None = None) -> dict:
-    """Page once per host/class, then at most once every 24 hours while open."""
+         send: Callable[[Sequence[str], str], tuple[int, str]] | None = None,
+         repeat_seconds: float = REPEAT_SECONDS) -> dict:
+    """Page once per host/class, then at most once every `repeat_seconds`
+    (24 hours unless the caller says otherwise) while open."""
     with _locked(state):
-        return _page_locked(state, host, alarm_class, text, now=now, send=send)
+        return _page_locked(state, host, alarm_class, text, now=now, send=send,
+                            repeat_seconds=repeat_seconds)
 
 
 def _page_locked(state: Path, host: str, alarm_class: str, text: str, *, now: float | None,
-                 send: Callable[[Sequence[str], str], tuple[int, str]] | None) -> dict:
+                 send: Callable[[Sequence[str], str], tuple[int, str]] | None,
+                 repeat_seconds: float = REPEAT_SECONDS) -> dict:
     now = time.time() if now is None else now
     key = f"{host}:{alarm_class}"
     try:
@@ -75,7 +79,7 @@ def _page_locked(state: Path, host: str, alarm_class: str, text: str, *, now: fl
     if saved.get("key") == key:
         last = [float(saved[k]) for k in ("sent_at", "failed_at")
                 if isinstance(saved.get(k), (int, float))]
-        if last and now - max(last) < REPEAT_SECONDS:
+        if last and now - max(last) < repeat_seconds:
             return {"sent": False, "skipped": "daily limit"}
     argv = command()
     if argv is None:
