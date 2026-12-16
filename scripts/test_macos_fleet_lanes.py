@@ -85,7 +85,20 @@ def copy_support_cohort(root: Path) -> None:
         shutil.copy2(ROOT / name, target)
 
 
+def _ignore_host_disk(case: unittest.TestCase) -> None:
+    """fleet_readiness reads the test host's own volumes (disk_pressure), so
+    these readiness tests failed on m5studio once its home volume crossed the
+    raw-free floor (17 GiB free, 2026-12-16). They test lane state, not the
+    host's disk; test_disk_pressure_purgeable covers disk_pressure itself."""
+    patcher = mock.patch.object(fleet, "disk_pressure", return_value=[])
+    patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 class MacosFleetLaneTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        _ignore_host_disk(self)
 
     def test_loaded_snapshot_subset_is_accepted_only_when_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4249,6 +4262,9 @@ class ServingBlockedTests(unittest.TestCase):
     an ephemeral fleet, and only a long run of work entries that served nothing
     is a fault.
     """
+
+    def setUp(self) -> None:
+        _ignore_host_disk(self)
 
     def _readiness(self, extra_state: dict, disk_receipt: dict | None = None,
                    **kwargs) -> dict:
