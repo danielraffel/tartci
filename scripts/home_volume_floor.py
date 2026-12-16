@@ -37,8 +37,13 @@ import json
 import os
 import pathlib
 import shutil
+import sys
 import tempfile
+import types
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import disk_available  # noqa: E402
 
 GIB = 1024 ** 3
 MIN_FLOOR = 30 * GIB
@@ -84,7 +89,17 @@ def device_of(path: str) -> str:
 
 
 def volume_usage(path: str) -> Any:
-    return shutil.disk_usage(path)
+    """Total and available bytes, counting what macOS can purge.
+
+    Raw statfs free space misses macOS-purgeable space (disk_available.py),
+    which once refused leases on a volume with hundreds of GB available.
+    `free_source` says which number was used.
+    """
+    usage = shutil.disk_usage(path)
+    measured = disk_available.measure(path, usage.free, usage.total, timeout=10,
+                                      raw_floor=disk_available.admission_raw_floor_bytes())
+    return types.SimpleNamespace(total=usage.total, free=measured["available_bytes"],
+                                 free_source=measured["free_source"])
 
 
 def judge(home: str, store_dir: pathlib.Path, now: float, *, store_device: str,
@@ -106,6 +121,7 @@ def judge(home: str, store_dir: pathlib.Path, now: float, *, store_device: str,
             return dict(result, state="same_device")
         disk = usage(home)
         total, free = int(disk.total), int(disk.free)
+        source = getattr(disk, "free_source", "df")
     except (OSError, ValueError) as exc:
         saved["unread_since"] = saved.get("unread_since") or now
         saved["unread_reason"] = f"{type(exc).__name__}: {exc}"
@@ -124,7 +140,8 @@ def judge(home: str, store_dir: pathlib.Path, now: float, *, store_device: str,
                  last={"at": now, "free_bytes": free, "floor_bytes": floor,
                        "total_bytes": total, "fill_rate_bps": rate, "below": below})
     _write(path, saved)
-    return dict(result, state="below" if below else "ok", free_bytes=free, floor_bytes=floor,
+    return dict(result, state="below" if below else "ok", free_bytes=free, free_source=source,
+                floor_bytes=floor,
                 total_bytes=total, fill_rate_bps=rate, device_id=dev,
                 consecutive_denials=saved["consecutive_denials"])
 

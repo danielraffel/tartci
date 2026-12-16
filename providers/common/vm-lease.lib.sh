@@ -47,7 +47,7 @@ tartci_prepare_disk_root_observed(){
 
 tartci_check_disk_floor_observed(){
   local path="$1" provider="$2" lane="$3" runner="$4" floor_gb avail_kb floor_kb reason
-  local probe_path="" device_id="" attempt_json=""
+  local probe_path="" device_id="" attempt_json="" free_source="df" measured=""
   TARTCI_LAST_DISK_ADMISSION_ATTEMPT_JSON=""
   if ! floor_gb="$(tartci_disk_gb_or_zero TARTCI_VM_DISK_FREE_FLOOR_GB "${TARTCI_VM_DISK_FREE_FLOOR_GB:-25}" 25)"; then
     [ -n "${TARTCI_DISK_DENIAL_RECEIPT_DIR:-}" ] && python3 "$TARTCI_ROOT/scripts/disk_denial_receipt.py" \
@@ -75,7 +75,18 @@ PY
       reason=disk_probe_failed
       avail_kb=""
     else
-      avail_kb="$(df -Pk "$probe_path" 2>/dev/null | awk 'NR==2 {print $4}')"
+      # Free plus what macOS can purge (scripts/disk_available.py): raw df
+      # misses purgeable space and once refused every lease on a volume with
+      # 500 GB available. df is the fallback when the helper cannot run.
+      measured="$(python3 "$TARTCI_ROOT/scripts/disk_available.py" admission-kb "$probe_path" 2>/dev/null || true)"
+      avail_kb="${measured%%$'\t'*}"
+      case "$measured" in *$'\t'*) free_source="${measured#*$'\t'}" ;; esac
+      case "$avail_kb" in
+        ''|*[!0-9]*)
+          free_source="df"
+          avail_kb="$(df -Pk "$probe_path" 2>/dev/null | awk 'NR==2 {print $4}')"
+          ;;
+      esac
     fi
     case "$avail_kb" in
       ''|*[!0-9]*) reason=disk_probe_failed ;;
@@ -87,16 +98,17 @@ PY
     esac
   fi
   if [ "$reason" = disk_capacity_insufficient ]; then
-    attempt_json="$(python3 - "$probe_path" "$device_id" "$volume_path" "$volume_name" "$((avail_kb * 1024))" "$((floor_gb * 1024 * 1024 * 1024))" <<'PY'
+    attempt_json="$(python3 - "$probe_path" "$device_id" "$volume_path" "$volume_name" "$((avail_kb * 1024))" "$((floor_gb * 1024 * 1024 * 1024))" "$free_source" <<'PY'
 import json, sys
 path, device, volume, volume_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-free, floor = int(sys.argv[5]), int(sys.argv[6])
+free, floor, free_source = int(sys.argv[5]), int(sys.argv[6]), sys.argv[7]
 print(json.dumps({
     "ok": False, "reason": "disk_capacity_exceeded",
     "exceeded_axis": {"cores": False, "memory": False, "disk": True},
     "disk": {"probe_path": path, "reservation_path": path,
              "volume_path": volume, "volume_name": volume_name,
-             "device_id": device, "free_bytes": free, "reserved_bytes": 0,
+             "device_id": device, "free_bytes": free, "free_source": free_source,
+             "reserved_bytes": 0,
              "requested_bytes": 0, "floor_bytes": floor,
              "required_bytes": floor, "available_after_reservations_bytes": free},
 }, separators=(",", ":")))

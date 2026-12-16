@@ -124,6 +124,41 @@ class Selection(Fixture):
         for path in kept:
             self.assertTrue(path.exists(), path)
 
+    def test_vellum_test_scratch_is_removed_when_idle(self):
+        # Shapes seen on m5studio: Node mkdtemp (6-char suffix) and longer ones.
+        made = [self.make("user_tmp", name) for name in (
+            "vellum-installed-sdk-0HIbnc",
+            "vellum-source-map-fixture-2tFCTT",
+            "vellum-ui-bundle-a1b2c3",
+            "vellum-fake-tool-rlld9oro",
+        )]
+        report = self.scan()
+        self.assertEqual(report["removed"], len(made), report)
+        self.assertEqual(report["by_pattern"]["vellum-test:user_tmp"]["removed"], len(made))
+        for path in made:
+            self.assertFalse(path.exists(), path)
+
+    def test_vellum_fresh_open_fixed_and_off_root_scratch_stays(self):
+        fresh = self.make("user_tmp", "vellum-installed-sdk-1JD6GV", hours=2)
+        opened = self.make("user_tmp", "vellum-source-map-fixture-Q9wErT")
+        named = self.make("user_tmp", "vellum-installed-sdk-2UMJX8")
+        fixed = [self.make("user_tmp", name) for name in (
+            "vellum-ds-store", "vellum-installed-sdk-tbicsj")]  # no digit/capital: a word
+        off_root = self.make("private_tmp", "vellum-ds-control.P82Neo")
+        report = self.scan(opened=[str(opened / "payload")],
+                           texts=[f"node test.js VELLUM_SDK={named}"])
+        for path in (fresh, opened, named, *fixed, off_root):
+            self.assertTrue(path.exists(), path)
+        self.assertEqual(report["removed"], 0, report)
+        self.assertEqual(report["kept"], {"recent": 1, "open_files": 1, "named_by_process": 1})
+
+    def test_product_patterns_are_data_driven(self):
+        self.assertIn("vellum", sd.MKDTEMP_PRODUCTS)
+        self.assertEqual(sd.PULP_MKDTEMP, sd.product_mkdtemp("pulp"))
+        names = {p.name for p in sd.PATTERNS}
+        for product in sd.MKDTEMP_PRODUCTS:
+            self.assertIn(f"{product}-test:user_tmp", names)
+
     def test_derived_data_needs_two_weeks_idle_even_under_pressure(self):
         fresh = self.make("derived_data", "cmux-begnpxtmcrbvxrcrqeplcypfldvl", hours=13 * 24)
         stale = self.make("derived_data", "cmux-subrouter-goal-copy", hours=15 * 24)

@@ -84,6 +84,7 @@ def _receipt(attempt: dict[str, Any], args: argparse.Namespace) -> dict[str, Any
         "volume_name": disk.get("volume_name"),
         "device_id": disk.get("device_id"),
         "free_bytes": disk.get("free_bytes"),
+        "free_source": disk.get("free_source"),
         "reserved_bytes": disk.get("reserved_bytes"),
         "available_after_reservations_bytes": disk.get("available_after_reservations_bytes"),
         "floor_bytes": disk.get("floor_bytes", attempt.get("disk_floor_bytes")),

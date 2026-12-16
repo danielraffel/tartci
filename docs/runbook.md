@@ -4727,6 +4727,18 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   `TARTCI_{MACOS,LINUX,WIN}_VM_DISK_GROWTH_GB`. Zero or `false`/`off`/`no`
   disables growth charging or the floor respectively; this is the rollback,
   but it restores the old concurrent-admission race and should be temporary.
+
+  On macOS every admission floor (the VM floor check, the lease disk axis and
+  the home-volume floor) measures free space the way macOS counts it: free plus
+  purgeable (`volumeAvailableCapacityForImportantUsage`, read by
+  `scripts/disk_available.py`). `df` reads only the free blocks, and macOS keeps
+  those low on purpose (14 GB raw beside 516 GB available on one host). Raw free
+  space under `TARTCI_DISK_RAW_FLOOR_GB` (default 5) is taken as it is, to cover
+  the lag before macOS purges. Denial receipts record `free_source`:
+  `important_usage`, `df` (no macOS reading; Linux, or the helper failed) or
+  `raw_floor`. `TARTCI_DISK_PURGEABLE=0` turns the macOS reading off.
+  Readiness and reclaim keep the 20 GiB raw floor.
+
   Existing core/memory leases remain readable. A live legacy **VM** lease has
   unknown disk growth, so new VM admission fails closed until that VM finishes
   and its supervisor is restarted on the upgraded tartci snapshot; native build

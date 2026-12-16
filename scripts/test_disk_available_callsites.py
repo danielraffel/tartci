@@ -4,7 +4,8 @@
 statfs omits space macOS can purge on demand (m5studio: 49 GB raw free,
 560 GB for important usage), so a lease was refused and reclaim fell back to
 its 7-day age gate on a volume with room. Each call site now takes
-disk_available's number, keeps the 20 GiB raw floor, and falls back to the raw
+disk_available's number, keeps a raw floor (20 GiB for reclaim and readiness,
+5 GiB for admission), and falls back to the raw
 figure when the macOS reading is unavailable.
 """
 
@@ -131,9 +132,12 @@ class LeaseDiskTests(Purgeable):
         self.assertEqual(result["raw_free_bytes"], 49 * GIB)
         self.assertEqual(result["important_free_bytes"], 560 * GIB)
 
-    def test_raw_free_under_the_floor_gets_no_purgeable_credit(self) -> None:
+    def test_raw_free_under_the_admission_floor_gets_no_purgeable_credit(self) -> None:
+        # Leases use the 5 GiB admission raw floor, not the 20 GiB readiness
+        # floor: 15 GiB raw counts the purgeable space, 3 GiB does not.
         self.important(900)
-        self.assertEqual(self.probe(15)["free_bytes"], 15 * GIB)
+        self.assertEqual(self.probe(15)["free_bytes"], 900 * GIB)
+        self.assertEqual(self.probe(3)["free_bytes"], 3 * GIB)
 
     def test_helper_failure_uses_the_raw_number(self) -> None:
         self.important(None)

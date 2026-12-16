@@ -65,13 +65,16 @@ def _disk_probe_impl(
             )
     usage = shutil.disk_usage(requested)
     # Free plus what macOS can purge (disk_available.py); raw free under the
-    # floor is taken as it is. A bounded swift read, inside this probe's deadline.
+    # admission raw floor is taken as it is. A bounded swift read, inside this
+    # probe's deadline.
     measured = disk_available.measure(requested, usage.free, usage.total,
-                                      timeout=DISK_PROBE_TIMEOUT_S / 2)
+                                      timeout=DISK_PROBE_TIMEOUT_S / 2,
+                                      raw_floor=disk_available.admission_raw_floor_bytes())
     free = measured["available_bytes"]
     return {
         "raw_free_bytes": measured["raw_free_bytes"],
         "important_free_bytes": measured["important_free_bytes"],
+        "free_source": measured["free_source"],
         "device_id": str(device),
         "mount_path": str(mount),
         "reservation_path": str(requested),
@@ -187,6 +190,7 @@ def disk_capacity(
         "mount_path": probe["mount_path"],
         "reservation_path": probe["reservation_path"],
         "free_bytes": probe["free_bytes"],
+        "free_source": probe.get("free_source", "df"),
         "floor_bytes": effective_floor,
         "reserved_bytes": reserved,
         "requested_bytes": requested_bytes,

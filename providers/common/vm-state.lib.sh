@@ -52,9 +52,10 @@ tartci_check_disk_floor(){
   fi
   [ "$floor_gb" -gt 0 ] || return 0
   probe="$path"
-  # Free plus what macOS can purge, with a hard floor on raw free space
+  # Free plus what macOS can purge, with the admission floor on raw free space
   # (scripts/disk_available.py); df is the fallback if that cannot run.
-  avail_kb="$(python3 "${BASH_SOURCE[0]%/*}/../../scripts/disk_available.py" kb "$probe" 2>/dev/null || true)"
+  avail_kb="$(python3 "${BASH_SOURCE[0]%/*}/../../scripts/disk_available.py" admission-kb "$probe" 2>/dev/null || true)"
+  avail_kb="${avail_kb%%$'\t'*}"
   case "$avail_kb" in ''|*[!0-9]*) avail_kb="$(df -Pk "$probe" 2>/dev/null | awk 'NR==2 {print $4}')" ;; esac
   case "$avail_kb" in ''|*[!0-9]*) tartci_vm_state_note "cannot read free disk for $probe"; return 75 ;; esac
   floor_kb=$((floor_gb * 1024 * 1024))
