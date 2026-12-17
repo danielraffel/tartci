@@ -9690,8 +9690,8 @@ class ScanArgsRollbackTests(Base):
         self.assertIn("exit 127", step["detail"])
 
 
-class ScanBlindDemandTests(Base):
-    """Queued demand that only scan-blind lanes serve does not hold an update back."""
+class LaneDemandBase(Base):
+    """A host with pulp-gate (two slots) and vellum-gate lanes and queued demand."""
 
     REGS = [
         {"host_id": "m1", "lane": "pulp-gate", "repo": "Generous-Corp/pulp",
@@ -9752,6 +9752,10 @@ class ScanBlindDemandTests(Base):
         self.assertEqual(self.sys.mutations(), [])
         aside = json.loads((self.cfg.state_dir / su.STEPPED_ASIDE_NAME).read_text())
         self.assertIn("gate queue is heavy", aside["reason"])
+
+
+class ScanBlindDemandTests(LaneDemandBase):
+    """Queued demand that only scan-blind lanes serve does not hold an update back."""
 
     def test_a_blind_lanes_queue_does_not_hold_the_update(self) -> None:
         self.log("vellum-gate", blind=5)
@@ -9836,6 +9840,132 @@ class ScanBlindDemandTests(Base):
         self.demand(4)
         with mock.patch.object(su, "scan_blind_lanes", side_effect=OSError("logs unreadable")):
             self.assertSteppedAside(self.apply())
+
+
+class RefusedLaneDemandTests(LaneDemandBase):
+    """Queued demand that only lanes refused admission serve does not hold an
+    update back (m5studio, 2026-12-16: about 20 h of false disk refusals while
+    the host stepped aside for the queue its lanes could not serve)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("TARTCI_DISK_DENIAL_RECEIPT_DIR", None)
+        self.receipts = self.home / ".tartci" / "state" / "disk-admission"
+
+    def receipt(self, identity: str, *, denied: bool, age: float = 120,
+                runner: str = "") -> Path:
+        self.receipts.mkdir(parents=True, exist_ok=True)
+        runner = runner or f"m1-{identity}-01"
+        path = self.receipts / f"{runner}.disk-admission.json"
+        observed = dt.datetime.fromtimestamp(self.sys.now() - age, dt.timezone.utc)
+        path.write_text(json.dumps({
+            "schema_version": 1, "kind": "tartci.disk-admission",
+            "observed_at": observed.isoformat().replace("+00:00", "Z"),
+            "status": "denied" if denied else "resolved",
+            "reason": "disk_capacity_insufficient" if denied else "lease_acquired",
+            "host": "m1", "provider": "tart-macos", "lane": f"m1-{identity}", "runner": runner,
+        }))
+        return path
+
+    def test_every_serving_slot_refused_drains(self) -> None:
+        self.receipt("pulp-gate", denied=True)
+        self.receipt("pulp-gate-slot2", denied=True, age=600)
+        self.demand(0, pulp=3)
+        self.assertUpdated(self.apply())
+        step = self.queue_step()
+        self.assertIn("0 queued gate jobs", step)
+        self.assertIn("queue_excluded_refused_lane: 3 more (100, 101, 102)", step)
+        self.assertIn("pulp-gate: pulp-gate disk_capacity_insufficient 2 min ago, "
+                      "pulp-gate-slot2 disk_capacity_insufficient 10 min ago", step)
+
+    def test_control_no_receipts_steps_aside(self) -> None:
+        self.demand(0, pulp=3)
+        self.assertSteppedAside(self.apply())
+
+    def test_one_healthy_slot_keeps_the_lanes_demand(self) -> None:
+        self.receipt("pulp-gate", denied=True)
+        self.receipt("pulp-gate-slot2", denied=False)
+        self.demand(0, pulp=3)
+        self.assertSteppedAside(self.apply())
+
+    def test_a_slot_without_a_receipt_keeps_the_lanes_demand(self) -> None:
+        self.receipt("pulp-gate", denied=True)
+        self.demand(0, pulp=3)
+        self.assertSteppedAside(self.apply())
+
+    def test_a_refusal_older_than_the_window_counts(self) -> None:
+        self.receipt("pulp-gate", denied=True)
+        self.receipt("pulp-gate-slot2", denied=True,
+                     age=su.QUEUE_REFUSED_LANE_WINDOW_SECONDS + 60)
+        self.demand(0, pulp=3)
+        self.assertSteppedAside(self.apply())
+
+    def test_a_receipt_from_the_future_counts(self) -> None:
+        self.receipt("pulp-gate", denied=True)
+        self.receipt("pulp-gate-slot2", denied=True, age=-3600)
+        self.demand(0, pulp=3)
+        self.assertSteppedAside(self.apply())
+
+    def test_the_newest_receipt_of_a_slot_decides(self) -> None:
+        # A renumbered runner leaves its old receipt: the newer grant wins.
+        self.receipt("pulp-gate", denied=True)
+        self.receipt("pulp-gate-slot2", denied=True, age=900, runner="m1-pulp-gate-slot2-01")
+        self.receipt("pulp-gate-slot2", denied=False, age=60, runner="m1-pulp-gate-slot2-02")
+        self.demand(0, pulp=3)
+        self.assertSteppedAside(self.apply())
+
+    def test_an_unreadable_receipt_counts(self) -> None:
+        self.receipt("pulp-gate", denied=True)
+        self.receipt("pulp-gate-slot2", denied=True).write_text("{not json")
+        self.demand(0, pulp=3)
+        self.assertSteppedAside(self.apply())
+
+    def test_the_refusal_reader_failing_counts_every_job(self) -> None:
+        self.receipt("pulp-gate", denied=True)
+        self.receipt("pulp-gate-slot2", denied=True)
+        self.demand(0, pulp=3)
+        with mock.patch.object(su, "refused_lanes", side_effect=OSError("receipts unreadable")):
+            self.assertSteppedAside(self.apply())
+
+    def test_an_unreadable_install_receipt_counts_every_job(self) -> None:
+        self.receipt("pulp-gate", denied=True)
+        self.receipt("pulp-gate-slot2", denied=True)
+        job = {"id": 1, "hosts": ["m1"], "repo": "Generous-Corp/pulp",
+               "workflow": "Build and Test", "labels": ["self-hosted", "macOS", "pulp-build-vm"]}
+        idle, lanes = su.served_by_refused_lanes_only(self.cfg, "m1", [job], self.sys.now())
+        self.assertEqual((idle, list(lanes)), ([job], ["pulp-gate"]))  # control
+        self.cfg.install_receipt.write_text("{not json")
+        self.assertEqual(su.served_by_refused_lanes_only(self.cfg, "m1", [job], self.sys.now()),
+                         ([], {}))
+
+    def test_a_healthy_lanes_queue_still_counts_beside_a_refused_one(self) -> None:
+        self.receipt("pulp-gate", denied=True)
+        self.receipt("pulp-gate-slot2", denied=True)
+        self.receipt("vellum-gate", denied=False)
+        self.demand(4, pulp=3)
+        self.assertSteppedAside(self.apply())
+
+    def test_another_hosts_receipt_is_not_this_hosts_lane(self) -> None:
+        for identity in ("pulp-gate", "pulp-gate-slot2"):
+            path = self.receipt(identity, denied=True)
+            value = json.loads(path.read_text())
+            value["lane"] = f"m5-{identity}"
+            path.write_text(json.dumps(value))
+        self.demand(0, pulp=3)
+        self.assertSteppedAside(self.apply())
+
+    def test_blind_and_refused_lanes_are_both_set_aside(self) -> None:
+        self.log("vellum-gate", blind=5)
+        self.receipt("pulp-gate", denied=True)
+        self.receipt("pulp-gate-slot2", denied=True)
+        self.demand(4, pulp=3)
+        self.assertUpdated(self.apply())
+        step = self.queue_step()
+        self.assertIn("4 more served only by scan-blind lane(s) vellum-gate", step)
+        self.assertIn("queue_excluded_refused_lane: 3 more", step)
 
 
 
