@@ -6014,7 +6014,7 @@ class ChecksAndTargetTests(Base):
         self.sys.workflow_runs[T_OLD][0]["conclusion"] = "failure"
         self.sys.workflow_jobs[(49802549876, 2)][0]["conclusion"] = "failure"
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
-                         (False, "not green: python-floor=failure"))
+                         (False, "not green: python-floor=in_progress/failure"))
         # A conclusion without completed_at is not proof the run finished.
         self.sys.checks[T_OLD] = [{"name": "python-floor", "status": "in_progress",
                                    "conclusion": "success", "completed_at": None,
@@ -6056,6 +6056,23 @@ class ChecksAndTargetTests(Base):
                                    "id": 153438210177, "check_suite": {"id": 134617121180}}]
         self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
                          (False, "not green: python-floor=in_progress"))
+
+    def test_a_held_run_names_its_status_and_conclusion(self) -> None:
+        # 2026-12-16 the refusal read "not green: python-floor=success" for a
+        # run held back only by its status. Both fields are named now.
+        lint = {"name": "lint", "status": "completed", "conclusion": "success",
+                "id": 11, "check_suite": {"id": 1}}
+        for status, conclusion, label in (
+                ("in_progress", "success", "python-floor=in_progress/success"),
+                ("in_progress", None, "python-floor=in_progress"),
+                ("queued", None, "python-floor=queued"),
+                ("completed", "cancelled", "python-floor=cancelled")):
+            with self.subTest(status=status, conclusion=conclusion):
+                self.sys.checks[T_OLD] = [lint, {"name": "python-floor", "status": status,
+                                                 "conclusion": conclusion, "id": 12,
+                                                 "check_suite": {"id": 1}}]
+                self.assertEqual(su.checks_green(self.cfg, self.sys, T_OLD),
+                                 (False, f"not green: {label}"))
 
     def test_checks_green_rejects_failed_api_reads_even_with_parseable_output(self) -> None:
         stuck = {"name": "python-floor", "status": "in_progress", "conclusion": "success",

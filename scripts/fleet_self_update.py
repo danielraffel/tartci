@@ -1488,12 +1488,23 @@ def checks_green(cfg: Config, sys_: System, sha: str) -> tuple[bool, str]:
                         workflow_identities.add(identity)
                         workflow_jobs[identity] = _workflow_attempt_jobs(
                             cfg, sys_, repository, binding, workflow)
-    bad = [f"{run.get('name', '<malformed>')}={run.get('conclusion') or run.get('status')}"
-           if isinstance(run, dict) else "<malformed>=unverified" for run in runs
+    bad = [run_label(run) if isinstance(run, dict) else "<malformed>=unverified" for run in runs
            if not _check_run_finished(run, workflow_runs, workflow_jobs, repository, sha)
            or not isinstance(run, dict)
            or run.get("conclusion") not in ("success", "skipped", "neutral")]
     return (not bad), ("all checks green" if not bad else "not green: " + ", ".join(bad))
+
+
+def run_label(run: dict) -> str:
+    """`name=conclusion`, `name=status` while it runs, or `name=status/conclusion`
+    when a run that is not completed carries a conclusion. The bare conclusion
+    read "not green: python-floor=success" for a run held back only by its
+    status (2026-12-16)."""
+    name = run.get("name", "<malformed>")
+    status, conclusion = run.get("status"), run.get("conclusion")
+    if conclusion and status != "completed":
+        return f"{name}={status}/{conclusion}"
+    return f"{name}={conclusion or status}"
 
 
 def measure_skew(cfg: Config, sys_: System, installed: str, now: float,
