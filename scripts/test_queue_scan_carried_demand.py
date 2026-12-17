@@ -224,6 +224,50 @@ class CarriedDemandTests(unittest.TestCase):
             self.assertEqual(self._scanner(directory, q, STERILE_CLASS).scan(), 0)
 
 
+PR1197_RUN = 49874660410        # PR run whose GPU proof ran on another host
+PR1197_STERILE_JOB = 153951381592
+
+
+class SterileConsumerTests(unittest.TestCase):
+    """The same drop for a non-GPU class: vellum#1197's sterile-consumer job.
+
+    Its GPU proof ended at 01:07:05Z on another host, which queued the
+    sterile-consumer job. The run was created hours earlier, so on this host it
+    is never newest and is no merge group: only the rotation reads it, and the
+    sterile-consumer tier read zero between those reads while it stayed queued.
+    """
+
+    def _queue(self, now: datetime) -> Queue:
+        q = incident_queue(now, with_newer_prs=True)
+        q.add(PR1197_RUN, 6 * 60 + 15, "pull_request", "queued",
+              [_job(153694026697, "completed", "vellum-build-macos"),
+               _job(PR1197_STERILE_JOB, "queued", "vellum-sterile-consumer")])
+        # The two merge groups' sterile jobs have been served; only #1197's waits.
+        for run_id, gpu in ((SERVED_A, 153945856167), (SERVED_B, 153947806604)):
+            q.jobs[run_id] = [_job(gpu, "completed", "vellum-build-macos-merge-group")]
+        return q
+
+    def _counts(self, refreshes: int, **overrides: Any) -> List[int]:
+        now = datetime.now(timezone.utc)
+        q = self._queue(now)
+        with tempfile.TemporaryDirectory() as directory:
+            return [CarriedDemandTests()._scanner(
+                directory, q, STERILE_CLASS, **overrides).scan()
+                for _ in range(refreshes)]
+
+    def test_once_read_the_sterile_job_is_demand_on_every_later_refresh(self) -> None:
+        counts = self._counts(refreshes=80)
+        self.assertIn(1, counts, counts)
+        first = counts.index(1)
+        self.assertEqual(counts[first:], [1] * (80 - first), counts)
+
+    def test_control_without_the_carry_it_drops_after_its_read(self) -> None:
+        counts = self._counts(refreshes=80, carry_queued_reads=0)
+        self.assertIn(1, counts, counts)
+        first = counts.index(1)
+        self.assertIn(0, counts[first:], counts)
+
+
 def setUpModule() -> None:
     helpers.setUpModule()
 
