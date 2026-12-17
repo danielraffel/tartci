@@ -3248,10 +3248,18 @@ fleet`), and check GitHub's job history against it with
   fast-path drain per `queue_heavy_max_defer_seconds` window (counted from
   its receipts); after that a capacity change waits the 3 h bound, so a
   stream of profile commits cannot keep it draining. A commit is capacity-class for a host
-  when it changes that host's checked-in profile or the slot scheduler
-  (`scripts/slot_priority.py`, `slot_demand.py`, `queue_scan.py`) and
-  otherwise only other profiles, `fleet/advertised-labels.json`, tests or docs
-  (`scripts/deploy_class.py`). Only commits this update installs count
+  when it changes that host's checked-in profile, the slot scheduler
+  (`scripts/slot_priority.py`, `slot_demand.py`, `queue_scan.py`) or the lease
+  admission code (`providers/common/vm-lease.lib.sh`, `scripts/leases.py`,
+  `scripts/fair_share.py`), and otherwise only other profiles,
+  `fleet/advertised-labels.json`, tests or docs (`scripts/deploy_class.py`).
+  The provider runner (`runner.sh`) stays ordinary: nearly every runner change
+  would qualify. The checked-in m3 and m5studio profiles set the bound to
+  1800 (30 min past the soak); a host whose profile comes from a private
+  fleet source sets it there. Before 2026-12-16 no profile did, so the fast
+  path never fired: the
+  merge-group lease class (#1934) and the m5 Vellum merge-group tier (#1932)
+  waited the 3 h bound in the backlog they were merged to relieve. Only commits this update installs count
   (installed..target), the clock starts no earlier than the host's last turn,
   and a commit that also changes anything else waits the full bound. The class
   is read from the diff, not a commit trailer: a trailer is self-certified,
