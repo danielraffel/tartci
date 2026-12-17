@@ -8,14 +8,27 @@ disk_pressure, and a lease or reclaim check that trusts statfs refuses or
 escalates on a volume with plenty of room.
 
 "Available" is the larger of the two, never past the volume's size, with one
-exception: raw free space under DISK_RAW_FLOOR_BYTES is taken as it is.
-Purgeable space is reclaimed on demand and with lag, and a build that needs
-the room now gets ENOSPC before the system purges. If the macOS reading is
+exception: raw free space under a raw floor is taken as it is. Purgeable
+space is reclaimed on demand and with lag, and a build that needs the room
+now gets ENOSPC before the system purges. If the macOS reading is
 unavailable (no swift, a non-APFS volume, a timeout) the raw number stands.
 TARTCI_DISK_PURGEABLE=0 turns the macOS reading off.
 
+There are two raw floors. Readiness and reclaim use DISK_RAW_FLOOR_BYTES
+(20 GiB): low raw free space there should raise pressure and reclaim early.
+VM admission uses ADMISSION_RAW_FLOOR_BYTES (5 GiB, TARTCI_DISK_RAW_FLOOR_GB
+overrides it). macOS keeps raw free space low on purpose and fills the rest
+with purgeable data that it releases when writes need it. On m5studio,
+2026-12-16, raw free sat at 14 GB beside 516 GB available for important
+usage. A 20 GiB raw floor at admission discarded that reading, and every
+macOS lease was refused for hours on a volume with half a terabyte of room.
+Admission only needs enough raw headroom to cover the purge lag.
+
 CLI (for shell callers): `disk_available.py kb PATH` prints the available
-KiB; the raw and important-usage figures go to stderr.
+KiB with the readiness floor; the raw and important-usage figures go to
+stderr. `disk_available.py admission-kb PATH` uses the admission floor and
+prints `<KiB>\t<source>`, where source says which number won: `important_usage`,
+`df` (no macOS reading) or `raw_floor` (raw free under the admission floor).
 
 Python 3.9-safe: leases and shell callers run it under /usr/bin/python3.
 """
@@ -30,6 +43,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 DISK_RAW_FLOOR_BYTES = 20 * 1024 ** 3
+ADMISSION_RAW_FLOOR_GB_DEFAULT = 5
 IMPORTANT_CAPACITY_SCRIPT = Path(__file__).with_name("disk_important_capacity.swift")
 IMPORTANT_CAPACITY_TIMEOUT_S = 20
 # The macOS reading is cached per volume this long. It is the slow part (a
@@ -53,9 +67,18 @@ def important_free_bytes(path: Path, timeout: float = IMPORTANT_CAPACITY_TIMEOUT
     return int(text)
 
 
-def effective_available(raw_free: int, total: int, important: Optional[int]) -> tuple:
+def admission_raw_floor_bytes() -> int:
+    """The raw floor VM admission uses: TARTCI_DISK_RAW_FLOOR_GB, else 5 GiB."""
+    text = os.environ.get("TARTCI_DISK_RAW_FLOOR_GB", "").strip()
+    if text.isdigit():
+        return int(text) * 1024 ** 3
+    return ADMISSION_RAW_FLOOR_GB_DEFAULT * 1024 ** 3
+
+
+def effective_available(raw_free: int, total: int, important: Optional[int],
+                        raw_floor: int = DISK_RAW_FLOOR_BYTES) -> tuple:
     """(available_bytes, below_raw_floor) from the raw and important-usage numbers."""
-    below_floor = raw_free < DISK_RAW_FLOOR_BYTES
+    below_floor = raw_free < raw_floor
     if important is None or below_floor:
         return raw_free, below_floor
     return min(max(raw_free, important), total), below_floor
@@ -112,8 +135,20 @@ def _cache_write(key: Optional[str], important: Optional[int], raw_free: int, no
         pass  # the cache only saves a swift run; never fail a probe over it
 
 
+def free_source(measured: dict) -> str:
+    """Which number `measure` returned: important_usage, df or raw_floor."""
+    if measured.get("important_free_bytes") is None:
+        return "df"
+    if measured.get("below_raw_floor"):
+        return "raw_floor"
+    if measured["important_free_bytes"] >= measured["raw_free_bytes"]:
+        return "important_usage"
+    return "df"
+
+
 def measure(path: Any, raw_free: int, total: int,
-            timeout: float = IMPORTANT_CAPACITY_TIMEOUT_S, now: Optional[float] = None) -> dict:
+            timeout: float = IMPORTANT_CAPACITY_TIMEOUT_S, now: Optional[float] = None,
+            raw_floor: int = DISK_RAW_FLOOR_BYTES) -> dict:
     """Available bytes for `path`'s volume, with both source numbers.
 
     `raw_free` is the caller's live statfs reading. The important-usage figure
@@ -135,27 +170,34 @@ def measure(path: Any, raw_free: int, total: int,
         else:
             important = important_free_bytes(Path(path), timeout)
             _cache_write(key, important, int(raw_free), now)
-    available, below_floor = effective_available(int(raw_free), int(total), important)
-    return {"available_bytes": available, "raw_free_bytes": int(raw_free),
-            "important_free_bytes": important, "below_raw_floor": below_floor,
-            "important_cached": cached}
+    available, below_floor = effective_available(int(raw_free), int(total), important, raw_floor)
+    result = {"available_bytes": available, "raw_free_bytes": int(raw_free),
+              "important_free_bytes": important, "below_raw_floor": below_floor,
+              "important_cached": cached}
+    result["free_source"] = free_source(result)
+    return result
 
 
 def main(argv: Optional[list] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 2 or args[0] != "kb":
-        print("usage: disk_available.py kb PATH", file=sys.stderr)
+    if len(args) != 2 or args[0] not in ("kb", "admission-kb"):
+        print("usage: disk_available.py kb|admission-kb PATH", file=sys.stderr)
         return 64
     try:
         usage = shutil.disk_usage(args[1])
     except OSError as exc:
         print(f"disk_available: {exc}", file=sys.stderr)
         return 1
-    value = measure(args[1], usage.free, usage.total)
+    admission = args[0] == "admission-kb"
+    value = measure(args[1], usage.free, usage.total,
+                    raw_floor=admission_raw_floor_bytes() if admission else DISK_RAW_FLOOR_BYTES)
     print(f"disk_available: raw_free_kb={value['raw_free_bytes'] // 1024} "
           f"important_free_kb={'' if value['important_free_bytes'] is None else value['important_free_bytes'] // 1024} "
           f"below_raw_floor={int(value['below_raw_floor'])}", file=sys.stderr)
-    print(value["available_bytes"] // 1024)
+    if admission:
+        print(f"{value['available_bytes'] // 1024}\t{value['free_source']}")
+    else:
+        print(value["available_bytes"] // 1024)
     return 0
 
 

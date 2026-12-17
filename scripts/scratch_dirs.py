@@ -19,6 +19,8 @@ remove what they made:
     Google Chrome.app Chrome makes at launch and removes only on an orderly
     exit; every killed headless Chrome leaves one (168 on m3). Chrome's own
     $TMPDIR/com.google.Chrome.* scratch is left the same way (932 on m3).
+  * $TMPDIR/<product>-<words>-<mkdtemp suffix> for each product in
+    MKDTEMP_PRODUCTS (Vellum's test fixtures and installed SDKs).
   * $TMPDIR/pulp-<words>-<mkdtemp suffix>: any Pulp test or tool scratch.
     1,505 had built up on m3 in ten days, from 30-odd tests that were killed
     or never cleaned up. A suffix must hold a digit, capital or underscore,
@@ -107,8 +109,21 @@ class Pattern:
 # a Pulp temp dir: a random suffix holding a digit, capital or underscore, or a
 # -<pid>-<tick>-<n> counter. Fixed names such as pulp-audio-doctor, or
 # pulp-control-501 (one per uid), never match.
-PULP_MKDTEMP = (r"pulp-[a-z0-9]+(?:-[a-z0-9]+)*"
-                r"(?:[-.](?=[A-Za-z0-9_]*[0-9A-Z_])[A-Za-z0-9_]{6,}|-[0-9]+(?:-[0-9]+){2,})")
+def product_mkdtemp(product: str) -> str:
+    """<product>-<words>-<mkdtemp suffix>, the temp dir shape described above."""
+    return (re.escape(product) + r"-[a-z0-9]+(?:-[a-z0-9]+)*"
+            r"(?:[-.](?=[A-Za-z0-9_]*[0-9A-Z_])[A-Za-z0-9_]{6,}|-[0-9]+(?:-[0-9]+){2,})")
+
+
+PULP_MKDTEMP = product_mkdtemp("pulp")
+
+# Products whose tests leave <product>-<words>-<suffix> scratch in the per-user
+# temp dir. Pulp's pattern below also names its fixed-prefix tools; any other
+# product only needs its name here. Vellum, 2026-12-16 on m5studio: 2,622
+# leaked dirs (vellum-installed-sdk-*, vellum-source-map-fixture-*,
+# vellum-ui-bundle-* and seven more families), 22 GB of installed SDKs alone.
+# Add a repository-name prefix, never a host name.
+MKDTEMP_PRODUCTS: tuple[str, ...] = ("vellum",)
 
 
 PATTERNS: tuple[Pattern, ...] = (
@@ -121,6 +136,8 @@ PATTERNS: tuple[Pattern, ...] = (
     Pattern("pulp-test:private_tmp", "private_tmp",
             r"(?:pulp-version-bump-proof-|pulp-generated-bump-test-)[a-z0-9_]{8}"
             r"|pulp-(?:authority-cold|fetch-install|fetch-src|fetch-fallback)-[0-9-]+"),
+    *(Pattern(f"{product}-test:user_tmp", "user_tmp", product_mkdtemp(product))
+      for product in MKDTEMP_PRODUCTS),
     Pattern("shipyard-test-codex", "user_tmp", r"shipyard-test-codex-[A-Za-z0-9]{6}"),
     Pattern("chrome-code-sign-clone", "chrome_clone", r"code_sign_clone\.[A-Za-z0-9]{6}"),
     Pattern("chrome-temp", "user_tmp",
