@@ -841,6 +841,18 @@ on that refresh. The run takes one of the `--newest-quota` slots inside the
 same `--max-job-fetches` cap. The merge-group quota, the oldest-run
 reservation and the rotating slot keep theirs.
 
+A run read once stays visible after it falls out of those slots. When a
+discovery lists a run with the same `updated_at` and status as the snapshot
+that last read its jobs, and that read showed a queued job, the read is carried
+into the new snapshot. GitHub moves a run's `updated_at` whenever one of its
+jobs is queued, starts, ends or is cancelled, so the carried job is still
+queued. Carried runs cost no API call and take no fetch slot. A run older than
+`--oldest-reserve-max-age` is never carried. Without the carry, a queued job
+in a run that was neither newest, inside the merge-group quota, nor at the
+rotation's cursor dropped out of demand until the rotation came back to it,
+which took an hour or more on a busy queue. `TARTCI_QUEUE_CARRY_QUEUED_READS=0`
+(`--carry-queued-reads 0`) turns the carry off.
+
 Cost: a forced selection spends one uncached discovery per workflow set, not
 one per tier. Lower tiers of the same workflows read the snapshot the forced
 scan just published. That is about 5 to 14 API calls per served job.

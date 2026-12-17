@@ -103,7 +103,7 @@ class ServedRunFirstTests(unittest.TestCase):
         self.assertEqual(self._scan(STERILE, refreshes=12, priority_run=SERVED), [1] * 12)
 
     def test_control_without_the_served_run_it_misses_the_journey(self) -> None:
-        counts = self._scan(STERILE, refreshes=12)
+        counts = self._scan(STERILE, refreshes=12, carry_queued_reads=0)
         self.assertIn(0, counts, counts)
 
     def test_a_queued_merge_group_proof_is_still_counted(self) -> None:

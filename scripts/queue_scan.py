@@ -740,6 +740,61 @@ class QueueScanner:
         state["run_group_cursor"] = (group_start + 1) % len(eligible_keys)
         return [*latency, *selected], [int(run["id"]) for run in selected]
 
+    def _carried_runs(
+        self, runs: list[dict[str, Any]], discovery: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Runs whose last job read showed a queued job and that have not changed.
+
+        The bounded selection reads at most --max-job-fetches runs per
+        discovery, so a run that is neither among the newest, nor inside the
+        merge-group quota, nor at the rotation's cursor is invisible for that
+        snapshot. A queued job in such a run used to drop out of demand until
+        the rotation came back to it, and with every older group and newer run
+        holding the slots that took an hour or more (a Vellum merge-group GPU
+        job on 2026-12-17 read zero demand for its tier while it stayed queued).
+        GitHub moves a run's `updated_at` whenever one of its jobs is queued,
+        starts, completes or is cancelled, so a run listed with the same
+        `updated_at` and status as when its jobs were read still holds the
+        queued job that read saw. Its previous read is carried into this
+        snapshot instead of being dropped: no API call, no fetch slot, and the
+        slots it would have used go to runs nobody has read.
+
+        Only presence is carried: a run whose last read showed no queued job is
+        selected exactly as before. A run past --oldest-reserve-max-age is never
+        carried (the bound that keeps a never-retired run from holding a slot).
+        """
+        if not int(getattr(self.args, "carry_queued_reads", 1) or 0):
+            return []
+        previous_raw = discovery.get("runs")
+        if not isinstance(previous_raw, list):
+            return []
+        previous: dict[int, dict[str, Any]] = {}
+        for run in previous_raw:
+            if isinstance(run, dict) and isinstance(run.get("id"), int):
+                previous[run["id"]] = run
+        now = int(getattr(self, "now", 0) or 0)
+        max_age = int(getattr(self.args, "oldest_reserve_max_age", 0) or 0)
+        carried: list[dict[str, Any]] = []
+        for run in runs:
+            earlier = previous.get(int(run["id"]))
+            if earlier is None:
+                continue
+            updated = run.get("updated_at")
+            if not isinstance(updated, str) or not updated:
+                continue
+            if earlier.get("updated_at") != updated or earlier.get("status") != run.get("status"):
+                continue
+            jobs = earlier.get("_jobs")
+            if not isinstance(jobs, list) or not any(
+                isinstance(job, dict) and str(job.get("status", "")).lower() == "queued"
+                for job in jobs
+            ):
+                continue
+            if now and max_age and _age_seconds(_created_key(run), now) > max_age:
+                continue
+            carried.append({**run, "_jobs": jobs, "_carried": True})
+        return carried
+
     def _discover(self) -> list[dict[str, Any]]:
         # Claim a single flight under the short discovery lock.  The marker is
         # deliberately separate from that lock: the owner releases the lock
@@ -798,7 +853,11 @@ class QueueScanner:
         try:
             self._preflight_identity()
             runs = self._runs(discovery)
-            candidates, backlog_ids = self._candidate_runs(runs, discovery)
+            carried = self._carried_runs(runs, discovery)
+            carried_ids = {int(run["id"]) for run in carried}
+            candidates, backlog_ids = self._candidate_runs(
+                [run for run in runs if int(run["id"]) not in carried_ids], discovery
+            )
             discovered: list[dict[str, Any]] = []
             for run in candidates[: self.args.max_job_fetches]:
                 run_id = int(run["id"])
@@ -810,6 +869,7 @@ class QueueScanner:
                     raise ValueError(f"jobs is not a list for run {run_id}")
                 discovered.append({**run, "_jobs": jobs})
                 self._note_merge_group_jobs(discovery, run, jobs)
+            discovered.extend(carried)
             # Forget idle records of runs that are no longer listed.
             idle_raw = discovery.get(MERGE_GROUP_IDLE_KEY)
             if isinstance(idle_raw, dict):
@@ -1065,6 +1125,14 @@ def parse_args() -> argparse.Namespace:
         default=int(os.environ.get("TARTCI_QUEUE_MERGE_GROUP_QUOTA", "0")),
         help="oldest merge_group runs whose jobs are read on every refresh, taken "
         "from --max-job-fetches (0, the default, keeps the newest-then-rotation order)",
+    )
+    parser.add_argument(
+        "--carry-queued-reads",
+        type=int,
+        choices=(0, 1),
+        default=int(os.environ.get("TARTCI_QUEUE_CARRY_QUEUED_READS", "1")),
+        help="carry an unchanged run's last job read that showed a queued job into "
+        "the next snapshot, at no API cost (0 turns it off; the rollback switch)",
     )
     parser.add_argument(
         "--priority-run",
