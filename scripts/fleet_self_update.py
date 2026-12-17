@@ -75,6 +75,7 @@ import deploy_class  # noqa: E402 - sibling module; capacity-class commits and t
 import gate_job_demand  # noqa: E402 - sibling module; queued self-hosted gate jobs
 import tartci_incident  # noqa: E402 - sibling module; the alert issue marker line
 import tart_pin  # noqa: E402 - sibling module; the pinned Tart and its drained upgrade
+import urgent_deploy  # noqa: E402 - sibling module; reviewed entries that skip the heavy-queue wait
 import secret_files  # noqa: E402 - reads keychain.env without leaking a value
 from python_child import child_python  # noqa: E402 - the interpreter children start with
 import fleet_source  # noqa: E402 - resolves the optional private fleet source
@@ -3515,6 +3516,96 @@ def last_capacity_drain_at(state_dir: Path) -> float:
                default=0.0)
 
 
+URGENT_DEPLOY_MARK = "urgent deploy"
+
+
+def last_urgent_drain_at(state_dir: Path) -> float:
+    """When this host last drained for an urgent deploy: the newest apply
+    receipt whose queue-light step names it and that drained. A pass refused
+    before the drain (a slow store volume) leaves the window unspent. 0.0
+    when it never has."""
+    return max((_ts(value.get("started_at") or "") or 0.0
+                for _, value in _attempts(state_dir)
+                if value.get("mode") == "apply"
+                and any(step.get("step") == "drain" for step in value.get("steps") or ())
+                and any(step.get("step") == "queue-light"
+                        and URGENT_DEPLOY_MARK in str(step.get("detail") or "")
+                        for step in value.get("steps") or ())),
+               default=0.0)
+
+
+@dataclasses.dataclass
+class Urgency:
+    """The urgent-deploy entries this update matches (urgent_deploy), read
+    from the target's checkout, and whether this host's window is spent."""
+    matched: list
+    notes: list
+    spent_at: float = 0.0   # this host's last urgent drain, inside the window
+
+    @property
+    def applies(self) -> bool:
+        return bool(self.matched) and not self.spent_at
+
+    def names(self) -> str:
+        return ", ".join(f"{urgent_deploy.describe(entry)} ({entry['reason']})"
+                         for entry in self.matched)
+
+
+def urgency(cfg: Config, sys_: System, installed: str, target: str, now: float) -> Urgency:
+    """Which urgent-deploy entries the update installed..target matches.
+
+    The manifest is the target's own copy (cfg.checkout is detached at the
+    target), as deploy_class classifies from the target. A listed commit is
+    urgent only inside the first-parent range this update installs, so a
+    listed commit still soaking, or red on main, is not the target and is not
+    urgent. Anything unread means not urgent.
+    """
+    entries, notes = urgent_deploy.load(cfg.checkout)
+    if not entries:
+        return Urgency([], notes)
+    commits: list[tuple[str, str]] = []
+    git = ["git", "-C", str(cfg.checkout)]
+    if target != installed:
+        log = sys_.run([*git, "log", "--first-parent", "--format=%H %s", f"{installed}..{target}"])
+        if log.rc != 0:
+            return Urgency([], notes + [f"update range unread: {log.text[:160]}"])
+        for line in log.out.splitlines():
+            sha, _, subject = line.partition(" ")
+            if is_full_object_id(sha):
+                commits.append((sha, subject))
+    tart_version = None
+    if any(entry.get("tart") for entry in entries):
+        decision = tart_decision(cfg, sys_)
+        if decision is not None and decision.refusal is None and not decision.prove_only:
+            tart_version = decision.pin.version
+
+    def deployed(sha: str) -> bool | None:
+        if sys_.run([*git, "merge-base", "--is-ancestor", sha, installed]).rc == 0:
+            return True
+        if sys_.run([*git, "cat-file", "-e", f"{sha}^{{commit}}"]).rc != 0:
+            return False
+        return None  # a known commit this update does not install
+
+    matched, more = urgent_deploy.match(entries, commits, now, tart_version=tart_version,
+                                        deployed=deployed)
+    # An entry cannot list the change that adds it: a PR naming its own
+    # number would certify itself. Unread means not urgent.
+    for entry in list(matched):
+        if not entry.get("commit"):
+            continue
+        names = sys_.run([*git, "diff", "--name-only", "--no-renames",
+                          f"{entry['commit']}^1", entry["commit"]])
+        if names.rc != 0 or str(urgent_deploy.MANIFEST) in names.out.split():
+            matched.remove(entry)
+            more.append(f"{urgent_deploy.describe(entry)} ignored: "
+                        + ("its diff is unread" if names.rc != 0 else
+                           f"it adds its own entry to {urgent_deploy.MANIFEST}; list it "
+                           "from a later PR"))
+    used = last_urgent_drain_at(cfg.state_dir)
+    spent = used if used > 0 and now - used < cfg.queue_heavy_max_defer_seconds else 0.0
+    return Urgency(matched, notes + more, spent)
+
+
 def last_turn_at(state_dir: Path) -> float:
     """When this host last took an update turn: the newest apply receipt that
     drained, as of when that turn ended (a turn can run for hours). A refusal
@@ -3733,13 +3824,17 @@ def queue_light(cfg: Config, me: str, now: float) -> tuple[bool, str]:
 
 
 def heavy_queue_reason(cfg: Config, sys_: System, me: str, target: str, installed: str,
-                       skew: dict, my_since: float) -> str | None:
+                       skew: dict, my_since: float,
+                       urgent: Urgency | None = None) -> str | None:
     """Why this host's gate queue would stop it from taking a turn now, else None.
 
     The same test the queue-light gate applies once the turn is reached: a
-    heavy queue that has not yet run into the longest wait, and no failed
-    update that left the host off.
+    heavy queue that has not yet run into the longest wait, no failed update
+    that left the host off, and no urgent deploy this host may still drain for
+    (so an urgent host keeps a published place and takes the next turn).
     """
+    if urgent is not None and urgent.applies:
+        return None
     light, why = queue_light(cfg, me, sys_.now())
     if light or failed_update_left_off(cfg):
         return None
@@ -5510,6 +5605,17 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         my_since = (float(ticket["since"]) if ticket and isinstance(ticket.get("since"), (int, float))
                     else sys_.now())
         ahead = queue_ahead(me, my_since, waiting)
+        # Urgent deploys (urgent_deploy), from the target's own manifest: read
+        # once, so the turn decision and the queue-light gate below agree.
+        urgent = urgency(cfg, sys_, installed, target, sys_.now())
+        if urgent.matched or urgent.notes:
+            receipt.step("urgent-deploy", "; ".join(
+                ([f"matches {urgent.names()}"] if urgent.matched else [])
+                + ([f"this host already drained for an urgent deploy at "
+                    f"{_iso(urgent.spent_at)}, one per "
+                    f"{cfg.queue_heavy_max_defer_seconds // 3600} h"] if urgent.matched
+                   and urgent.spent_at else [])
+                + urgent.notes))
         # The floor is read before deferring: a host it refuses cannot take a
         # turn, so it steps aside rather than publish a ticket peers yield to.
         allow = False
@@ -5538,7 +5644,8 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                 # when it came, so it publishes no ticket for peers to yield
                 # to (m1 held m5's fleet-handbook-ci lane off for hours on
                 # 2026-12-14 with a ticket it could not use).
-                heavy = heavy_queue_reason(cfg, sys_, me, target, installed, skew, my_since)
+                heavy = heavy_queue_reason(cfg, sys_, me, target, installed, skew, my_since,
+                                           urgent)
                 if heavy:
                     raise SteppedAside(f"{refusal}; gate queue is heavy: {heavy}; stepped aside "
                                        "until the queue is light", quiet=True)
@@ -5667,6 +5774,15 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
                      else f"{behind / 3600:.1f} h behind main since its last turn")
             receipt.step("queue-light", f"{why_light}; {clock}, the most allowed "
                          f"({cfg.queue_heavy_max_defer_seconds // 3600} h), so it drains anyway")
+        elif urgent.applies:
+            receipt.step("queue-light", f"{why_light}; {URGENT_DEPLOY_MARK}: {urgent.names()} "
+                         f"is listed in {urgent_deploy.MANIFEST}, so it drains anyway")
+            print(f"self-update: urgent deploy: {urgent.names()}")
+            # The event is written when the turn starts (Run._update), so a
+            # pass refused after this point logs none.
+            receipt.value["urgent_deploy"] = {
+                **urgent_deploy.event_fields(urgent.matched, target),
+                "host_id": me, "queue": why_light[:200]}
         elif capacity_sha is not None and capacity_waited >= capacity_cap and not capacity_spent:
             receipt.step("queue-light", f"{why_light}; {capacity_sha[:12]} changes this host's "
                          f"capacity or priority ({CAPACITY_FAST_PATH_MARK}) and has waited "
@@ -5675,6 +5791,9 @@ def plan_or_apply(cfg: Config, sys_: System, *, apply: bool, target_ref: str,
         else:
             refusal = (f"gate queue is heavy: {why_light}; draining now would idle this host's "
                        "gate slots while jobs wait")
+            if urgent.matched and urgent.spent_at:
+                refusal += (f"; urgent deploy {urgent.names()} waits: this host already "
+                            f"drained for an urgent deploy at {_iso(urgent.spent_at)}")
             if capacity_sha is not None and capacity_spent:
                 refusal += (f"; capacity change {capacity_sha[:12]} waits the "
                             f"{cfg.queue_heavy_max_defer_seconds // 3600} h bound: this host "
@@ -6339,6 +6458,14 @@ class Run:
         return True
 
     def _update(self) -> None:
+        urgent = self.receipt.value.get("urgent_deploy")
+        if isinstance(urgent, dict):
+            import host_off  # noqa: PLC0415 - sibling module; owns the event log format
+            names = ", ".join(f"{urgent_deploy.describe(entry)} ({entry.get('reason')})"
+                              for entry in urgent.get("entries") or ())
+            host_off.event(self.cfg.state_dir, "urgent_deploy",
+                           f"taking the update turn past a heavy queue for {names}"[:300],
+                           urgent, self.sys.now())
         if self.held:
             self._update_held()
             return
