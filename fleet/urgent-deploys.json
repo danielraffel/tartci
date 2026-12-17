@@ -1,4 +1,11 @@
 {
   "schema": "tartci.urgent-deploys/v1",
-  "entries": []
+  "entries": [
+    {
+      "commit": "60eaddf29a282e51e3c4a7d8069deca9959671d5",
+      "pr": 1951,
+      "reason": "queue scan dropped queued merge-queue and PR jobs from demand for hours, stranding the Vellum merge queue",
+      "expires": "2026-12-19T06:00:00Z"
+    }
+  ]
 }
