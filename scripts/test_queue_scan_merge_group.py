@@ -114,7 +114,8 @@ class MergeGroupSecondJobTests(unittest.TestCase):
 
     def test_control_without_the_fix_tier_zero_misses_it_on_some_refresh(self) -> None:
         counts = self._scan(
-            TIER0, refreshes=12, merge_group_quota=0, oldest_reserve_max_age=0
+            TIER0, refreshes=12, merge_group_quota=0, oldest_reserve_max_age=0,
+            carry_queued_reads=0,
         )
         self.assertIn(0, counts, counts)
 
