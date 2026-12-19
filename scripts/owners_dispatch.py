@@ -753,6 +753,7 @@ class Scanner:
 
     def __init__(self, client: Any) -> None:
         self.client = client
+        self._small_pages: set = set()
         self._clean_jobs: Dict[Tuple[str, int], Tuple[str, List[Dict[str, Any]]]] = {}
         self._lock = threading.Lock()
 
@@ -781,15 +782,37 @@ class Scanner:
 
     def _list_jobs(self, full: str, run_id: int) -> List[Dict[str, Any]]:
         """Every job of a run's latest attempt, read fresh (never from the cache)."""
+        key = (full, run_id)
+        with self._lock:
+            small = key in self._small_pages
+        if not small:
+            try:
+                return self._job_pages(full, run_id, 100)
+            except GhError as error:
+                if error.status != 502 or error.rate_limited:
+                    raise
+        # Large responses can time out at GitHub. Restart at page one so the
+        # changed page boundaries cannot skip or duplicate jobs.
+        try:
+            jobs = self._job_pages(full, run_id, 30)
+        except GhError as error:
+            if error.status == 404:
+                raise GhError(f"job listing disappeared during fallback for run {run_id}: {error}") from error
+            raise
+        with self._lock:
+            self._small_pages.add(key)
+        return jobs
+
+    def _job_pages(self, full: str, run_id: int, size: int) -> List[Dict[str, Any]]:
         jobs: List[Dict[str, Any]] = []
-        for page in range(1, 4):
+        for page in range(1, 300 // size + 1):
             body = self.client.get(
-                f"repos/{full}/actions/runs/{run_id}/jobs?filter=latest&per_page=100&page={page}").body
-            chunk = body.get("jobs", []) if isinstance(body, dict) else None
+                f"repos/{full}/actions/runs/{run_id}/jobs?filter=latest&per_page={size}&page={page}").body
+            chunk = body.get("jobs") if isinstance(body, dict) else None
             if not isinstance(chunk, list):
                 raise GhError(f"jobs is not a list for run {run_id}")
             jobs.extend(j for j in chunk if isinstance(j, dict))
-            if len(chunk) < 100:
+            if len(chunk) < size:
                 break
         return jobs
 
@@ -803,6 +826,7 @@ class Scanner:
     def _prune(self, full: str, active: set) -> None:
         """Forget cached job lists of runs that are no longer active."""
         with self._lock:
+            self._small_pages = {k for k in self._small_pages if k[0] != full or k[1] in active}
             for key in [k for k in self._clean_jobs if k[0] == full and k[1] not in active]:
                 del self._clean_jobs[key]
             if len(self._clean_jobs) > 4096:

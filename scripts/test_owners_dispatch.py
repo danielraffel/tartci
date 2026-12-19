@@ -430,6 +430,26 @@ class ScannerTests(unittest.TestCase):
         self.assertTrue((result.error or "").startswith("RuntimeError"))
         self.assertEqual(od.scan_all(od.Scanner(client), [self.FULL, self.FULL])[self.FULL].error, result.error)
 
+    def test_502_restarts_with_smaller_pages_and_remembers_until_run_ends(self) -> None:
+        routes = scan_routes(self.FULL, [run_json(1, self.FULL)], {})
+        base = f"repos/{self.FULL}/actions/runs/1/jobs?filter=latest&per_page="
+        routes[base + "100&page=1"] = {"jobs": [job_json(99, ["linux-a64"])] * 100}
+        routes[base + "100&page=2"] = od.GhError("HTTP 502", status=502)
+        for page in range(1, 5):
+            routes[base + f"30&page={page}"] = {"jobs": [job_json(1, [], "completed")] * 30}
+        routes[base + "30&page=5"] = {"jobs": [job_json(123, ["linux-a64"])]}
+        client = FakeGh(routes)
+        scanner = od.Scanner(client)
+        for _ in range(2):
+            self.assertEqual([j.job_id for j in scanner.scan_repo(self.FULL).jobs], [123])
+        self.assertEqual(client.calls.count(base + "100&page=1"), 1)
+        scanner._prune(self.FULL, set())
+        routes[base + "30&page=5"] = od.GhError("HTTP 502", status=502)
+        result = scanner.scan_repo(self.FULL)
+        self.assertIn("502", result.error or "")
+        self.assertEqual(result.jobs, [])
+        self.assertEqual(client.calls.count(base + "100&page=1"), 2)
+
     def test_rate_limited_scan_carries_the_wait(self) -> None:
         routes = scan_routes(self.FULL, [], {})
         routes[f"repos/{self.FULL}"] = od.GhError("HTTP 403: secondary rate limit", status=403,
