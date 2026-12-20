@@ -133,7 +133,7 @@ WORKTREE_CLEANUP_KEYS = {
 LANE_KEYS = {
     "id", "repo", "golden", "priority", "vm_cores", "vm_cores_from", "labels", "workflows", "tier",
     "runner_group_id", "registration_scope", "min_queued_age_seconds", "replaces_launchd_labels",
-    "jit_github_cli", "chrome_app_dir", "signing_secrets_root", "signing_keychain_root",
+    "jit_github_cli", "chrome_app_dir",
     "chrome_for_testing_dir", "chrome_for_testing_version", "chrome_for_testing_sha256", "assignment_mode", "cache_root",
     "disk_probe_allow_volumes",
     "ccache_write_isolation",
@@ -1193,6 +1193,8 @@ def load(path: Path) -> dict:
                 or len(labels) != len(set(labels))
                 or not REQUIRED_BASE_LABELS.issubset(labels)):
             fail(f"lane {lane_id}: labels must be unique and include {sorted(REQUIRED_BASE_LABELS)}")
+        if "spectr-release" in {label.lower() for label in labels}:
+            fail(f"lane {lane_id}: spectr-release requires a host-native runner")
         if not isinstance(lane.get("golden"), str) or not lane["golden"].strip():
             fail(f"lane {lane_id}: golden must be a nonempty string")
         age = lane.get("min_queued_age_seconds", 0)
@@ -1577,20 +1579,6 @@ def load(path: Path) -> dict:
                     or normalized_chrome.name != "Google Chrome.app"
                     or any(char in chrome_app_dir for char in ":\r\n")):
                 fail(f"lane {lane_id}: chrome_app_dir must be an absolute Google Chrome.app path")
-        signing_roots = [lane.get("signing_secrets_root"), lane.get("signing_keychain_root")]
-        if any(value is not None for value in signing_roots):
-            if lane.get("repo") != "danielraffel/spectr" or "spectr-release" not in lane.get("labels", []):
-                fail(f"lane {lane_id}: signing roots are restricted to the spectr-release lane")
-            home = PurePosixPath(host["home"])
-            expected = (home / ".config/pulp/secrets", home / "Library/Keychains")
-            for value, root, name in zip(signing_roots, expected, ("signing_secrets_root", "signing_keychain_root")):
-                if (not isinstance(value, str) or PurePosixPath(value).as_posix() != value
-                        or not PurePosixPath(value).is_absolute()
-                        or PurePosixPath(value) != root
-                        or any(char in value for char in ":\r\n")):
-                    fail(f"lane {lane_id}: {name} must be the host's {root}")
-            if not all(signing_roots):
-                fail(f"lane {lane_id}: signing_secrets_root and signing_keychain_root must be set together")
         cft = [lane.get(k) for k in (
             "chrome_for_testing_dir", "chrome_for_testing_version", "chrome_for_testing_sha256")]
         if any(value is not None for value in cft):
@@ -1643,6 +1631,8 @@ def load(path: Path) -> dict:
             if unknown:
                 fail(f"lane {lane_id}: unknown tier keys: {sorted(unknown)}")
             label = tier.get("label", "")
+            if str(label).lower() == "spectr-release":
+                fail(f"lane {lane_id}: spectr-release requires a host-native runner")
             workflow = tier.get("workflow", "")
             if (not isinstance(label, str) or not SAFE_ID.fullmatch(label)
                     or not isinstance(workflow, str) or not workflow.strip()
@@ -4019,9 +4009,6 @@ def lane_plist(
         env["TARTCI_HOST_CI_CACHE"] = host["cache_root"]
     if "chrome_app_dir" in lane:
         env["TARTCI_RUNNER_CHROME_APP_DIR"] = lane["chrome_app_dir"]
-    if "signing_secrets_root" in lane:
-        env["TARTCI_SIGNING_SECRETS_ROOT"] = lane["signing_secrets_root"]
-        env["TARTCI_SIGNING_KEYCHAIN_ROOT"] = lane["signing_keychain_root"]
     if "chrome_for_testing_dir" in lane:
         env["TARTCI_RUNNER_CFT_DIR"] = lane["chrome_for_testing_dir"]
         env["TARTCI_RUNNER_CFT_VERSION"] = lane["chrome_for_testing_version"]

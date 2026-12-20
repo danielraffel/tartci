@@ -131,8 +131,6 @@ GH_CLI="$TARTCI_GH_CLI"
 JIT_GH_CLI="${TARTCI_JIT_GH_CLI:-$GH_CLI}"
 SSH_KEY_PRIV="${TARTCI_VM_SSH_KEY:-${PULP_VM_SSH_KEY:-$HOME/.ssh/id_ed25519}}"
 VM_USER="${TARTCI_VM_USER:-${PULP_VM_USER:-admin}}"
-SIGNING_SECRETS_ROOT="${TARTCI_SIGNING_SECRETS_ROOT:-}"
-SIGNING_KEYCHAIN_ROOT="${TARTCI_SIGNING_KEYCHAIN_ROOT:-}"
 CACHE_ROOT="${TARTCI_CI_CACHE:-${PULP_CI_CACHE:-$HOME/.cache/pulp-ci}}"
 # Set by the fleet renderer only for a lane that owns its cache root; the
 # boot refuses when that root resolves into, or around, this host root.
@@ -2762,10 +2760,8 @@ run_runner_until_done_unlayered(){
      if [ -n '$CURRENT_GUEST_MEM_MB' ]; then printf 'TARTCI_GUEST_MEM_MB=%s\n' '$CURRENT_GUEST_MEM_MB' >> .env.tartci; fi && \
      if [ '$CURRENT_PIP_WHEELHOUSE' = 1 ]; then printf 'TARTCI_PIP_WHEELHOUSE=%s\n' '$GUEST_PIP_WHEELHOUSE' >> .env.tartci; fi && \
      if [ '$CURRENT_ARTIFACT_CACHE' = 1 ]; then printf 'TARTCI_ARTIFACT_CACHE=%s\n' '$GUEST_ARTIFACT_CACHE' >> .env.tartci; fi && \
-     if [ -n '$SIGNING_SECRETS_ROOT' ]; then [ ! -e "\$HOME/.config/pulp/secrets" ] || [ -L "\$HOME/.config/pulp/secrets" ] || { echo 'tartci signing preflight: guest secrets path is occupied' >&2; exit 78; }; mkdir -p "\$HOME/.config/pulp"; ln -s '/Volumes/My Shared Files/signing-secrets' "\$HOME/.config/pulp/secrets"; fi && \
-     if [ -n '$SIGNING_KEYCHAIN_ROOT' ]; then [ ! -e "\$HOME/Library/Keychains" ] || [ -L "\$HOME/Library/Keychains" ] || { echo 'tartci signing preflight: guest keychain path is occupied' >&2; exit 78; }; mkdir -p "\$HOME/Library"; ln -s '/Volumes/My Shared Files/signing-keychains' "\$HOME/Library/Keychains"; fi && \
+     printf 'ACTIONS_RUNNER_HOOK_JOB_STARTED=%s/.tartci/bin/guest-signing-preflight.sh\n' \"\$HOME\" >> .env.tartci && \
      ${CCACHE_LAYER_GUEST_ENV}mv .env.tartci .env && \
-     if printf '%s' '$labels' | grep -q 'spectr-release'; then \"\$HOME/.tartci/bin/signing-preflight.sh\"; fi && \
      export PULP_SHARED_FETCHCONTENT_SOURCE_DIR=\"\$HOME/Library/Caches/Pulp/fetchcontent-src\" && \
      \$HOME/.tartci/bin/guest-aqua-runner.sh run '$aqua_label'" \
     >"$runner_log" 2>&1 & ssh_pid=$!
@@ -2975,22 +2971,6 @@ tartci_guest_silent_secs(){
   printf '%s\n' $(( now > mtime ? now - mtime : 0 ))
 }
 
-SIGNING_PRE_FLIGHT_SCRIPT='#!/usr/bin/env bash
-set -euo pipefail
-secrets="$HOME/.config/pulp/secrets"
-keychain_env="$secrets/keychain.env"
-notary_env="$secrets/notary.env"
-[ -f "$keychain_env" ] || { echo "tartci signing preflight: missing $keychain_env" >&2; exit 78; }
-[ -f "$notary_env" ] || { echo "tartci signing preflight: missing $notary_env" >&2; exit 78; }
-keychain="$(awk -F= '\''$1 == "PULP_SIGN_KEYCHAIN" {print $2; exit}'\'' "$keychain_env" | sed "s/^\\\"//; s/\\\"$//")"
-[ -n "$keychain" ] || { echo "tartci signing preflight: keychain.env has no PULP_SIGN_KEYCHAIN" >&2; exit 78; }
-[ -f "$keychain" ] || { echo "tartci signing preflight: dedicated keychain is absent" >&2; exit 78; }
-identity="$(security find-identity -v -p codesigning "$keychain" 2>/dev/null | grep -c "Developer ID Application" || true)"
-[ "$identity" -gt 0 ] || { echo "tartci signing preflight: no Developer ID Application identity in the dedicated keychain" >&2; exit 78; }
-grep -Eq "PULP_NOTARY_(KEY_ID|KEY_PATH|KEY)=" "$notary_env" || { echo "tartci signing preflight: notary.env has no key configuration" >&2; exit 78; }
-echo "tartci signing preflight: dedicated keychain and notary configuration are present"
-'
-
 install_and_preflight_aqua_runner(){
   local ip="$1" vm="$2" aqua_label
   aqua_label="com.tartci.aqua.$vm"
@@ -3000,14 +2980,15 @@ install_and_preflight_aqua_runner(){
     note "[$vm] failed to install Aqua runner launcher"
     return 1
   fi
+  if ! ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
+    'umask 077; cat > ~/.tartci/bin/guest-signing-preflight.sh; chmod 700 ~/.tartci/bin/guest-signing-preflight.sh' \
+    <"$TARTCI_ROOT/providers/tart-macos/guest-signing-preflight.sh"; then
+    note "[$vm] failed to install guest signing preflight"
+    return 1
+  fi
   if ! ssh -n ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
     "\$HOME/.tartci/bin/guest-aqua-runner.sh preflight '$aqua_label'"; then
     note "[$vm] console Aqua session preflight failed — refusing to mint JIT config"
-    return 1
-  fi
-  if ! printf '%s' "$SIGNING_PRE_FLIGHT_SCRIPT" | ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
-    'umask 077; mkdir -p ~/.tartci/bin; cat > ~/.tartci/bin/signing-preflight.sh; chmod 700 ~/.tartci/bin/signing-preflight.sh'; then
-    note "[$vm] failed to install signing preflight"
     return 1
   fi
 }
@@ -3023,12 +3004,6 @@ boot_vm_to_ssh(){
   local proof_group="${7:-}"
   local lease_cores lease_mem lease_rc boot_log rpid ip="" inventory
   BOOT_LEASE_DENIED=0
-  if [ -n "$SIGNING_SECRETS_ROOT" ] || [ -n "$SIGNING_KEYCHAIN_ROOT" ]; then
-    [ -n "$SIGNING_SECRETS_ROOT" ] && [ -d "$SIGNING_SECRETS_ROOT" ] \
-      || { note "[$i] signing secrets root is missing; refusing spectr-release VM"; return 1; }
-    [ -n "$SIGNING_KEYCHAIN_ROOT" ] && [ -d "$SIGNING_KEYCHAIN_ROOT" ] \
-      || { note "[$i] signing keychain root is missing; refusing spectr-release VM"; return 1; }
-  fi
   # This is the shared cold-boot boundary, including --once, warm parking and
   # a cold fallback after warm handoff. The loop's pool check can be stale
   # after a slow queue scan; refuse before touching Tart or taking a lease.
@@ -3141,10 +3116,6 @@ boot_vm_to_ssh(){
     tart_dirs+=(--dir="ccache:$CACHE_ROOT/ccache")
   fi
   tart_dirs+=(--dir="fetchcontent:$FETCHCONTENT_SOURCE_ROOT:ro")
-  if [ -n "$SIGNING_SECRETS_ROOT" ] || [ -n "$SIGNING_KEYCHAIN_ROOT" ]; then
-    tart_dirs+=(--dir="signing-secrets:$SIGNING_SECRETS_ROOT:ro"
-                --dir="signing-keychains:$SIGNING_KEYCHAIN_ROOT:ro")
-  fi
   # Under write isolation configure-checks is read-only too: a writable share
   # beside the read-only ccache store could be used to hard-link a shared
   # entry and write through it. The guest seeds a local copy instead.

@@ -269,18 +269,9 @@ golden = "pulp-build-runner:latest"
 ccache_write_isolation = true
 priority = "gate"
 min_queued_age_seconds = 0
-labels = ["self-hosted", "macOS", "ARM64", "spectr-build", "spectr-build-vm", "spectr-gate-fast", "spectr-release"]
-# Release VMs receive the host-owned signing inputs read-only. The guest
-# preflight refuses before registration when either host directory is absent.
-signing_secrets_root = "/Users/danielraffel/.config/pulp/secrets"
-signing_keychain_root = "/Users/danielraffel/Library/Keychains"
-# The trusted m5studio lane also performs signed Spectr releases. Other
-# Spectr lanes also poll Spectr Release so it is never starved, but only this
-# lane carries the spectr-release label, so a release cannot land on an
-# unqualified host.
-# "Spectr Intel installer backfill" requests spectr-release, so this lane must
-# scan it too (spectr run 46587662920 sat queued unseen).
-workflows = ["Spectr M5 Product Acceptance", "Spectr Release", "Spectr Intel installer backfill"]
+labels = ["self-hosted", "macOS", "ARM64", "spectr-build", "spectr-build-vm", "spectr-gate-fast"]
+# Signing runs on a separate host-native runner with only spectr-release.
+workflows = ["Spectr M5 Product Acceptance"]
 replaces_launchd_labels = []
 # Tear a VM down once its guest stops heartbeating for this long; a
 # frozen guest otherwise holds the slot until the 2 h job timeout.
