@@ -270,6 +270,10 @@ ccache_write_isolation = true
 priority = "gate"
 min_queued_age_seconds = 0
 labels = ["self-hosted", "macOS", "ARM64", "spectr-build", "spectr-build-vm", "spectr-gate-fast", "spectr-release"]
+# Release VMs receive the host-owned signing inputs read-only. The guest
+# preflight refuses before registration when either host directory is absent.
+signing_secrets_root = "/Users/danielraffel/.config/pulp/secrets"
+signing_keychain_root = "/Users/danielraffel/Library/Keychains"
 # The trusted m5studio lane also performs signed Spectr releases. Other
 # Spectr lanes also poll Spectr Release so it is never starved, but only this
 # lane carries the spectr-release label, so a release cannot land on an
