@@ -34,6 +34,8 @@ set -euo pipefail
 _TARTCI_LINUX_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../common/tart-home.lib.sh
 . "$_TARTCI_LINUX_ROOT/providers/common/tart-home.lib.sh"
+# shellcheck source=../common/tart-run.lib.sh
+. "$_TARTCI_LINUX_ROOT/providers/common/tart-run.lib.sh"
 TART_HOME="$(tartci_default_tart_home)" || exit 1
 export TART_HOME
 GOLDEN="${PULP_LINUX_GOLDEN:-pulp-linux-build:latest}"
@@ -105,6 +107,7 @@ cleanup(){
 }
 trap cleanup EXIT
 
+audio_option="$(tartci_tart_run_options)" || exit 1
 note "cloning $GOLDEN → $VM (CoW)"
 tart clone "$GOLDEN" "$VM"
 CLONED=1
@@ -114,7 +117,7 @@ TART_RUN_ARGS=(--no-graphics --dir="ccache:$CACHE_ROOT/ccache-linux")
 if [ "$CROSS" = 1 ] && [ "$EMULATOR" = "rosetta" ]; then
   TART_RUN_ARGS+=(--rosetta=rosetta)
 fi
-tart run ${TART_RUN_ARGS[@]+"${TART_RUN_ARGS[@]}"} "$VM" >/dev/null 2>&1 & RPID=$!
+tart run ${audio_option:+"$audio_option"} ${TART_RUN_ARGS[@]+"${TART_RUN_ARGS[@]}"} "$VM" >/dev/null 2>&1 & RPID=$!
 
 IP=""; for _ in $(seq 1 60); do IP="$(tart ip "$VM" 2>/dev/null || true)"; [ -n "$IP" ] && break; sleep 2; done
 [ -n "$IP" ] || die "no IP for $VM after 120s"

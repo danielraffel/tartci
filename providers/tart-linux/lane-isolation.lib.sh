@@ -42,6 +42,9 @@
 # start otherwise. The profile renderer (scripts/macos_fleet_lanes.py,
 # [[linux_lane]]) always sets it.
 
+# shellcheck source=../common/tart-run.lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../common/tart-run.lib.sh"
+
 TARTCI_LINUX_ISOLATION_GOLDEN_CHECK_SETS="fleet-ci"
 
 tartci_linux_host_cache_enabled() {
@@ -267,6 +270,7 @@ tartci_linux_offers_publickey_only() {
 # directory (used only when the host cache is on).
 tartci_linux_tart_run_options() {
   local cache_dir="${1:-}"
+  tartci_tart_run_options || return 1
   if tartci_linux_host_cache_enabled; then
     printf '%s\n' "--dir=ccache:$cache_dir"
   fi

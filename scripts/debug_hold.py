@@ -43,6 +43,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import tart_run
+
 try:
     import tomllib
 except ModuleNotFoundError:  # Python < 3.11
@@ -357,7 +359,13 @@ def cmd_inspect(args: argparse.Namespace, sys_: System, directory: Path) -> int:
         # No --dir shares: the held VM inspects its own disk, and a plain boot
         # has no share to remount. It never registers: its runner service and
         # JIT config were removed before it was kept, and nothing mints one.
-        sys_.spawn(["tart", "run", "--no-graphics", name], directory / f"{name}.run.log")
+        rc, help_text, _ = sys_.run(["tart", "run", "--help"], timeout=10)
+        try:
+            run_options = tart_run.run_options(rc, help_text)
+        except tart_run.HelpUnavailable as exc:
+            print(exc, file=sys.stderr)
+            return 3
+        sys_.spawn(["tart", "run", "--no-graphics", *run_options, name], directory / f"{name}.run.log")
         value["inspecting_since"] = sys_.now()
         _write(path, value)
     user = os.environ.get("TARTCI_VM_USER", "admin")

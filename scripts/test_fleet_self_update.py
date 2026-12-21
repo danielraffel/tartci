@@ -259,6 +259,8 @@ class FakeSystem(su.System):
             assert tart_pin.OPT != Path("/opt/homebrew/opt"), "tart_pin.OPT is not patched"
         if a[0] == tart_pin.TART and a[1:] == ["--version"]:
             return ok(self.tart + "\n") if self.tart else su.Result(127, "", "not installed")
+        if a == [tart_pin.TART, "run", "--help"]:
+            return ok("  --no-graphics\n  --no-audio\n")
         if a[0] == tart_pin.TART and a[1] == "clone":
             return ok()
         if a[0] == tart_pin.TART and a[1] == "stop":
@@ -7694,6 +7696,9 @@ class TartUpgradeTests(Base):
         upgrade = self.index_of(lambda a: a[:2] == [tart_pin.BREW, "upgrade"])
         off = self.index_of(lambda a: a[:3] == ["./tartci", "pool", "off"] and "--plan" not in a)
         install = self.index_of(lambda a: "install" in a and "--apply" in a)
+        launches = [a for a in self.calls("/bin/sh", "-c") if "--no-graphics" in " ".join(a)]
+        self.assertEqual(len(launches), 1)
+        self.assertIn("--no-audio", launches[0])
         boot = self.index_of(lambda a: a[:2] == [tart_pin.TART, "ip"])
         self.assertLess(off, upgrade)
         self.assertLess(upgrade, boot)
