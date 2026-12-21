@@ -183,6 +183,7 @@ RUNNER_VERSION="${TARTCI_RUNNER_VERSION:-${PULP_RUNNER_VERSION:-$DEFAULT_RUNNER_
 RUNNER_SHA256="${TARTCI_RUNNER_SHA256:-${PULP_RUNNER_SHA256:-}}"
 # shellcheck source=providers/tart-macos/guest-proxy.lib.sh
 source "$TARTCI_ROOT/providers/tart-macos/guest-proxy.lib.sh"
+source "$TARTCI_ROOT/providers/tart-macos/slot-mac.lib.sh"
 # The configured relay carries the port; each VM's proxy host is its own vmnet
 # gateway (tartci_guest_proxy_prepare in guest-proxy.lib.sh).
 GUEST_HTTP_PROXY_CONFIGURED="${TARTCI_GUEST_HTTP_PROXY:-}"
@@ -3062,6 +3063,13 @@ boot_vm_to_ssh(){
   # cannot miss a clone completed immediately before the trap is delivered.
   CURRENT_VM="$vm"
   if ! tartci_vm_lease_guard_run tart clone "$GOLDEN" "$vm"; then
+    discard_current_vm
+    tartci_release_vm_lease
+    runtime_emit_complete fail boot_failed 1 "" "$logdir"
+    return 1
+  fi
+  if ! tartci_set_tart_vm_mac "$vm" "$(tartci_slot_mac "${HOSTNAME:-$(hostname -s)}" "${RUNNER_NAME}-${SLOT}")"; then
+    note "[$i] failed to persist deterministic MAC for $vm"
     discard_current_vm
     tartci_release_vm_lease
     runtime_emit_complete fail boot_failed 1 "" "$logdir"

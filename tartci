@@ -276,6 +276,17 @@ cmd_doctor() {
     shift
     tartci_toml_exec "$HERE/scripts/build_disagreement.py" "$@"
   fi
+  echo "vmnet DHCP leases:"
+  while IFS= read -r _dhcp_line; do
+    case "$_dhcp_line" in
+      OK\ *) c_ok "${_dhcp_line#OK }" ;;
+      WARN\ *) c_warn "${_dhcp_line#WARN }" ;;
+      *) c_warn "$_dhcp_line" ;;
+    esac
+  done < <(tartci_verified_python_run "$HERE/scripts/vmnet_dhcp.py" \
+    --leases-file "${TARTCI_DHCP_LEASES_FILE:-/var/db/dhcpd_leases}" 2>/dev/null \
+    || echo "WARN vmnet DHCP lease report unavailable")
+  unset _dhcp_line
   echo "tartci doctor — host: $(uname -m) $(sw_vers -productName 2>/dev/null) $(sw_vers -productVersion 2>/dev/null)"
   echo "prereqs:"
   for t in tart qemu-system-aarch64 qemu-img sshpass gh git jq; do

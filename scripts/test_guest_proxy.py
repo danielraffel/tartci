@@ -194,6 +194,35 @@ class PrepareTests(unittest.TestCase):
         self.assertIn("guest_proxy_unreachable reason=gateway_out_of_range ip=192.168.1.20",
                       got["events"])
 
+    def test_dhcp_pool_count_parses_bootpd_records(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            leases = Path(directory) / "dhcpd_leases"
+            leases.write_text(
+                "{ name=guest-1 ip_address=192.168.64.37 hw_address=aa lease=0x1 }\n"
+                "{ name=guest-2 ip_address=192.168.64.38 hw_address=bb lease=0x2 }\n"
+                "{ name=guest-3 ip_address=192.168.65.2 hw_address=cc lease=0x3 }\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["bash", "-c", f'source "{LIB}"; '
+                 'TARTCI_DHCP_LEASES_FILE="$1"; '
+                 'tartci_guest_proxy_dhcp_pool_count 192.168.64', "_", str(leases)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(proc.stdout.strip(), "2")
+
+    def test_out_of_range_guest_does_not_claim_unrelated_pool_exhaustion(self) -> None:
+        proc = subprocess.run(
+            ["bash", "-c", f'source "{LIB}"; '
+             'note(){ printf "%s\\n" "$*"; }; event(){ :; }; '
+             'GUEST_PROXY_PROBE_FAILURES=0; '
+             'tartci_guest_proxy_prepare 192.168.1.20 http://192.168.64.1:49125'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("DHCP pool lease count unavailable for 192.168.1.0/24", proc.stdout)
+        self.assertNotIn("exhaustion", proc.stdout)
+
 
 class BackoffTests(unittest.TestCase):
     def backoff(self, streak: int, poll: int = 20) -> int:

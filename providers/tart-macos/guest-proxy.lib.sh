@@ -88,6 +88,27 @@ tartci_guest_proxy_for_ip(){
   printf 'http://%s:%s\n' "$gateway" "$port"
 }
 
+tartci_guest_proxy_dhcp_pool_count(){
+  local subnet="$1" leases="${TARTCI_DHCP_LEASES_FILE:-/var/db/dhcpd_leases}"
+  case "$subnet" in
+    192.168.64|192.168.65|192.168.66|192.168.67) ;;
+    *) return 1 ;;
+  esac
+  [ -r "$leases" ] || return 1
+  awk -v subnet="$subnet" '
+    {
+      rest = $0
+      while (match(rest, /ip_address=[0-9][0-9.]*/)) {
+        ip = substr(rest, RSTART + 11, RLENGTH - 11)
+        split(ip, p, ".")
+        if (p[1] "." p[2] "." p[3] == subnet) count++
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+    }
+    END { print count + 0 }
+  ' "$leases"
+}
+
 # The command the guest runs: one request through $1. Its exit is curl's.
 tartci_guest_proxy_probe_command(){
   printf "curl -sS -o /dev/null --noproxy '' --proxy '%s' --connect-timeout '%s' --max-time '%s' '%s'" \
@@ -123,6 +144,16 @@ tartci_guest_proxy_prepare(){
      || ! proxy="$(tartci_guest_proxy_for_ip "$ip" "$configured")"; then
     GUEST_PROXY_PROBE_FAILURES=$((GUEST_PROXY_PROBE_FAILURES + 1))
     note "guest $ip is outside vmnet's 192.168.64.0/22; no relay gateway to use"
+    subnet="${ip%.*}"
+    if count="$(tartci_guest_proxy_dhcp_pool_count "$subnet")"; then
+      if [ "$count" -ge 250 ]; then
+        note "DHCP pool exhaustion risk: $subnet.0/24 has $count leases (read-only /var/db/dhcpd_leases)"
+      else
+        note "DHCP pool $subnet.0/24 has $count leases (read-only /var/db/dhcpd_leases)"
+      fi
+    else
+      note "DHCP pool lease count unavailable for $subnet.0/24 (read-only /var/db/dhcpd_leases)"
+    fi
     event guest_proxy_unreachable \
       "reason=gateway_out_of_range ip=$ip configured=$configured streak=$GUEST_PROXY_PROBE_FAILURES" \
       "reason=gateway_out_of_range" "streak=$GUEST_PROXY_PROBE_FAILURES"
