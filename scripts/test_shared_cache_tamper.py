@@ -287,6 +287,8 @@ tartci_release_vm_lease(){ echo release >>"$calls"; }
 tartci_boundary_proof_start(){ :; }
 tartci_vm_lease_guard_run(){ return 0; }
 tartci_set_tart_vm_size(){ return 0; }
+tartci_slot_mac(){ echo 02:00:00:00:00:01; }
+tartci_set_tart_vm_mac(){ return 0; }
 tartci_lifecycle_mark(){ :; }
 tartci_prepare_disk_root(){ mkdir -p "$1"; }
 tartci_ccache_guard(){ :; }
