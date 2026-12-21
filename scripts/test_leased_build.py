@@ -37,6 +37,7 @@ class LeasedBuildTests(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}",
                     "FAKE_TARTCI_LOG": str(self.log)}
         self.env.pop("LEASED_BUILD_ID", None)
+        self.env.pop("LEASED_BUILD_CLASS", None)
 
     def run_wrapper(self, *args: str, **env: str) -> subprocess.CompletedProcess:
         return subprocess.run(["bash", str(SCRIPT), *args], text=True, capture_output=True,
