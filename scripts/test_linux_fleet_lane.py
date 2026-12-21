@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The isolated Linux fleet lane: runner contract, guest checks, profile, alarm.
 
-A [[linux_lane]] serves one workflow of a repository whose PR code is
+A [[linux_lane]] serves workflows of a repository whose PR code is
 untrusted. These tests pin what makes that safe: a bounded job time, no host
 mount, Softnet, a hardened guest login, golden checks before registration, a
 profile schema that refuses anything wider, and an alarm for a queued job.
@@ -110,13 +110,24 @@ class IsolationConfigTests(unittest.TestCase):
                  priority: str = "vm") -> subprocess.CompletedProcess:
         script = (f"source {MONITOR}; source {VM_LEASE} >/dev/null 2>&1; source {ISOLATION}; "
                   f"tartci_linux_lane_config_problems '{labels}' '{workflow}' '{priority}'")
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("TARTCI_LINUX_")}
+        clean = {k: v for k, v in os.environ.items()
+                 if not k.startswith("TARTCI_LINUX_") and k != "TARTCI_RUNNER_WORKFLOW_NAMES"}
         return subprocess.run(["bash", "-c", script], env={**clean, **env},
                               capture_output=True, text=True, check=False)
 
     def test_strict_contract_passes(self) -> None:
         proc = self.problems(STRICT_ENV)
         self.assertEqual(proc.returncode, 0, proc.stdout)
+
+    def test_isolated_lane_accepts_plural_workflow_setting(self) -> None:
+        proc = self.problems({**STRICT_ENV, "TARTCI_RUNNER_WORKFLOW_NAMES": "ci\nReview verdict"},
+                             workflow="")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+
+    def test_isolated_lane_rejects_blank_plural_workflow_setting(self) -> None:
+        proc = self.problems({**STRICT_ENV, "TARTCI_RUNNER_WORKFLOW_NAMES": "\n \r\n"})
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("TARTCI_RUNNER_WORKFLOW_NAMES", proc.stdout)
 
     def test_unset_knobs_keep_the_pulp_lane_unchanged(self) -> None:
         self.assertEqual(self.problems({}).returncode, 0)
@@ -209,6 +220,52 @@ class IsolationConfigTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("invalid Linux lane isolation configuration", proc.stderr)
             self.assertFalse((root / "calls.log").exists(), "nothing may run before the check")
+
+
+class QueueDemandTests(unittest.TestCase):
+    def scan(self, **settings: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_exe(root / "tart", "exit 1\n")
+            write_exe(root / "fake-gh", f"""\
+                case "$2" in
+                  rate_limit)
+                    echo '{{"resources":{{"core":{{"limit":5000,"remaining":4999}}}}}}' ;;
+                  */actions/workflows\\?*)
+                    echo '{{"total_count":2,"workflows":[{{"id":412736730,"name":"ci"}},{{"id":412741997,"name":"Review verdict"}}]}}' ;;
+                  */workflows/412736730/runs\\?status=queued\\&*)
+                    echo '{{"total_count":1,"workflow_runs":[{{"id":50696280636,"name":"ci","status":"queued","event":"pull_request"}}]}}' ;;
+                  */actions/runs\\?status=queued\\&*)
+                    echo '{{"total_count":3,"workflow_runs":[{{"id":50714099864,"name":"Review verdict","status":"queued","event":"issue_comment"}},{{"id":50696280636,"name":"ci","status":"queued","event":"pull_request"}},{{"id":9,"name":"Review verdict trigger","status":"queued","event":"issue_comment"}}]}}' ;;
+                  */runs\\?status=*) echo '{{"total_count":0,"workflow_runs":[]}}' ;;
+                  */runs/50696280636/jobs\\?*)
+                    echo '{{"total_count":1,"jobs":[{{"id":156435564235,"name":"python-39","status":"queued","labels":{json.dumps(LANE_LABELS.split(","))}}}]}}' ;;
+                  */runs/50714099864/jobs\\?*)
+                    echo '{{"total_count":1,"jobs":[{{"id":156491101287,"name":"review-verdict","status":"queued","labels":{json.dumps(LANE_LABELS.split(","))}}}]}}' ;;
+                  *) exit 1 ;;
+                esac
+            """)
+            # Run the supervisor's scan without entering the VM loop.
+            startup, separator, _ = RUNNER.read_text().partition("\nrun_one(){")
+            self.assertTrue(separator)
+            env = {"HOME": temp, "PATH": f"{temp}:{Path(sys.executable).parent}:/usr/bin:/bin",
+                   "TART_HOME": str(root / "vms"), "TARTCI_GH_CLI": "fake-gh",
+                   "TARTCI_RUNNER_REPO": "danielraffel/fleet-handbook",
+                   "TARTCI_RUNNER_LABELS": LANE_LABELS, "TARTCI_QUEUE_STAGGER_MAX_SECS": "0",
+                   **settings}
+            return subprocess.run(["bash", "-c", startup + "\nqueued_work", str(RUNNER)],
+                                  env=env, cwd=root, capture_output=True, text=True, timeout=30)
+
+    def test_plural_counts_queued_jobs_in_both_workflows(self) -> None:
+        proc = self.scan(TARTCI_RUNNER_WORKFLOW_NAME="ci",
+                         TARTCI_RUNNER_WORKFLOW_NAMES="ci\nReview verdict")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "2", proc.stderr)
+
+    def test_singular_counts_queued_jobs_in_one_workflow(self) -> None:
+        proc = self.scan(TARTCI_RUNNER_WORKFLOW_NAME="ci")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "1", proc.stderr)
 
 
 def lib_call(script: str, env: dict | None = None, stdin: str | None = None) -> subprocess.CompletedProcess:
@@ -701,6 +758,13 @@ class ProfileTests(unittest.TestCase):
             ["com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.plist",
              "com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.slot2.plist"])
 
+    def test_m5_fleet_handbook_renders_both_workflows(self) -> None:
+        data = self.m.load(ROOT / "profiles/m5-macos-fleet.toml")
+        name = "com.danielraffel.tartci.tart-runner-linux-fleet.m5.fleet-handbook-ci.plist"
+        env = plistlib.loads(self.m.rendered_plists(data)[name])["EnvironmentVariables"]
+        self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_NAMES"], "ci\nReview verdict")
+        self.assertNotIn("TARTCI_RUNNER_WORKFLOW_NAME", env)
+
     def test_enabled_lane_renders_the_isolation_contract(self) -> None:
         data = self.data()
         data["linux_lane"][0]["enabled"] = True
@@ -751,6 +815,11 @@ class ProfileTests(unittest.TestCase):
             "macos lane label": mutated(labels=["self-hosted", "Linux", "ARM64", "spectr-build"]),
             "extra label": mutated(labels=LANE_LABELS.split(",") + ["more"]),
             "two workflows": mutated(workflow="ci,Review verdict"),
+            "no workflow field": mutated(workflow=KeyError),
+            "both workflow fields": mutated(workflows=["ci"]),
+            "empty workflow list": mutated(workflow=KeyError, workflows=[]),
+            "multiline name": mutated(workflow=KeyError, workflows=["ci\nReview verdict"]),
+            "duplicate name": mutated(workflow=KeyError, workflows=["ci", "ci"]),
             "big vm": mutated(vm_cores=4),
             "three vms": mutated(supervisors=3),
             "no max job": mutated(max_job_seconds=KeyError),
@@ -846,8 +915,22 @@ class QueueAlarmTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertIn("DISABLED", self.sent[0][1])
 
+    def test_alarm_checks_both_workflows(self) -> None:
+        lane = dict(self.LANE, workflows=["ci", "Review verdict"])
+        del lane["workflow"]
+        self.assertTrue(self.alarm_mod._valid_lane(lane))
+        run = self.fake_run([self.job(2400)])
+
+        def both_workflows(argv, **kwargs):
+            proc = run(argv, **kwargs)
+            return subprocess.CompletedProcess(argv, proc.returncode,
+                                               proc.stdout.replace('"other"', '"Review verdict"'))
+
+        self.assertEqual(len(self.alarm_mod.lane_jobs(lane, both_workflows)), 2)
+
     def test_a_disabled_lane_with_an_enabled_sibling_does_not_alarm(self) -> None:
-        enabled = dict(self.LANE, host="m5studio")
+        enabled = dict(self.LANE, host="m5studio", workflows=["ci", "Review verdict"])
+        del enabled["workflow"]
         disabled = dict(self.LANE, host="m1", enabled=False)
         out = self.alarm_mod.alert_pass(
             now=self.NOW, lanes=[disabled, enabled], run=self.fake_run([self.job(2400)]),

@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """Tell the owner when a job for a Linux fleet lane has been queued too long.
 
-A [[linux_lane]] (scripts/macos_fleet_lanes.py) serves one workflow of one
-repository with no hosted fallback. When the lane is down, unloaded, or its
-golden fails its checks, that workflow's jobs stay queued (GitHub fails a
-self-hosted job only after 24 hours) and the repository's required check sits
-pending with nothing reporting it. This is that report.
+A [[linux_lane]] serves workflows from one repository. When the lane cannot
+start a runner, its jobs stay queued and the required checks stay pending.
 
 The launchd watchdog calls `alert_pass` on every pass, on every fleet host, so
 a lane whose own host is down is still reported by its peers. At most every
 READ_SECS this host lists each declared Linux lane's (enabled or not) queued
-and in-progress runs of the lane's workflow and their jobs. A job still
+and in-progress runs of the lane's workflows and their jobs. A job still
 `queued`, requesting exactly the lane's labels (case-insensitively):
 
   * while no job of the lane runs, past `queued_alarm_seconds`: "unserved";
@@ -132,19 +129,23 @@ def _read_complete(path: str, rows_key: str, run: Runner, sleep: Callable[[float
                        f"after {SHORT_READ_RETRIES + 1} reads")
 
 
+def _workflows(lane: dict) -> list[str]:
+    return lane["workflows"] if "workflows" in lane else [lane.get("workflow")]
+
+
 def lane_jobs(lane: dict, run: Runner, sleep: Callable[[float], None] = time.sleep) -> list:
-    """Every job of the lane's workflow in queued or in-progress runs.
+    """Every job of the lane's workflows in queued or in-progress runs.
 
     Raises when GitHub cannot be read completely: rows missing against
     total_count are a failed read, never a shorter list.
     """
-    repo, workflow = lane["repo"], lane["workflow"]
+    repo, workflows = lane["repo"], _workflows(lane)
     jobs: list = []
     for status in ("queued", "in_progress"):
         rows = _read_complete(f"repos/{repo}/actions/runs?status={status}&per_page={PAGE}",
                               "workflow_runs", run, sleep)
         for row in rows:
-            if row.get("name") != workflow:
+            if row.get("name") not in workflows:
                 continue
             jobs.extend(_read_complete(
                 f"repos/{repo}/actions/runs/{row['id']}/jobs?per_page={PAGE}", "jobs", run, sleep))
@@ -179,7 +180,9 @@ def _valid_lane(lane: object) -> bool:
     """
     return (isinstance(lane, dict) and type(lane.get("enabled")) is bool
             and isinstance(lane.get("id"), str) and isinstance(lane.get("repo"), str)
-            and isinstance(lane.get("workflow"), str)
+            and ("workflow" in lane) != ("workflows" in lane)
+            and isinstance(_workflows(lane), list) and bool(_workflows(lane))
+            and all(isinstance(name, str) and name.strip() for name in _workflows(lane))
             and isinstance(lane.get("labels"), list)
             and all(isinstance(label, str) for label in lane["labels"])
             and type(lane.get("queued_alarm_seconds")) is int)
@@ -205,8 +208,9 @@ def declared_lanes(profiles: Optional[list] = None) -> list:
     return lanes
 
 
-def _served_key(lane: dict) -> tuple:
-    return (lane["repo"], lane["workflow"], tuple(sorted(label.lower() for label in lane["labels"])))
+def _served_keys(lane: dict) -> set[tuple]:
+    labels = tuple(sorted(label.lower() for label in lane["labels"]))
+    return {(lane["repo"], workflow, labels) for workflow in _workflows(lane)}
 
 
 def alarmed_lanes(lanes: list) -> list:
@@ -219,8 +223,8 @@ def alarmed_lanes(lanes: list) -> list:
     expects to run. When no host serves a label, its disabled lanes are still
     read, because queued jobs for it are then truly unserved.
     """
-    serving = {_served_key(lane) for lane in lanes if lane["enabled"]}
-    return [lane for lane in lanes if lane["enabled"] or _served_key(lane) not in serving]
+    serving = {key for lane in lanes if lane["enabled"] for key in _served_keys(lane)}
+    return [lane for lane in lanes if lane["enabled"] or _served_keys(lane) - serving]
 
 
 def _read_stamp(stamp: Path) -> dict:
@@ -237,7 +241,8 @@ def _message(lane: dict, kind: str, jobs: list) -> str:
     state = "enabled" if lane.get("enabled") else "DISABLED"
     why = ("no job of this lane is running, so nothing is serving it"
            if kind == "unserved" else "queued behind running jobs well past the alarm")
-    return (f"[tartci] {lane['repo']} `{lane['workflow']}`: {len(jobs)} job(s) queued for "
+    workflows = " | ".join(_workflows(lane))
+    return (f"[tartci] {lane['repo']} `{workflows}`: {len(jobs)} job(s) queued for "
             f"the {lane['host']} Linux lane {lane['id']} ({state}; labels "
             f"{','.join(lane['labels'])}); {why}. Oldest {oldest['name']} queued "
             f"{minutes} min. Check the lane on {lane['host']} (`tartci status`, the lane "

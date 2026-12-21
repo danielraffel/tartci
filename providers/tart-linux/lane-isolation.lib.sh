@@ -70,10 +70,11 @@ _tartci_linux_version_ok() {
 }
 
 # Print one line per problem in the lane's isolation settings; return 1 when
-# there is any. $1 is the lane's runner labels, $2 its workflow name, $3 the
-# lease priority the supervisor would take.
+# there is any. $1 is the lane's runner labels, $2 its singular workflow
+# setting, and $3 the lease priority the supervisor would take.
 tartci_linux_lane_config_problems() {
   local labels="${1:-}" workflow="${2:-}" priority="${3:-}" problems=0
+  local workflows="${TARTCI_RUNNER_WORKFLOW_NAMES:-$workflow}"
   local host_cache="${TARTCI_LINUX_HOST_CACHE:-1}"
   local net="${TARTCI_LINUX_GUEST_NET:-shared}"
   local harden="${TARTCI_LINUX_GUEST_HARDEN:-0}"
@@ -114,7 +115,8 @@ tartci_linux_lane_config_problems() {
       [ "$harden" = 1 ] || problem "isolated lane: TARTCI_LINUX_GUEST_HARDEN must be 1"
       [ -n "$checks" ] || problem "isolated lane: TARTCI_LINUX_GOLDEN_CHECKS must be set"
       [ -n "$max_job" ] || problem "isolated lane: TARTCI_LINUX_MAX_JOB_SECS must be set"
-      [ -n "$workflow" ] || problem "isolated lane: TARTCI_RUNNER_WORKFLOW_NAME must be set"
+      [[ "$workflows" == *[![:space:]]* ]] \
+        || problem "isolated lane: set TARTCI_RUNNER_WORKFLOW_NAMES or TARTCI_RUNNER_WORKFLOW_NAME"
       [ -n "$max_log" ] || problem "isolated lane: TARTCI_LINUX_MAX_LOG_MB must be set"
       [ "$key_source" = virtio ] || problem "isolated lane: TARTCI_LINUX_HOST_KEY_SOURCE must be virtio, got: ${key_source:-<empty>}"
       case ",$labels_lc," in
