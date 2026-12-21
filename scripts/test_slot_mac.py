@@ -33,8 +33,8 @@ class SlotMacTests(unittest.TestCase):
 
     def test_config_is_updated_atomically(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            vm = Path(directory) / "job"
-            vm.mkdir()
+            vm = Path(directory) / "vms" / "job"
+            vm.mkdir(parents=True)
             config = vm / "config.json"
             config.write_text(json.dumps({"cpuCount": 2}), encoding="utf-8")
             env = os.environ | {"TART_HOME": directory}

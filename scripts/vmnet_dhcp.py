@@ -9,19 +9,17 @@ import re
 from collections import Counter
 from pathlib import Path
 
-LEASE = re.compile(r"^lease\s+(\d+\.\d+\.\d+\.\d+)\s*\{")
+LEASE = re.compile(r"\bip_address=(\d+\.\d+\.\d+\.\d+)\b")
 
 
 def lease_counts(path: str | Path) -> Counter[str]:
     counts: Counter[str] = Counter()
     with Path(path).open(encoding="utf-8") as handle:
         for line in handle:
-            match = LEASE.match(line)
-            if not match:
-                continue
-            address = ipaddress.ip_address(match.group(1))
-            subnet = ipaddress.ip_network(f"{address}/24", strict=False)
-            counts[str(subnet.network_address)] += 1
+            for match in LEASE.finditer(line):
+                address = ipaddress.ip_address(match.group(1))
+                subnet = ipaddress.ip_network(f"{address}/24", strict=False)
+                counts[str(subnet.network_address)] += 1
     return counts
 
 

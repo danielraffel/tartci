@@ -12,8 +12,13 @@ class VmnetDhcpTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "dhcpd_leases"
             path.write_text(
-                "".join(f"lease 192.168.64.{index} {{\n}}\n" for index in range(1, 251))
-                + "lease 192.168.65.2 {\n}\n",
+                "".join(
+                    f"{{ name=guest-{index} ip_address=192.168.64.{index} "
+                    "hw_address=aa:bb:cc:dd:ee:ff lease=0x1234 }\n"
+                    for index in range(1, 251)
+                )
+                + "{ name=guest-other ip_address=192.168.65.2 "
+                  "hw_address=aa:bb:cc:dd:ee:01 lease=0x1234 }\n",
                 encoding="utf-8",
             )
             lines = vmnet_dhcp.report(path)
