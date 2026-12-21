@@ -324,19 +324,41 @@ class BackgroundClass(StoreTestCase):
 
 
 class PromptReserve(StoreTestCase):
-    def test_auto_reserve_learns_last_gate_lease_size(self) -> None:
-        cfg = {"gate_prompt_reserve_cores": 6, "gate_prompt_reserve_auto": 1,
-               "serves_gate": 1, "reserved_gate_cores": 8, "gate_priority": 100}
+    def test_auto_reserve_is_zero_until_a_gate_waiter_appears(self) -> None:
+        cfg = {"gate_prompt_reserve_cores": 0, "gate_prompt_reserve_auto": 1,
+               "serves_gate": 1, "reserved_gate_cores": 8, "gate_priority": 100,
+               "rank_vm_waiters": 1, "waiter_fresh_secs": 90}
         self.store.mkdir(parents=True)
-        self.assertEqual(leases.prompt_reserve(self.store, cfg), (6, "profile_default"))
+        self.assertEqual(leases.prompt_reserve(self.store, cfg), (0, "demand_idle"))
+        waiter = {"id": "gate-waiter", "priority": 110, "priority_class": "gate",
+                  "lease_size_cores": 5}
+        with mock.patch.object(leases, "load_waiters", return_value=([waiter], [])), \
+             mock.patch.object(leases, "live_waiters", return_value=([waiter], [])):
+            self.assertEqual(leases.prompt_reserve(self.store, cfg), (5, "gate_waiters"))
         leases.write_gate_hint(self.store, 3)
-        self.assertEqual(leases.prompt_reserve(self.store, cfg), (3, "last_gate_lease"))
+        self.assertEqual(leases.prompt_reserve(self.store, cfg), (0, "demand_idle"))
         cfg["serves_gate"] = 0
-        self.assertEqual(leases.prompt_reserve(self.store, cfg)[0], 6)
+        cfg["gate_prompt_reserve_cores"] = 6
+        cfg["gate_prompt_reserve_auto"] = 0
+        self.assertEqual(leases.prompt_reserve(self.store, cfg), (6, "configured"))
 
     def test_gate_admission_records_the_hint(self) -> None:
         self.gate("g1", 5)
         self.assertEqual(leases.read_gate_hint(self.store), 5)
+
+    def test_status_reports_recent_gate_wait_latency(self) -> None:
+        self.store.mkdir(parents=True)
+        leases.journal_lease_events(self.store, [{
+            "event": "gate_wait_granted", "waiter_id": "w1", "lane": "pulp",
+            "cores": 6, "registered_at": "2026-12-21T18:00:00Z", "wait_secs": 4,
+        }])
+        args = leases.parse_args([
+            "status", "--store-dir", str(self.store), "--capacity", str(T),
+            "--reserved-gate-cores", str(S), "--capacity-mem-mb", "0",
+            "--gate-wait-latency-samples", "1", "--json",
+        ])
+        status = leases.status_digest(args)
+        self.assertEqual(status["gate_wait_to_grant"][0]["wait_secs"], 4)
 
 
 class WaitAndPartial(StoreTestCase):
@@ -391,7 +413,16 @@ class GovernorConfig(unittest.TestCase):
         self.fleet.write_text('[host]\nid = "m5"\n\n[[lane]]\nid = "pulp-gate"\n')
         p = self.profile(role="dev-overflow")
         self.assertTrue(p["serves_gate"])
-        self.assertEqual(p["gate_prompt_reserve_cores"], 6)
+        self.assertEqual(p["gate_prompt_reserve_cores"], 0)
+        policy = host_profile.lease_policy_settings(str(self.fleet))
+        self.assertTrue(policy["rank_vm_waiters"])
+
+    def test_gate_waiter_ranking_can_be_disabled(self) -> None:
+        self.fleet.write_text(
+            '[host]\nid = "m5"\n\n[leases]\nrank_vm_waiters = false\n\n'
+            '[[lane]]\nid = "pulp-gate"\n'
+        )
+        self.assertFalse(host_profile.lease_policy_settings(str(self.fleet))["rank_vm_waiters"])
 
     def test_role_defaults_for_background_share(self) -> None:
         self.assertEqual(self.profile(role="dedicated-builder")["background_share_cores"], 6)
