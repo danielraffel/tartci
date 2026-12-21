@@ -342,7 +342,10 @@ class AdmissionBlocked(Case):
 
     def test_the_runner_names_disk_not_dhcp_and_counts_the_block(self):
         body = RUNNER.read_text()
-        check_at = body.index('if ! tartci_vm_dhcp_check "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}"; then')
+        check_at = body.index(
+            'if ! tartci_vm_dhcp_check "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}" '
+            '"$selected_labels"; then'
+        )
         block = body[check_at:body.index("return 75", check_at)]
         self.assertIn('if [ -n "${VM_DHCP_BLOCKED_BY:-}" ]; then\n      # Not DHCP', block)
         self.assertIn("heartbeat vm-lease-denied", block)
