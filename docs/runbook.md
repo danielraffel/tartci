@@ -2239,8 +2239,8 @@ Do not run Orchard alongside Shipyard and Tart CI.
 Everything is env-driven for genericity: `TARTCI_RUNNER_REPO`,
 `TARTCI_MACOS_GOLDEN` / `TARTCI_LINUX_GOLDEN` / `TARTCI_WIN_GOLDEN`,
 `TARTCI_RUNNER_LABELS`, `TARTCI_RUNNER_GROUP_ID`,
-`TARTCI_RUNNER_WORKFLOW_NAME`, `TARTCI_RUNNER_WORKFLOW_NAMES` (macOS
-equal-priority multi-workflow lane), `TARTCI_RUNNER_WORKFLOW_TIERS` (macOS
+`TARTCI_RUNNER_WORKFLOW_NAME`, `TARTCI_RUNNER_WORKFLOW_NAMES` (macOS and Linux,
+one exact name per line), `TARTCI_RUNNER_WORKFLOW_TIERS` (macOS
 ordered exclusive workflow classes), `TARTCI_RUNNER_WORKFLOW_TIER_GROUPS`
 (matching per-class JIT runner-group IDs), `TARTCI_RUNNER_VERSION` (macOS and Windows agent),
 `TARTCI_RUNNER_SHA256` (required with a non-default runner version),

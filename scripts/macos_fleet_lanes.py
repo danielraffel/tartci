@@ -168,12 +168,14 @@ LANE_KEYS = {
 # job time and a non-gate lease. The profile chooses only what is below, within
 # the bounds validate_linux_lanes enforces.
 LINUX_LANE_KEYS = {
-    "id", "enabled", "repo", "workflow", "labels", "golden", "runner_group_id",
+    "id", "enabled", "repo", "workflow", "workflows", "labels", "golden", "runner_group_id",
     "vm_cores", "supervisors", "max_job_seconds",
     "min_runner_version", "golden_checks", "queued_alarm_seconds",
     "runner_idle_timeout_seconds", "host_non_gate_cores", "jit_attest_key",
 }
-LINUX_LANE_REQUIRED = LINUX_LANE_KEYS - {"runner_idle_timeout_seconds", "jit_attest_key"}
+LINUX_LANE_REQUIRED = LINUX_LANE_KEYS - {
+    "workflow", "workflows", "runner_idle_timeout_seconds", "jit_attest_key",
+}
 LINUX_LANE_BASE_LABELS = ["self-hosted", "Linux", "ARM64"]
 LINUX_LANE_GOLDEN_CHECKS = ("fleet-ci",)
 # 1 or 2 VMs of at most 2 cores: the lane lives in the host's non-gate budget.
@@ -1757,7 +1759,7 @@ def _int_in(value: object, low: int, high: int) -> bool:
 
 
 def validate_linux_lanes(data: dict) -> None:
-    """Refuse a [[linux_lane]] that could reach beyond its one workflow.
+    """Validate an isolated [[linux_lane]] and its queue scope.
 
     Fails closed on any unknown or missing key, and on any value that would
     share a label with another lane, take gate capacity, or leave a job
@@ -1797,9 +1799,20 @@ def validate_linux_lanes(data: dict) -> None:
             fail(f"linux_lane {lane_id}: repo {lane['repo']} is not in LINUX_LANE_REPOS")
         if lane["repo"] in macos_repos:
             fail(f"linux_lane {lane_id}: repo {lane['repo']} already has a macOS lane")
-        workflow = lane["workflow"]
-        if not isinstance(workflow, str) or not workflow.strip() or "\n" in workflow or "," in workflow:
-            fail(f"linux_lane {lane_id}: workflow must be one workflow name")
+        if ("workflow" in lane) == ("workflows" in lane):
+            fail(f"linux_lane {lane_id}: declare exactly one of workflow or workflows")
+        if "workflow" in lane:
+            workflow = lane["workflow"]
+            if (not isinstance(workflow, str) or not workflow.strip()
+                    or any(char in workflow for char in "\r\n,")):
+                fail(f"linux_lane {lane_id}: workflow must be one workflow name")
+        else:
+            workflows = lane["workflows"]
+            if (not isinstance(workflows, list) or not workflows
+                    or any(not isinstance(name, str) or not name.strip()
+                           or "\r" in name or "\n" in name for name in workflows)
+                    or len(set(workflows)) != len(workflows)):
+                fail(f"linux_lane {lane_id}: workflows must be a nonempty array of distinct workflow names")
         labels = lane["labels"]
         if (not isinstance(labels, list) or len(labels) != 4
                 or labels[:3] != LINUX_LANE_BASE_LABELS
@@ -1875,7 +1888,6 @@ def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,
         "TARTCI_RUNNER_REPO": lane["repo"],
         "TARTCI_RUNNER_GROUP_ID": str(lane["runner_group_id"]),
         "TARTCI_RUNNER_LABELS": ",".join(lane["labels"]),
-        "TARTCI_RUNNER_WORKFLOW_NAME": lane["workflow"],
         "TARTCI_RUNNER_QUEUE_MATCH_LABELS": "1",
         "TARTCI_RUNNER_IDLE_TIMEOUT_SECS": str(lane.get("runner_idle_timeout_seconds", 300)),
         "TARTCI_RUNNER_SLOT": str(slot),
@@ -1905,6 +1917,10 @@ def linux_lane_plist(data: dict, lane: dict, *, slot: int = 1,
         "TARTCI_SOFTNET_BIN": f"{LINUX_LANE_SOFTNET_DIR}/softnet",
         "TARTCI_SOFTNET_SHA256": LINUX_LANE_SOFTNET_SHA256,
     }
+    if "workflows" in lane:
+        env["TARTCI_RUNNER_WORKFLOW_NAMES"] = "\n".join(lane["workflows"])
+    else:
+        env["TARTCI_RUNNER_WORKFLOW_NAME"] = lane["workflow"]
     if "jit_attest_key" in lane:
         env["TARTCI_JIT_ATTEST_KEY"] = lane["jit_attest_key"]
     pinned_python = os.environ.get("TARTCI_RENDER_PYTHON")

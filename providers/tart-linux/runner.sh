@@ -51,8 +51,8 @@ LINUX_RUNNER_BREAKER_SCRIPT="$TARTCI_ROOT/scripts/runner_breaker.py"
 REPO="${TARTCI_RUNNER_REPO:-${PULP_RUNNER_REPO:-Generous-Corp/pulp}}"
 LABELS="${TARTCI_RUNNER_LABELS:-${PULP_RUNNER_LABELS:-self-hosted,Linux,ARM64,pulp-build-linux}}"
 RUNNER_GROUP_ID="${TARTCI_RUNNER_GROUP_ID:-${PULP_RUNNER_GROUP_ID:-1}}"
-# Workflow name the --loop gate counts as "queued work". Override per repo.
 WORKFLOW_NAME="${TARTCI_RUNNER_WORKFLOW_NAME:-Build and Test}"
+WORKFLOW_NAMES="${TARTCI_RUNNER_WORKFLOW_NAMES:-}"
 # Host-health auto-yield (opt-in): TARTCI_HOST_VITALS_YIELD=1 makes the --loop gate
 # stop booting NEW VMs while the host is saturated. The decision lives in the shared
 # providers/common/host-health.lib.sh (reading TARTCI_HOST_VITALS_YIELD[_ON_WARN] /
@@ -506,12 +506,28 @@ while [ $# -gt 0 ]; do case "$1" in
 esac; done
 case "$MAX_QUEUED_AGE_SECONDS" in ''|*[!0-9]*) MAX_QUEUED_AGE_SECONDS=0;; esac
 
-# Count fresh queued jobs whose labels this runner can satisfy. 0 on any gh
-# failure, treating a flaky API as "no work" so it does not spin VMs.
+WORKFLOW_ARGS=()
+WORKFLOW_DISPLAY=""
+if [ -n "$WORKFLOW_NAMES" ]; then
+  # Runtime enrichment identifies the workflow from the assigned runner.
+  WORKFLOW_NAME=""
+  while IFS= read -r workflow; do
+    workflow="${workflow%$'\r'}"
+    [[ "$workflow" == *[![:space:]]* ]] || continue
+    WORKFLOW_ARGS+=(--workflow "$workflow")
+    WORKFLOW_DISPLAY="${WORKFLOW_DISPLAY:+$WORKFLOW_DISPLAY | }$workflow"
+  done <<< "$WORKFLOW_NAMES"
+  [ -n "$WORKFLOW_DISPLAY" ] || die "TARTCI_RUNNER_WORKFLOW_NAMES contains no workflow names"
+else
+  WORKFLOW_ARGS=(--workflow "$WORKFLOW_NAME")
+  WORKFLOW_DISPLAY="$WORKFLOW_NAME"
+fi
+
+# Count queued jobs whose labels this runner can satisfy. Print ERR on a failed scan.
 queued_work(){
   python3 "$TARTCI_ROOT/scripts/queue_scan.py" \
     --repo "$REPO" \
-    --workflow "$WORKFLOW_NAME" \
+    ${WORKFLOW_ARGS[@]+"${WORKFLOW_ARGS[@]}"} \
     --labels "$LABELS" \
     --provider tart-linux \
     --lane-id "${TARTCI_QUEUE_LANE_ID:-tart-linux-${TARTCI_RUNNER_SLOT:-$$}}" \
@@ -989,7 +1005,7 @@ if [ "$LOOP" = 1 ]; then
     elif [ "${q:-0}" -gt 0 ]; then
       note "host saturated (host_health_yield=1) — deferring boot ${POLL}s (queued=$q)"; linux_runner_breaker_cancel host_saturated; linux_heartbeat waiting-lease || true; sleep "$POLL"
     else
-      note "waiting ${POLL}s (queued=$q — no '$WORKFLOW_NAME' work)"; linux_runner_breaker_cancel no_demand; linux_heartbeat waiting || true; sleep "$POLL"
+      note "waiting ${POLL}s (queued=$q, workflows: $WORKFLOW_DISPLAY)"; linux_runner_breaker_cancel no_demand; linux_heartbeat waiting || true; sleep "$POLL"
     fi
   done
 else
