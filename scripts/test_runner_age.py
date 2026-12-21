@@ -845,10 +845,16 @@ PY
             self.assertFalse((scratch / "breaker.lock").exists())
 
     def test_stale_log_removal_failure_stops_even_in_or_list(self):
-        source = (HERE.parent / "providers/tart-linux/runner.sh").read_text()
+        provider = HERE.parent / "providers/tart-linux"
+        source = (provider / "runner.sh").read_text()
         start = source.index("run_one(){")
         end = source.index('  state_dir="$(tartci_provider_state_dir', start)
         script = """
+source "$1" || exit 1
+tart(){
+  [ "$*" = 'run --help' ] || return 99
+  printf '%s\\n' '  --no-graphics' '  --no-audio'
+}
 note(){ echo "$*" >&2; }
 now_epoch(){ echo 1; }
 linux_runner_breaker_check(){ return 0; }
@@ -856,9 +862,10 @@ tartci_pool_lock_absent(){ return 0; }
 tartci_check_disk_floor_observed(){ return 0; }
 tartci_prepare_and_check_disk_root_observed(){ return 0; }
 rm(){ return 1; }
-TART_HOME=x LOGROOT=x
+TART_HOME=x LOGROOT=x CACHE_ROOT=x
 """ + source[start:end] + '\necho ALLOCATED\n}\nrun_one 1 || exit $?'
-        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        proc = subprocess.run(["bash", "-c", script, "test", str(provider / "lane-isolation.lib.sh")],
+                              capture_output=True, text=True)
         self.assertEqual(proc.returncode, 1)
         self.assertNotIn("ALLOCATED", proc.stdout)
         self.assertIn("stale listener log could not be cleared", proc.stderr)
