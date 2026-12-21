@@ -13,8 +13,10 @@ class must stay served: a lane with no demand above takes it on the same scan.
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -218,7 +220,7 @@ class SelectionTests(unittest.TestCase):
             f"tier_queued_work(){{ case \"$1\" in {STERILE}) echo 0 ;; "
             f"{MERGE_GROUP}) echo {merge_group} ;; {PR_HEAD}) echo {pr_head} ;; esac; }}\n"
             "tartci_lease_fit_enabled(){ return 0; }\n"
-            f"tartci_lease_fit_probe(){{ case \"$1\" in {fit_cases} *) return 1 ;; esac; }}\n"
+            f"tartci_lease_fit_probe(){{ test \"${{TARTCI_LEASE_FIT_NO_STAMP:-}}\" = 1 || return 9; case \"$1\" in {fit_cases} *) return 1 ;; esac; }}\n"
             "event(){ :; }\n"
             + runner_function("select_work_with_capacity_fallback") + "\n"
             + f"select_work_with_capacity_fallback \"1|$LABELS,{MERGE_GROUP}|1\"\n"
@@ -258,6 +260,37 @@ class SelectionTests(unittest.TestCase):
         text = RUNNER.read_text()
         self.assertIn("capacity admission is blocked", text)
         self.assertNotIn("capacity_exceeded) — the VM-network verification probe cannot clone", text)
+
+
+class VmDhcpTests(unittest.TestCase):
+    def test_capacity_override_allows_network_check_and_clears_breaker_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "vm_dhcp_breaker.py").write_text(
+                "import json\n"
+                "print(json.dumps({'action': 'backoff', 'breaker_open': True, "
+                "'blocked_by': 'capacity_exceeded', 'events': []}))\n"
+            )
+            stamp = root / "probe-env"
+            script = (
+                "set -u\n"
+                f"TARTCI_ROOT={shlex.quote(str(root))}\n"
+                f"STATE_DIR={shlex.quote(str(root))}\n"
+                "RUNNER_NAME=test-lane\n"
+                "TARTCI_VM_DHCP_BREAKER=1\n"
+                f"STAMP_FILE={shlex.quote(str(stamp))}\n"
+                "event(){ :; }\n"
+                "tartci_lease_fit_probe(){ printf '%s' \"${TARTCI_LEASE_FIT_NO_STAMP:-}\" > \"$STAMP_FILE\"; return 0; }\n"
+                f"source {shlex.quote(str(ROOT / 'providers/tart-macos/vm-dhcp.lib.sh'))}\n"
+                "tartci_vm_dhcp_check lane selected-labels\n"
+                "printf '%s|%s|%s|%s\n' \"$?\" \"$VM_DHCP_BACKOFF\" \"$VM_DHCP_BREAKER_OPEN\" \"$VM_DHCP_BLOCKED_BY\"\n"
+            )
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "0|0|0|")
+            self.assertEqual(stamp.read_text(), "1")
 
 
 class RefreshAfterServeTests(unittest.TestCase):

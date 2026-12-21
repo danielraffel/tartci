@@ -80,8 +80,10 @@ print(v if re.fullmatch(r"[a-z_]{1,64}", str(v)) else "")' 2>/dev/null)" || VM_D
     if [ "$blocked_reason" = capacity_exceeded ] && [ -n "$selected_labels" ] \
        && declare -F tartci_lease_fit_probe >/dev/null; then
       probe_rc=0
-      probe_out="$(tartci_lease_fit_probe "$selected_labels" 2>/dev/null)" || probe_rc=$?
+      probe_out="$(TARTCI_LEASE_FIT_NO_STAMP=1 tartci_lease_fit_probe "$selected_labels" 2>/dev/null)" || probe_rc=$?
       if [ "$probe_rc" -eq 0 ]; then
+        VM_DHCP_BACKOFF=0
+        VM_DHCP_BREAKER_OPEN=0
         VM_DHCP_BLOCKED_BY=""
         return 0
       fi

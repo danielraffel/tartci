@@ -1561,7 +1561,7 @@ select_work_with_capacity_fallback(){
   printf '%s' "$q" | grep -qxE '[1-9][0-9]*' || { printf '%s\n' "$selection"; return 0; }
   tartci_lease_fit_enabled || { printf '%s\n' "$selection"; return 0; }
   fit_rc=0
-  tartci_lease_fit_probe "$selected_labels" >/dev/null 2>&1 || fit_rc=$?
+  TARTCI_LEASE_FIT_NO_STAMP=1 tartci_lease_fit_probe "$selected_labels" >/dev/null 2>&1 || fit_rc=$?
   case "$fit_rc" in
     0) printf '%s\n' "$selection"; return 0 ;;
     3|4) ;;
@@ -1578,7 +1578,7 @@ select_work_with_capacity_fallback(){
       }
       selected_labels="$LABELS,$tier_labels"
       fit_rc=0
-      tartci_lease_fit_probe "$selected_labels" >/dev/null 2>&1 || fit_rc=$?
+      TARTCI_LEASE_FIT_NO_STAMP=1 tartci_lease_fit_probe "$selected_labels" >/dev/null 2>&1 || fit_rc=$?
       if [ "$fit_rc" -eq 0 ]; then
         event capacity_fallback "from_tier=$selected_tier to_tier=$tier labels=$selected_labels"
         printf '%s|%s|%s\n' "$candidate_q" "$selected_labels" "$tier"
