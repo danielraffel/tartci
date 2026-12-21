@@ -269,6 +269,44 @@ class GateReclaimDenials(StoreTestCase):
 
 
 class InteractiveBorrowing(StoreTestCase):
+    def reclaim_cfg(self, *, capacity_mem_mb: int = 0) -> dict:
+        args = self.cli_args_for_reclaim(capacity_mem_mb)
+        return leases.capacity_config(args)
+
+    def cli_args_for_reclaim(self, capacity_mem_mb: int) -> object:
+        return leases.parse_args([
+            "status", "--capacity", str(T), "--reserved-gate-cores", str(S),
+            "--capacity-mem-mb", str(capacity_mem_mb), "--dynamic-lending", "on",
+            "--gate-prompt-reserve-cores", "0", "--interactive-share-cores", str(T),
+        ])
+
+    def test_gate_reclaim_preserves_explicit_memory_reservation(self) -> None:
+        cfg = self.reclaim_cfg(capacity_mem_mb=100000)
+        records = [{
+            "id": "i1", "priority": 10, "build_class": "interactive",
+            "lease_size_cores": 14, "lease_size_mem_mb": 28000,
+            "created_at": "2026-12-21T00:00:00Z",
+        }]
+        actions = leases.reclaim_borrowers_for_gate(records, cfg, 8)
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(records[0]["lease_size_cores"], 6)
+        self.assertEqual(records[0]["lease_size_mem_mb"], 28000)
+        self.assertEqual(leases.record_mem_mb(records[0], cfg["per_job_mem_mb"]), 28000)
+
+    def test_gate_reclaim_preserves_estimated_legacy_memory_reservation(self) -> None:
+        cfg = self.reclaim_cfg(capacity_mem_mb=100000)
+        records = [{
+            "id": "i1", "priority": 10, "build_class": "interactive",
+            "lease_size_cores": 14,
+            "created_at": "2026-12-21T00:00:00Z",
+        }]
+        estimated_mem = 14 * cfg["per_job_mem_mb"]
+        actions = leases.reclaim_borrowers_for_gate(records, cfg, 8)
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(records[0]["lease_size_cores"], 6)
+        self.assertEqual(records[0]["lease_size_mem_mb"], estimated_mem)
+        self.assertEqual(leases.record_mem_mb(records[0], cfg["per_job_mem_mb"]), estimated_mem)
+
     def test_gate_reclaims_full_lending_with_prompt_reserve_zero(self) -> None:
         borrower, rc = self.acquire(
             "i1", 14, build_class="interactive", min_cores=2, lending="on", prompt=0

@@ -1248,9 +1248,13 @@ def reclaim_borrowers_for_gate(
             continue
         new_cores = old_cores - shrunk
         old_mem = record_mem_mb(record, cfg["per_job_mem_mb"])
-        new_mem = max(1, old_mem * new_cores // old_cores) if new_cores else 0
         record["lease_size_cores"] = new_cores
-        record["lease_size_mem_mb"] = new_mem
+        # Reclaim changes CPU QoS only. The borrower keeps its original
+        # parallelism, so lowering its RAM reservation would undercount the
+        # host's memory usage. Materialise the estimate for legacy records so
+        # their reservation remains stable across the reclaim.
+        if not record_has_explicit_mem(record):
+            record["lease_size_mem_mb"] = old_mem
         record["preempted"] = True
         record["preempted_at"] = now
         record["gate_reclaimed_for_gate"] = True
