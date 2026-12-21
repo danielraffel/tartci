@@ -267,6 +267,22 @@ workflow = "Release-path PR gate"
 runner_group_id = 1
 
 [[lane]]
+id = "tone3000-native-gate"
+repo = "Generous-Corp/tone3000-on-pulp-native"
+runner_group_id = 1
+registration_scope = "repository"
+golden = "pulp-build-runner:latest"
+ccache_write_isolation = true
+priority = "gate"
+# Share the 14-core gate reserve with an existing 7-core Pulp gate VM.
+vm_cores = 7
+min_queued_age_seconds = 0
+labels = ["self-hosted", "macOS", "ARM64", "tone3000-native-gate"]
+workflows = ["TONE3000 Native macOS Acceptance"]
+replaces_launchd_labels = []
+guest_heartbeat_stale_seconds = 600
+
+[[lane]]
 id = "spectr-gate"
 repo = "danielraffel/spectr"
 runner_group_id = 1
