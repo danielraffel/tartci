@@ -1085,18 +1085,14 @@ def prompt_reserve(
 ) -> tuple[int, str]:
     """Effective prompt reserve P and where it came from. Under the store lock.
 
-    auto + gate host: the size of the last gate lease admitted here (falls back
-    to the profile's one-VM default). Live gate-priority VM lease waiters are
-    gate demand that is about to arrive, so P is at least their total.
+    Auto mode keeps no cores reserved while the host has no live gate demand.
+    Live gate-priority VM lease waiters are demand that is about to arrive, so P
+    rises to their total. Numeric configuration remains an explicit override.
     """
     reserve = int(cfg.get("gate_prompt_reserve_cores", 0))
     source = "configured"
     if store_dir is not None and cfg.get("gate_prompt_reserve_auto") and cfg.get("serves_gate"):
-        hint = read_gate_hint(store_dir)
-        if hint:
-            reserve, source = hint, "last_gate_lease"
-        else:
-            source = "profile_default"
+        source = "demand_idle"
     if store_dir is not None and cfg.get("rank_vm_waiters"):
         waiters, _ = load_waiters(store_dir)
         live, _ = live_waiters(waiters, int(cfg.get("waiter_fresh_secs", 90)))
@@ -1859,6 +1855,21 @@ def settle_waiter(
     if problems:
         return
     if granted:
+        matched = next((row for row in waiters if str(row.get("id")) == waiter_id), None)
+        if matched is not None:
+            registered = matched.get("registered_at")
+            try:
+                wait_secs = max(0, int(time.time() - float(registered)))
+            except (TypeError, ValueError):
+                wait_secs = 0
+            journal_lease_events(store_dir, [{
+                "event": "gate_wait_granted",
+                "waiter_id": waiter_id,
+                "lane": matched.get("lane"),
+                "cores": record_int(matched, "lease_size_cores"),
+                "registered_at": matched.get("waiting_since"),
+                "wait_secs": wait_secs,
+            }])
         kept = [row for row in waiters if str(row.get("id")) != waiter_id]
         if len(kept) != len(waiters):
             write_waiters(store_dir, kept)
@@ -1937,6 +1948,7 @@ def register_waiter(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             # First-come among equals is by when the lane started waiting, so a
             # refresh keeps the original timestamp.
             "waiting_since": previous.get("waiting_since") if same_owner else now,
+            "registered_at": previous.get("registered_at") if same_owner else time.time(),
             "seen_at": now,
             # Fair share (scripts/fair_share.py): which repository waits, and
             # since when its lane has had work it could not place.
@@ -2083,6 +2095,11 @@ def status_digest(args: argparse.Namespace | None = None) -> dict[str, Any]:
         if "dynamic_lending" in cfg:
             reserve, _ = prompt_reserve(store_dir, cfg)
             capacity.update(class_available(active, cfg, reserve))
+        latency_samples = max(0, int(getattr(args, "gate_wait_latency_samples", 20) or 0))
+        gate_wait_to_grant = []
+        if latency_samples:
+            events = read_event_rows(store_dir, "gate_wait_granted")
+            gate_wait_to_grant = events[-latency_samples:]
         return {
             **waiter_rows,
             "schema": 3,
@@ -2094,6 +2111,7 @@ def status_digest(args: argparse.Namespace | None = None) -> dict[str, Any]:
             "leases": sort_records(active),
             "reaped": reaped_summary(reaped),
             "problems": problem_summary(problems),
+            "gate_wait_to_grant": gate_wait_to_grant,
         }
 
 
@@ -3228,6 +3246,29 @@ def read_acquire_outcomes(store_dir: pathlib.Path, since_epoch: float) -> list[d
                 continue
             if row.get("event") == "acquire_outcome" and stamp.timestamp() >= since_epoch:
                 rows.append(row)
+    return rows
+
+
+def read_event_rows(store_dir: pathlib.Path, event_name: str) -> list[dict[str, Any]]:
+    """Read bounded journal rows for a status surface."""
+    rows: list[dict[str, Any]] = []
+    path = lease_events_file(store_dir)
+    for source in (path.with_name(path.name + ".1"), path):
+        try:
+            lines = source.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("event") != event_name:
+                continue
+            rows.append({key: row.get(key) for key in (
+                "ts", "waiter_id", "lane", "cores", "registered_at", "wait_secs"
+            )})
+    rows.sort(key=lambda row: str(row.get("ts") or ""))
     return rows
 
 
