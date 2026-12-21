@@ -12,7 +12,7 @@ tartci_slot_mac() {
 }
 
 tartci_set_tart_vm_mac() {
-  local vm="$1" mac="${2:-}" config="${TART_HOME:?}/$1/config.json" python
+  local mac="${2:-}" config="${TART_HOME:?}/$1/config.json" python
   [ -n "$mac" ] || mac="$(tartci_slot_mac)" || return 1
   [ -f "$config" ] || { printf 'Tart VM config not found: %s\n' "$config" >&2; return 1; }
   python="$(command -v python3)" || return 1
