@@ -554,6 +554,8 @@ runner_group_id_for_tier(){
 
 # shellcheck source=providers/common/vm-lease.lib.sh
 source "$TARTCI_ROOT/providers/common/vm-lease.lib.sh"
+# shellcheck source=../common/tart-run.lib.sh
+. "$TARTCI_ROOT/providers/common/tart-run.lib.sh"
 # shellcheck source=providers/common/vm-state.lib.sh
 source "$TARTCI_ROOT/providers/common/vm-state.lib.sh"
 # shellcheck source=providers/common/host-health.lib.sh
@@ -3002,7 +3004,7 @@ install_and_preflight_aqua_runner(){
 boot_vm_to_ssh(){
   local i="$1" vm="$2" labels="$3" lease_priority="$4" logdir="${5:-}" boot_phase="${6:-booting}"
   local proof_group="${7:-}"
-  local lease_cores lease_mem lease_rc boot_log rpid ip="" inventory
+  local lease_cores lease_mem lease_rc boot_log rpid ip="" inventory audio_option
   BOOT_LEASE_DENIED=0
   # This is the shared cold-boot boundary, including --once, warm parking and
   # a cold fallback after warm handoff. The loop's pool check can be stale
@@ -3020,6 +3022,7 @@ boot_vm_to_ssh(){
       heartbeat inventory-unavailable
       return 75 ;;
   esac
+  audio_option="$(tartci_tart_run_options)" || return 1
   if ! lease_cores="$(tartci_vm_lease_cores tart-macos)"; then
     note "[$i] VM size unavailable (gate-reserve rule could not be computed) — not booting"
     return 1
@@ -3147,7 +3150,7 @@ boot_vm_to_ssh(){
     tart_dirs+=(--dir="artifact-cache:$ARTIFACT_CACHE_ROOT:ro")
     CURRENT_ARTIFACT_CACHE=1
   fi
-  tartci_vm_lease_guard_exec tart run --no-graphics ${tart_dirs[@]+"${tart_dirs[@]}"} \
+  tartci_vm_lease_guard_exec tart run --no-graphics ${audio_option:+"$audio_option"} ${tart_dirs[@]+"${tart_dirs[@]}"} \
     "$vm" >"$boot_log" 2>&1 & rpid=$!
   CURRENT_RPID="$rpid"
   heartbeat "$boot_phase"

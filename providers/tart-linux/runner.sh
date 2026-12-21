@@ -523,7 +523,8 @@ queued_work(){
 
 run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
   local i="$1" vm="linux-ephr-$$-$1" jit="" jit_runner_id="" lease_cores lease_mem lease_priority
-  local build_parallel_effective
+  local build_parallel_effective option_lines
+  local run_options=() run_option
   local t_start t_booted t_runner_done t_done logdir run_status=0
   local state_dir rpid="" ip="" below_floor="" retired_version=""
   CURRENT_GUEST_AUTHENTICATED=0
@@ -534,6 +535,10 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     note "[$i] pool transition lock exists before VM allocation — deferring without boot"
     return 75
   fi
+  option_lines="$(tartci_linux_tart_run_options "$CACHE_ROOT/ccache-linux")" || return 1
+  while IFS= read -r run_option; do
+    [ -n "$run_option" ] && run_options+=("$run_option")
+  done <<< "$option_lines"
   tartci_check_disk_floor_observed "$TART_HOME" tart-linux \
     "${TARTCI_QUEUE_LANE_ID:-tart-linux}" "${TARTCI_RUNNER_NAME:-$vm}" || return $?
   tartci_prepare_and_check_disk_root_observed "$LOGROOT" "" "" tart-linux \
@@ -606,12 +611,6 @@ run_one(){ # $1=iteration index (unique VM name without Date.now/rand)
     }
   fi
   local boot_log; boot_log="$logdir/tart-run.log"
-  # Host cache mount and guest network come from lane-isolation.lib.sh: an
-  # isolated lane mounts nothing from the host and boots under Softnet.
-  local run_options=() run_option
-  while IFS= read -r run_option; do
-    [ -n "$run_option" ] && run_options+=("$run_option")
-  done < <(tartci_linux_tart_run_options "$CACHE_ROOT/ccache-linux")
   # Logged so the lane's own log proves how each VM was booted.
   note "[$i] tart run options: ${run_options[*]:-<none>}"
   tartci_vm_lease_guard_exec tart run --no-graphics ${run_options[@]+"${run_options[@]}"} "$vm" >"$boot_log" 2>&1 & rpid=$!

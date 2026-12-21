@@ -5,6 +5,9 @@
 # a TARTCI_* env name plus PULP_* fallback for the existing first consumer.
 set -euo pipefail
 
+_TARTCI_MACOS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=../common/tart-run.lib.sh
+. "$_TARTCI_MACOS_ROOT/providers/common/tart-run.lib.sh"
 export TART_HOME="${TART_HOME:-$HOME/VMs}"
 SSH_KEY_PRIV="${TARTCI_VM_SSH_KEY:-${PULP_VM_SSH_KEY:-$HOME/.ssh/id_ed25519}}"
 VM_USER="${TARTCI_VM_USER:-${PULP_VM_USER:-admin}}"
@@ -74,6 +77,7 @@ cleanup(){
 }
 trap cleanup EXIT INT TERM
 
+audio_option="$(tartci_tart_run_options)" || exit 1
 note "cloning $GOLDEN → $VM (CoW)"
 tart clone "$GOLDEN" "$VM"
 CLONED=1
@@ -81,7 +85,7 @@ if [ -n "$DISK" ]; then tart set "$VM" --disk-size "$DISK"; note "disk → ${DIS
 
 note "booting with host mounts (src ro, ccache/fetchcontent rw); baked Skia expected in the golden"
 boot_log="$(mktemp -t "tart-macos-run-$VM")"
-tart run --no-graphics \
+tart run --no-graphics ${audio_option:+"$audio_option"} \
   --dir="src:$SRC:ro" \
   --dir="ccache:$CACHE_ROOT/ccache" \
   --dir="fetchcontent:$FETCHCONTENT_SOURCE_ROOT:ro" \

@@ -31,6 +31,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
+import tart_run
+
 PIN_FILE = Path("fleet") / "tart.toml"
 # The installed generation's root: a same-generation turn reads its own pin.
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -260,6 +262,11 @@ def boot_check(run: Run, golden: str, tart_home: str, pid: int, now: float,
     """
     name = f"{CHECK_PREFIX}{pid}"
     env = {"TART_HOME": tart_home}
+    rc, help_text = run([TART, "run", "--help"], timeout=10, env=env)
+    try:
+        run_options = tart_run.run_options(rc, help_text)
+    except tart_run.HelpUnavailable as exc:
+        return str(exc), None
     record = records / f"{name}.json"
     _write_json(record, {"name": name, "store": tart_home, "owner": "self-update tart boot check",
                          "created_at": now, "expires_at": now + CHECK_TTL_SECONDS})
@@ -271,7 +278,8 @@ def boot_check(run: Run, golden: str, tart_home: str, pid: int, now: float,
     try:
         # Detached: `tart run` lives as long as the VM. The clone has no
         # runner config, so it never registers as a runner.
-        run(["/bin/sh", "-c", f'nohup "{TART}" run --no-graphics "{name}" >/dev/null 2>&1 &'],
+        run(["/bin/sh", "-c", 'nohup "$@" >/dev/null 2>&1 &', "tartci",
+             TART, "run", "--no-graphics", *run_options, name],
             timeout=30, env=env)
         rc, out = run([TART, "ip", "--wait", str(BOOT_WAIT_S), name], timeout=BOOT_WAIT_S + 30,
                       env=env)
