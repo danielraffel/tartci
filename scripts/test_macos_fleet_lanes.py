@@ -4246,7 +4246,7 @@ replaces_launchd_labels=REPLACEMENT
 
 
     def test_m3_serves_native_tone3000_gate(self) -> None:
-        data = fleet.load(HOST_CONFIGS["m3"])
+        data = fleet.load(HOST_CONFIGS["studio"])
         lane = next(row for row in data["lane"] if row["id"] == "tone3000-native-gate")
         self.assertEqual(lane["repo"], "Generous-Corp/tone3000-on-pulp-native")
         self.assertEqual(lane["registration_scope"], "repository")
