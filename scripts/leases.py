@@ -1209,7 +1209,7 @@ def reclaim_borrowers_for_gate(
     The newest borrowers yield first. Running borrowers remain alive and are
     moved to background QoS, while their accounting shrinks to the cores that
     remain available after the gate's demand. Gate records are never selected.
-    Called under the store lock before gate admission is finalized.
+    Called under the store lock on copies of the live records.
     """
     live = [record for record in records if not is_floor(record)]
     total = int(cfg["total"])
@@ -2325,17 +2325,20 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             cfg, current_usage, priority, lease_size, req_mem,
             build_class=build_class, reserve=reserve, vm_slot_open=vm_slot_open,
         )
+        admission_records = active
+        admission_usage = current_usage
         reclaim_actions: list[dict[str, Any]] = []
         if (
             not memory_only
             and priority >= cfg["gate_priority"]
             and current_usage["used_cores"] + lease_size > cfg["total"]
         ):
-            reclaim_actions = reclaim_borrowers_for_gate(active, cfg, lease_size)
+            admission_records = [record.copy() for record in active]
+            reclaim_actions = reclaim_borrowers_for_gate(admission_records, cfg, lease_size)
             if reclaim_actions:
-                current_usage = usage(active, cfg)
+                admission_usage = usage(admission_records, cfg)
                 verdict = core_and_memory_verdict(
-                    cfg, current_usage, priority, lease_size, req_mem,
+                    cfg, admission_usage, priority, lease_size, req_mem,
                     build_class=build_class, reserve=reserve, vm_slot_open=vm_slot_open,
                 )
         if check_mem is not None:
@@ -2360,7 +2363,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     else size * cfg["per_job_mem_mb"]
                 )
                 trial = core_and_memory_verdict(
-                    cfg, current_usage, priority, size, size_mem,
+                    cfg, admission_usage, priority, size, size_mem,
                     build_class=build_class, reserve=reserve, vm_slot_open=vm_slot_open,
                 )
                 if not (trial["total_exceeded"] or trial["class_exceeded"] or trial["mem_exceeded"]):
@@ -2444,8 +2447,8 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 kind=args.kind,
                 priority=requested_priority,
                 priority_class=priority_class,
-                before=active,
-                after=[*active, hypothetical],
+                before=admission_records,
+                after=[*admission_records, hypothetical],
                 waiter_id=waiter_id,
                 repo=fair_repo,
                 since=fair_since,
@@ -2550,11 +2553,11 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     ),
                 }
             )
-        active.append(record)
+        admission_records.append(record)
         if requested_priority >= cfg["gate_priority"] and lease_size > 0:
             write_gate_hint(store_dir, lease_size)
-        qos_actions = [*reclaim_actions, *reconcile_borrowers(active, cfg)]
-        write_records(store_dir, active)
+        qos_actions = [*reclaim_actions, *reconcile_borrowers(admission_records, cfg)]
+        write_records(store_dir, admission_records)
         settle_waiter(store_dir, cfg, waiter_id, granted=True)
         apply_qos_actions(qos_actions)
         floored = floor is not None or check_mem is not None
@@ -2569,7 +2572,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "requested_cores": requested_full,
             "qos_actions": [action["summary"] for action in qos_actions],
             "lease": record,
-            "capacity": usage(active, cfg),
+            "capacity": usage(admission_records, cfg),
             # Preserve the admission-time view: reserved is the pre-existing
             # commitment and requested is this lease. Status reports the
             # post-commit aggregate separately.

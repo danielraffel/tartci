@@ -204,6 +204,70 @@ class LendingOffNonGateMatrix(StoreTestCase):
         self.assertEqual(self.qos_actions(), [])
 
 
+class GateReclaimDenials(StoreTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.env["TARTCI_DISK_PURGEABLE"] = "0"
+        env = mock.patch.dict(os.environ, self.env, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        pid_start = mock.patch.object(leases, "pid_start", return_value="test-owner-start")
+        pid_start.start()
+        self.addCleanup(pid_start.stop)
+
+        borrower, rc = leases.acquire(self.lease_args(
+            "acquire", "--id", "i1", "--cores", str(T), "--priority", "build",
+            "--kind", "test", "--class", "interactive",
+        ))
+        self.assertEqual(rc, 0, borrower)
+        self.assertEqual(borrower["lease"]["lease_size_cores"], T)
+        self.assertTrue(borrower["lease"]["borrowed"])
+
+    def lease_args(self, *args: str, capacity_mem_mb: int = 0):
+        return leases.parse_args([
+            *args, "--pid", str(os.getpid()), "--store-dir", str(self.store),
+            "--capacity", str(T), "--reserved-gate-cores", str(S),
+            "--capacity-mem-mb", str(capacity_mem_mb), "--dynamic-lending", "on",
+            "--gate-prompt-reserve-cores", "0", "--interactive-share-cores", str(T),
+            "--rank-vm-waiters", "on",
+        ])
+
+    def assert_gate_denial_preserves_borrower(
+        self, reason: str, *args: str, capacity_mem_mb: int = 0,
+    ) -> None:
+        records_path = self.store / "leases.json"
+        before = json.loads(records_path.read_text())
+        body, rc = leases.acquire(self.lease_args(
+            "acquire", "--id", "g1", "--cores", str(S), "--priority", "110",
+            "--kind", "tart-macos-vm", "--disk-path", self.tmp.name,
+            *args, capacity_mem_mb=capacity_mem_mb,
+        ))
+        self.assertEqual((rc, body["reason"]), (75, reason), body)
+        self.assertEqual(json.loads(records_path.read_text()), before)
+        self.assertEqual(body["capacity"]["used_cores"], T)
+        self.assertEqual(self.qos_actions(), [])
+
+    def test_memory_denial_keeps_full_borrower_lease(self) -> None:
+        self.assert_gate_denial_preserves_borrower(
+            "memory_exceeded", "--mem-mb", "100001", capacity_mem_mb=100000,
+        )
+
+    def test_disk_denial_keeps_full_borrower_lease(self) -> None:
+        free_mb = leases.disk_probe(self.tmp.name)["free_bytes"] // (1024 * 1024)
+        self.assert_gate_denial_preserves_borrower(
+            "disk_capacity_exceeded", "--disk-floor-mb", str(free_mb + 1024),
+        )
+
+    def test_waiter_deferral_keeps_full_borrower_lease(self) -> None:
+        waiter, rc = leases.register_waiter(self.lease_args(
+            "wait", "--id", "higher", "--cores", "1", "--priority", "120",
+            "--kind", "tart-macos-vm",
+        ))
+        self.assertEqual(rc, 0, waiter)
+        self.assertTrue(waiter["registered"])
+        self.assert_gate_denial_preserves_borrower("deferred_to_waiter")
+
+
 class InteractiveBorrowing(StoreTestCase):
     def test_gate_reclaims_full_lending_with_prompt_reserve_zero(self) -> None:
         borrower, rc = self.acquire(
