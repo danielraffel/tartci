@@ -275,7 +275,7 @@ class VmDhcpTests(unittest.TestCase):
                 "calls = int(path.read_text()) if path.exists() else 0\n"
                 "path.write_text(str(calls + 1))\n"
                 "if calls == 0:\n"
-                "    result = {'action': 'backoff', 'breaker_open': False, "
+                "    result = {'action': 'backoff', 'breaker_open': True, "
                 "'blocked_by': 'capacity_exceeded', 'events': []}\n"
                 "else:\n"
                 "    result = {'action': 'clone', 'breaker_open': False, 'events': []}\n"
