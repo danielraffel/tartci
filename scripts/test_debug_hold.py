@@ -55,6 +55,8 @@ class FakeSystem(dh.System):
         if argv[:2] == ["tart", "list"]:
             return 0, json.dumps([{"Name": n, "State": s, "Source": "local"}
                                   for n, s in self.vms.items()]), ""
+        if argv == ["tart", "run", "--help"]:
+            return 0, "  --no-graphics\n  --no-audio\n", ""
         if argv[:2] == ["tart", "stop"]:
             self.vms[argv[2]] = "stopped"
             return 0, "", ""
@@ -159,7 +161,7 @@ class DebugHold(unittest.TestCase):
         self.sys.ssh_fails = 3              # `tart ip` answers at once; SSH does not yet
         rc, out = self.cli("inspect", name)
         self.assertEqual(rc, 0)
-        self.assertEqual(self.sys.spawned, [["tart", "run", "--no-graphics", name]])
+        self.assertEqual(self.sys.spawned, [["tart", "run", "--no-graphics", "--no-audio", name]])
         self.assertTrue(out.startswith("ssh -i "), out)
         ssh_calls = [c for c in self.sys.calls if c[0] == "ssh"]
         self.assertEqual(len(ssh_calls), 4, "the address is trusted only once SSH answers")

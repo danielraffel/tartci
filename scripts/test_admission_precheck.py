@@ -180,6 +180,7 @@ class RunOneHarness:
             # outcomes; the dedicated store-health tests cover its probe body.
             f"tartci_storage_health_check(){{ STORAGE_HEALTH_STATE={'ok' if storage_health_rc == 0 else 'unknown'}; heartbeat {'loop' if storage_health_rc == 0 else 'yielded-storage-health'}; return {storage_health_rc}; }}\n"
             f"running_macos_vms(){{ echo {inventory!r}; }}\n"
+            "tartci_tart_run_options(){ printf '%s\\n' --no-audio; }\n"
             "tartci_check_macos_disk_floor_with_cleanup_once(){ return 0; }\n"
             "tartci_prepare_and_check_disk_root_observed(){ return 0; }\n"
             "tartci_prepare_disk_root(){ return 0; }\n"

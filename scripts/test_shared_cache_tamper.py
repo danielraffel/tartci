@@ -298,7 +298,13 @@ runtime_emit_complete(){ echo "complete $*" >>"$calls"; }
 pip_wheelhouse_ready(){ return 1; }
 artifact_cache_ready(){ return 1; }
 tartci_vm_lease_guard_exec(){ printf '%s\n' "$@" >"$calls.argv"; }
-tart(){ [ "$1" = ip ] && echo 192.0.2.7; }
+tart(){
+  case "$*" in
+    "run --help") printf '%s\n' '  --no-graphics' '  --no-audio' ;;
+    "ip "*) echo 192.0.2.7 ;;
+    *) return 99 ;;
+  esac
+}
 tartci_vm_dhcp_record(){ :; }
 tartci_vm_ssh_wait(){ return 0; }
 note(){ echo "note $*" >>"$calls"; }
@@ -320,11 +326,13 @@ class BootArgvTests(unittest.TestCase):
     def boot(self, labels: str, **env: str) -> tuple[int, list[str], str]:
         body = function_body(RUNNER.read_text(encoding="utf-8"), "boot_vm_to_ssh")
         script = (BOOT_STUBS + 'source "$1"; shift\n'
+                  'source "$1"; shift\n'
                   'CACHE_ROOT="$1" HOST_CACHE_ROOT="" FETCHCONTENT_SOURCE_ROOT="$2"\n'
                   + body + '\nboot_vm_to_ssh 1 vm-1 "$3" gate log; rc=$?; wait\n'
                   'echo "rc=$rc shared=$CURRENT_SHARED_CACHE"\n')
         result = subprocess.run(
-            ["/bin/bash", "-c", script, "_", str(self.calls), str(LIB), str(self.root),
+            ["/bin/bash", "-c", script, "_", str(self.calls), str(LIB),
+             str(ROOT / "providers/common/tart-run.lib.sh"), str(self.root),
              str(self.base / "fetchcontent"), labels],
             text=True, capture_output=True, check=False,
             env={"PATH": "/usr/bin:/bin", "TMPDIR": str(self.base), **env})
@@ -339,7 +347,7 @@ class BootArgvTests(unittest.TestCase):
         rc, argv, out = self.boot("self-hosted,macOS,ARM64,pulp-build-vm,pulp-build-pr-head")
         self.assertEqual(rc, 0, out)
         self.assertIn("rc=0 shared=1", out)
-        self.assertEqual(argv[:2], ["tart", "run"])
+        self.assertEqual(argv[:4], ["tart", "run", "--no-graphics", "--no-audio"])
         self.assertEqual(self.dirs(argv), ["ccache", "fetchcontent", "configure-checks"])
         self.assertIn(f"--dir=ccache:{self.root}/ccache", argv)
         self.assertIn(f"--dir=configure-checks:{self.root}/configure-checks", argv)

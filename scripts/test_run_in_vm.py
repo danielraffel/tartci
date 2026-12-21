@@ -52,6 +52,10 @@ elif cmd == "clone":
 elif cmd == "set":
     pass
 elif cmd == "run":
+    if args == ["--help"]:
+        print("  --no-graphics    Hide the VM display.")
+        print("  --no-audio       Disable audio pass-through to host.")
+        sys.exit(0)
     name = args[-1]
     if os.environ.get("FAKE_RUN_FAIL") == "1":
         sys.stdout.write("Error: The number of VMs exceeds the system limit\n")
@@ -146,6 +150,8 @@ class Harness(unittest.TestCase):
         (self.src / "a.txt").write_text("a\n")
         git = ["git", "-C", str(self.src), "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run(["git", "init", "-q", str(self.src)], check=True)
+        subprocess.run([*git, "remote", "add", "origin", "https://github.com/example-org/widgets.git"],
+                       check=True)
         subprocess.run([*git, "add", "a.txt"], check=True)
         subprocess.run([*git, "commit", "-q", "-m", "base"], check=True)
         self.ssh_config({})
@@ -230,6 +236,7 @@ class RunInVmTest(Harness):
         self.assert_clean()
 
         argv = json.loads((self.state / "run-argv.json").read_text())
+        self.assertIn("--no-audio", argv)
         dirs = [a for a in argv if a.startswith("--dir=")]
         src_dirs = [d for d in dirs if d.startswith("--dir=src:")]
         self.assertEqual(len(src_dirs), 1)
@@ -646,6 +653,37 @@ class ReviewFixTest(Harness):
 
 
 class PureTest(unittest.TestCase):
+    def test_boot_passes_audio_option_to_the_lease_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            job = run_in_vm.Run.__new__(run_in_vm.Run)
+            job.tmp = tmp
+            job.home = tmp
+            job.name = "widgets-test"
+            job.lease_id = "widgets-lease"
+            job.args = mock.Mock(golden="widgets-golden", cores=1, mem_mb=2048)
+            job.admit_again = None
+            job.network_args = ["--net-softnet"]
+            job.mounts = mock.Mock(return_value=["--dir=src:/widgets:ro"])
+            def fake_tart(command, *args, timeout):
+                stdout = {
+                    "run": "  --no-graphics\n  --no-audio\n",
+                    "set": "",
+                    "ip": "192.0.2.1",
+                }[command]
+                return subprocess.CompletedProcess([command, *args], 0, stdout=stdout)
+
+            job.tart = fake_tart
+            job.ssh = mock.Mock(return_value=0)
+            with mock.patch.object(run_in_vm.subprocess, "Popen") as spawn:
+                spawn.return_value.wait.return_value = 0
+                spawn.return_value.poll.return_value = None
+                job.boot(run_in_vm.Deadline(5))
+            self.assertEqual(spawn.call_args.args[0][2:], [
+                "guard-exec", "--id", "widgets-lease", "--",
+                run_in_vm.tart_bin(), "run", "--no-graphics", "--no-audio",
+                "--net-softnet", "--dir=src:/widgets:ro", "widgets-test",
+            ])
+
     def test_safe_artifact(self) -> None:
         self.assertTrue(run_in_vm.safe_artifact("build/out.json"))
         for bad in ("/etc/passwd", "../x", "a/../../b", ""):

@@ -53,6 +53,8 @@ from typing import Callable, Dict, List, Optional, Union
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import tart_run  # noqa: E402
+
 from python_child import child_python  # noqa: E402
 
 EXIT_OK = 0
@@ -922,6 +924,11 @@ class Run:
             raise
 
     def boot(self, deadline: Deadline) -> None:
+        help_result = self.tart("run", "--help", timeout=deadline.bound(10))
+        try:
+            run_options = tart_run.run_options(help_result.returncode, help_result.stdout)
+        except tart_run.HelpUnavailable as exc:
+            raise SetupFailed(str(exc)) from None
         # Any clone attempt may leave a VM (a partial clone, or the writer
         # finishing after we gave up), so teardown must delete and prove from
         # here on. The guard and its forked `tart clone` share a new session so
@@ -954,7 +961,8 @@ class Run:
         log = open(Path(self.tmp or ".") / "tart-run.log", "wb")  # noqa: SIM115
         self.guardian = subprocess.Popen(
             [child_python(), leases_script(), "guard-exec", "--id", self.lease_id, "--",
-             tart_bin(), "run", "--no-graphics", *self.network_args, *self.mounts(), self.name],
+             tart_bin(), "run", "--no-graphics", *run_options, *self.network_args,
+             *self.mounts(), self.name],
             env={**child_env(), "TART_HOME": self.home}, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         log.close()

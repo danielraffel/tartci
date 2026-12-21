@@ -179,14 +179,17 @@ class IsolationConfigTests(unittest.TestCase):
     def run_options(self, env: dict) -> list[str]:
         clean = {k: v for k, v in os.environ.items() if not k.startswith("TARTCI_LINUX_")}
         proc = subprocess.run(
-            ["bash", "-c", f"source {ISOLATION}; tartci_linux_tart_run_options /cache/ccache-linux"],
+            ["bash", "-c", 'tart() { [ "$*" = "run --help" ] || return 99; '
+             'printf "%s\\n" "  --no-graphics" "  --no-audio"; }; '
+             'source "$1"; tartci_linux_tart_run_options /cache/ccache-linux',
+             "test", str(ISOLATION)],
             env={**clean, **env}, capture_output=True, text=True, check=True)
         return proc.stdout.split()
 
     def test_isolated_lane_boots_softnet_with_no_host_mount(self) -> None:
         """C1/C2: no --dir at all; Softnet blocks guest-to-guest and LAN."""
-        self.assertEqual(self.run_options(STRICT_ENV), ["--net-softnet"])
-        self.assertEqual(self.run_options({}), ["--dir=ccache:/cache/ccache-linux"])
+        self.assertEqual(self.run_options(STRICT_ENV), ["--no-audio", "--net-softnet"])
+        self.assertEqual(self.run_options({}), ["--no-audio", "--dir=ccache:/cache/ccache-linux"])
 
     def test_smoke_requires_the_isolated_lane(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

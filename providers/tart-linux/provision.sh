@@ -32,6 +32,8 @@ SOURCE_PIN_RESOLVER="$COMMON/pulp-source-pin.py"
 . "$COMMON/toml-python.lib.sh"
 # shellcheck source=../common/tart-home.lib.sh
 . "$COMMON/tart-home.lib.sh"
+# shellcheck source=../common/tart-run.lib.sh
+. "$ROOT/providers/common/tart-run.lib.sh"
 TART_HOME="$(tartci_default_tart_home)" || exit 1
 export TART_HOME
 RENDER_VERIFIER="$COMMON/pulp-render-generation.py"
@@ -67,6 +69,7 @@ PULP_SHA="${source_identity#*$'\n'}"
 case "$BASE" in *@sha256:*) ;; *) note "WARNING: --base is not digest-pinned; :tag drifts glibc/sysroot under the golden (runbook §3.1)";; esac
 
 note "§3.1 pull base + clone → $NAME"
+audio_option="$(tartci_tart_run_options)" || exit 1
 tart pull "$BASE"
 tart clone "$BASE" "$NAME"
 
@@ -81,7 +84,7 @@ if [ "$ENABLE_ROSETTA" = 1 ]; then
 fi
 TART_RUN_ARGS=(--no-graphics)
 [ "$ENABLE_ROSETTA" = 1 ] && TART_RUN_ARGS+=(--rosetta=rosetta)
-RPID=""; tart run ${TART_RUN_ARGS[@]+"${TART_RUN_ARGS[@]}"} "$NAME" >/dev/null 2>&1 & RPID=$!
+RPID=""; tart run ${audio_option:+"$audio_option"} ${TART_RUN_ARGS[@]+"${TART_RUN_ARGS[@]}"} "$NAME" >/dev/null 2>&1 & RPID=$!
 trap '[ -n "$RPID" ] && kill "$RPID" 2>/dev/null || true' EXIT
 IP=""; for _ in $(seq 1 60); do IP="$(tart ip "$NAME" 2>/dev/null || true)"; [ -n "$IP" ] && break; sleep 2; done
 [ -n "$IP" ] || die "no IP for $NAME"
