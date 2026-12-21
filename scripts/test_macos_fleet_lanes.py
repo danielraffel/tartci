@@ -4257,6 +4257,7 @@ replaces_launchd_labels=REPLACEMENT
         lane = next(row for row in data["lane"] if row["id"] == "tone3000-native-gate")
         self.assertEqual(lane["repo"], "Generous-Corp/tone3000-on-pulp-native")
         self.assertEqual(lane["registration_scope"], "repository")
+        self.assertEqual(lane["vm_cores"], 7)
         self.assertEqual(lane["workflows"], ["TONE3000 Native macOS Acceptance"])
         self.assertIn("tone3000-native-gate", lane["labels"])
 
