@@ -1370,7 +1370,7 @@ class MacosFleetLaneTests(unittest.TestCase):
                 )
                 self.assertEqual(valid.returncode, 0, valid.stderr)
                 self.assertIn(
-                    f"host={host_id} lanes={5 if host_id == 'studio' else 4}",
+                    f"host={host_id} lanes={6 if host_id == 'studio' else 4}",
                     valid.stdout,
                 )
                 data = tomllib.loads(config.read_text())
@@ -1434,7 +1434,8 @@ class MacosFleetLaneTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     {lane["repo"]: lane["runner_group_id"] for lane in data["lane"]},
-                    RUNNER_GROUP_IDS,
+                    {**RUNNER_GROUP_IDS, **({"Generous-Corp/tone3000-on-pulp-native": 1}
+                                           if host_id == "studio" else {})},
                 )
 
                 spectr_lane = next(
@@ -1532,6 +1533,8 @@ class MacosFleetLaneTests(unittest.TestCase):
                         if value["EnvironmentVariables"]["TARTCI_RUNNER_REPO"]
                         == "Generous-Corp/pulp"
                     ))
+                    expected_groups = {**RUNNER_GROUP_IDS, **({"Generous-Corp/tone3000-on-pulp-native": 1}
+                                                              if host_id == "studio" else {})}
                     self.assertEqual(
                         {
                             value["EnvironmentVariables"]["TARTCI_RUNNER_REPO"]:
@@ -1540,7 +1543,7 @@ class MacosFleetLaneTests(unittest.TestCase):
                         },
                         {
                             repo: str(group_id)
-                            for repo, group_id in RUNNER_GROUP_IDS.items()
+                            for repo, group_id in expected_groups.items()
                         },
                     )
                     self.assertEqual(
@@ -1549,7 +1552,7 @@ class MacosFleetLaneTests(unittest.TestCase):
                             value["EnvironmentVariables"]["SHIPYARD_GH_APP_REPO"]
                             for value in values
                         },
-                        {repo: repo for repo in RUNNER_GROUP_IDS},
+                        {repo: repo for repo in expected_groups},
                     )
                     github_app_keys = (
                         "SHIPYARD_GITHUB_APP_ID",
@@ -1594,6 +1597,8 @@ class MacosFleetLaneTests(unittest.TestCase):
                             "Generous-Corp/pulp": None,
                             "danielraffel/spectr": "vm" if host_id == "m1" else "gate",
                             "Generous-Corp/forge": "gate",
+                            **({"Generous-Corp/tone3000-on-pulp-native": "gate"}
+                               if host_id == "studio" else {}),
                             # m5studio serves Vellum from its gate reserve.
                             "Generous-Corp/vellum": "gate" if host_id == "m5studio" else "vm",
                         },
@@ -1642,6 +1647,8 @@ class MacosFleetLaneTests(unittest.TestCase):
                             "danielraffel/spectr": None,
                             "Generous-Corp/forge": "/Applications/Google Chrome.app",
                             "Generous-Corp/vellum": None,
+                            **({"Generous-Corp/tone3000-on-pulp-native": None}
+                               if host_id == "studio" else {}),
                         },
                     )
                     pulp_plists = [
