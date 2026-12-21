@@ -332,6 +332,30 @@ class VmDhcpTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout.strip(), "a=0 probe=1 b=75 blocked=capacity_exceeded")
 
+    def test_capacity_override_keeps_backoff_when_selected_class_does_not_fit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "vm_dhcp_breaker.py").write_text(
+                "import json\n"
+                "print(json.dumps({'action': 'backoff', 'breaker_open': False, "
+                "'blocked_by': 'capacity_exceeded', 'events': []}))\n"
+            )
+            script = (
+                "set -u\n"
+                f"TARTCI_ROOT={shlex.quote(str(root))}\n"
+                "TARTCI_VM_DHCP_BREAKER=1\n"
+                "event(){ :; }\n"
+                "tartci_lease_fit_probe(){ return 3; }\n"
+                f"source {shlex.quote(str(ROOT / 'providers/tart-macos/vm-dhcp.lib.sh'))}\n"
+                "rc=0; tartci_vm_dhcp_check lane selected-labels || rc=$?\n"
+                "printf '%s|%s|%s\n' \"$rc\" \"$VM_DHCP_BACKOFF\" \"$VM_DHCP_BLOCKED_BY\"\n"
+            )
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "75|1|capacity_exceeded")
+
 
 class RefreshAfterServeTests(unittest.TestCase):
     """A lane that just served a merge-group job rescans uncached once.
