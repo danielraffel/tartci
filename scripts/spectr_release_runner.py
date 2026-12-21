@@ -11,6 +11,8 @@ import platform
 import subprocess
 import sys
 
+from python_child import child_python
+
 REPO = "danielraffel/spectr"
 LABELS = {"self-hosted", "macOS", "ARM64", "spectr-release"}
 WORKFLOWS = {"Spectr Release", "Spectr Intel installer backfill"}
@@ -75,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         script = Path(__file__).resolve()
         env = dict(os.environ, ACTIONS_RUNNER_HOOK_JOB_STARTED=str(script.with_name("spectr-release-job-start.sh")),
-                   TARTCI_RELEASE_PYTHON=sys.executable, TARTCI_RELEASE_PREFLIGHT=str(script),
+                   TARTCI_RELEASE_PYTHON=child_python(), TARTCI_RELEASE_PREFLIGHT=str(script),
                    TARTCI_RELEASE_RUNNER_DIR=str(args.runner_dir), TARTCI_RELEASE_PULP=str(args.pulp),
                    TARTCI_RELEASE_GITHUB_CLI=str(args.github_cli), TARTCI_RELEASE_PULP_ROOT=str(args.pulp_root))
         os.chdir(args.runner_dir)
