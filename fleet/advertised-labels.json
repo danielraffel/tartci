@@ -9,7 +9,7 @@
       "profiles/m5-macos-fleet.toml",
       "profiles/m5studio-macos-fleet.toml"
     ],
-    "profiles_sha256": "07f497a0e08a53ca81e6d8446738c3a21b107376e57d1e69eb942de940cba766"
+    "profiles_sha256": "54bc3658d56af1370271da125cb98a00147a71bf4d3290fad364b50252525e06"
   },
   "registrations": [
     {
@@ -593,13 +593,10 @@
         "ARM64",
         "spectr-build",
         "spectr-build-vm",
-        "spectr-gate-fast",
-        "spectr-release"
+        "spectr-gate-fast"
       ],
       "workflows": [
-        "Spectr M5 Product Acceptance",
-        "Spectr Release",
-        "Spectr Intel installer backfill"
+        "Spectr M5 Product Acceptance"
       ]
     },
     {

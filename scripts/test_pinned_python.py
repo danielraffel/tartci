@@ -81,7 +81,7 @@ class Picker(unittest.TestCase):
         labels.append("com.danielraffel.tartci.tart-runner-macos-fleet.m5studio.pulp-gate")
         for label in labels:
             with self.subTest(label=label):
-                result = self.pick(XPC_SERVICE_NAME=label)
+                result = self.pick(TARTCI_LAUNCHD="1", XPC_SERVICE_NAME=label)
                 self.assertEqual((result.returncode, result.stdout), (127, ""))
                 self.assertIn("refusing an unpinned interpreter", result.stderr)
 

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>actions.runner.danielraffel-spectr.spectr-release-native</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>$SUPPORT_ROOT/scripts/spectr_release_runner.py</string>
+        <string>--runner-dir</string>
+        <string>$RUNNER_DIR</string>
+        <string>--pulp</string>
+        <string>$PULP_CLI</string>
+        <string>--pulp-root</string>
+        <string>$PULP_ROOT</string>
+        <string>--github-cli</string>
+        <string>$GITHUB_CLI</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>300</integer>
+    <key>StandardOutPath</key><string>$HOME/Library/Logs/tartci/spectr-release-native.log</string>
+    <key>StandardErrorPath</key><string>$HOME/Library/Logs/tartci/spectr-release-native.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key><string>$HOME</string>
+        <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>TARTCI_LAUNCHD</key><string>1</string>
+    </dict>
+</dict>
+</plist>

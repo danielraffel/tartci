@@ -2760,6 +2760,7 @@ run_runner_until_done_unlayered(){
      if [ -n '$CURRENT_GUEST_MEM_MB' ]; then printf 'TARTCI_GUEST_MEM_MB=%s\n' '$CURRENT_GUEST_MEM_MB' >> .env.tartci; fi && \
      if [ '$CURRENT_PIP_WHEELHOUSE' = 1 ]; then printf 'TARTCI_PIP_WHEELHOUSE=%s\n' '$GUEST_PIP_WHEELHOUSE' >> .env.tartci; fi && \
      if [ '$CURRENT_ARTIFACT_CACHE' = 1 ]; then printf 'TARTCI_ARTIFACT_CACHE=%s\n' '$GUEST_ARTIFACT_CACHE' >> .env.tartci; fi && \
+     printf 'ACTIONS_RUNNER_HOOK_JOB_STARTED=%s/.tartci/bin/guest-signing-preflight.sh\n' \"\$HOME\" >> .env.tartci && \
      ${CCACHE_LAYER_GUEST_ENV}mv .env.tartci .env && \
      export PULP_SHARED_FETCHCONTENT_SOURCE_DIR=\"\$HOME/Library/Caches/Pulp/fetchcontent-src\" && \
      \$HOME/.tartci/bin/guest-aqua-runner.sh run '$aqua_label'" \
@@ -2977,6 +2978,12 @@ install_and_preflight_aqua_runner(){
     'umask 077; mkdir -p ~/.tartci/bin; cat > ~/.tartci/bin/guest-aqua-runner.sh; chmod 700 ~/.tartci/bin/guest-aqua-runner.sh' \
     <"$TARTCI_ROOT/providers/tart-macos/guest-aqua-runner.sh"; then
     note "[$vm] failed to install Aqua runner launcher"
+    return 1
+  fi
+  if ! ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \
+    'umask 077; cat > ~/.tartci/bin/guest-signing-preflight.sh; chmod 700 ~/.tartci/bin/guest-signing-preflight.sh' \
+    <"$TARTCI_ROOT/providers/tart-macos/guest-signing-preflight.sh"; then
+    note "[$vm] failed to install guest signing preflight"
     return 1
   fi
   if ! ssh -n ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$ip" \

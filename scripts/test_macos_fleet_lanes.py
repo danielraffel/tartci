@@ -97,6 +97,26 @@ def _ignore_host_disk(case: unittest.TestCase) -> None:
 
 class MacosFleetLaneTests(unittest.TestCase):
 
+    def test_spectr_guest_profiles_have_no_signing_paths(self):
+        forbidden = r"(?i)(?:/secrets|Keychains|\.p8\b)"
+        for path in fleet.fleet_profiles(ROOT):
+            data = fleet.load(path)
+            for lane in data["lane"]:
+                with self.subTest(profile=path.name, lane=lane["id"]):
+                    self.assertNotIn("spectr-release", lane["labels"])
+                    self.assertNotRegex(json.dumps(fleet.lane_plist(data, lane)), forbidden)
+
+    def test_profile_rejects_release_label_on_guest(self):
+        source = (ROOT / "profiles/m5studio-macos-fleet.toml").read_text()
+        for label in ("spectr-release", "Spectr-Release"):
+            candidate = source.replace('"spectr-gate-fast"]', f'"spectr-gate-fast", "{label}"]')
+            self.assertNotEqual(candidate, source)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "profile.toml"
+                path.write_text(candidate)
+                with self.assertRaisesRegex(ValueError, "spectr-release requires a host-native runner"):
+                    fleet.load(path)
+
     def setUp(self) -> None:
         _ignore_host_disk(self)
 
@@ -1429,15 +1449,12 @@ class MacosFleetLaneTests(unittest.TestCase):
                     "self-hosted", "macOS", "ARM64", "spectr-build",
                     "spectr-build-vm", "spectr-gate-fast",
                 ]
-                if host_id == "m5studio":
-                    expected_spectr_labels.append("spectr-release")
                 self.assertEqual(spectr_lane["labels"], expected_spectr_labels)
                 expected_spectr_workflows = [
                     "Spectr M5 Product Acceptance", "Spectr Release",
                 ]
                 if host_id == "m5studio":
-                    # Only the spectr-release lane may scan the backfill.
-                    expected_spectr_workflows.append("Spectr Intel installer backfill")
+                    expected_spectr_workflows = ["Spectr M5 Product Acceptance"]
                 self.assertEqual(spectr_lane["workflows"], expected_spectr_workflows)
                 self.assertEqual(
                     spectr_lane["min_queued_age_seconds"],

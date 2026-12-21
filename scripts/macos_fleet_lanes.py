@@ -1193,6 +1193,8 @@ def load(path: Path) -> dict:
                 or len(labels) != len(set(labels))
                 or not REQUIRED_BASE_LABELS.issubset(labels)):
             fail(f"lane {lane_id}: labels must be unique and include {sorted(REQUIRED_BASE_LABELS)}")
+        if "spectr-release" in {label.lower() for label in labels}:
+            fail(f"lane {lane_id}: spectr-release requires a host-native runner")
         if not isinstance(lane.get("golden"), str) or not lane["golden"].strip():
             fail(f"lane {lane_id}: golden must be a nonempty string")
         age = lane.get("min_queued_age_seconds", 0)
@@ -1629,6 +1631,8 @@ def load(path: Path) -> dict:
             if unknown:
                 fail(f"lane {lane_id}: unknown tier keys: {sorted(unknown)}")
             label = tier.get("label", "")
+            if str(label).lower() == "spectr-release":
+                fail(f"lane {lane_id}: spectr-release requires a host-native runner")
             workflow = tier.get("workflow", "")
             if (not isinstance(label, str) or not SAFE_ID.fullmatch(label)
                     or not isinstance(workflow, str) or not workflow.strip()
