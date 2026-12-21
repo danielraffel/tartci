@@ -52,7 +52,7 @@ for name, detail in value.get("events") or []:
 # 0: clone (closed, a probe granted, or the breaker could not be read).
 # 75: the breaker is open and this lane is not the probe; an idle pass.
 tartci_vm_dhcp_check(){
-  local lane="$1" selected_labels="${2:-}" out action blocked_reason probe_out probe_rc
+  local lane="$1" selected_labels="${2:-}" out action blocked_reason probe_out probe_action probe_rc
   VM_DHCP_BACKOFF=0
   VM_DHCP_PROBE=0
   VM_DHCP_BREAKER_OPEN=0
@@ -80,12 +80,24 @@ print(v if re.fullmatch(r"[a-z_]{1,64}", str(v)) else "")' 2>/dev/null)" || VM_D
     if [ "$blocked_reason" = capacity_exceeded ] && [ -n "$selected_labels" ] \
        && declare -F tartci_lease_fit_probe >/dev/null; then
       probe_rc=0
-      probe_out="$(TARTCI_LEASE_FIT_NO_STAMP=1 tartci_lease_fit_probe "$selected_labels" 2>/dev/null)" || probe_rc=$?
+      probe_out="$(TARTCI_LEASE_FIT_NO_STAMP=1 TARTCI_LEASE_FIT_NO_RECORD=1 \
+        tartci_lease_fit_probe "$selected_labels" 2>/dev/null)" || probe_rc=$?
       if [ "$probe_rc" -eq 0 ]; then
-        VM_DHCP_BACKOFF=0
-        VM_DHCP_BREAKER_OPEN=0
-        VM_DHCP_BLOCKED_BY=""
-        return 0
+        # Re-check under the breaker lock: a fitting lease is not enough to
+        # bypass another lane's exclusive DHCP verification probe.
+        probe_out="$(python3 "$TARTCI_ROOT/scripts/vm_dhcp_breaker.py" check \
+          --lane "$lane" 2>/dev/null)" || probe_out=""
+        _tartci_vm_dhcp_emit "$probe_out"
+        probe_action="$(printf '%s' "$probe_out" | python3 -c \
+          'import json,sys; print(json.load(sys.stdin).get("action", ""))' 2>/dev/null)"
+        if [ "$probe_action" = probe ]; then
+          VM_DHCP_BACKOFF=0
+          VM_DHCP_BREAKER_OPEN="$(printf '%s' "$probe_out" | python3 -c \
+            'import json,sys; print(1 if json.load(sys.stdin).get("breaker_open") else 0)' 2>/dev/null)"
+          VM_DHCP_BLOCKED_BY=""
+          VM_DHCP_PROBE=1
+          return 0
+        fi
       fi
     fi
   fi

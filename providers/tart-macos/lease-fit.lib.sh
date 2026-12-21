@@ -60,7 +60,7 @@ tartci_lease_fit_candidate_labels(){
 # Prints the verdict JSON; returns lease_fit.py's code (0 now, 3 not now,
 # 4 never, 1 unknown).
 tartci_lease_fit_probe(){
-  local candidate_labels="${1:-}" cores mem ngc labels priority_args=() cap_args=() fair_args=() fair_arg rc=0
+  local candidate_labels="${1:-}" cores mem ngc labels priority_args=() cap_args=() fair_args=() fair_arg record_args=() rc=0
   cores="$(tartci_vm_lease_cores tart-macos)" || return 1
   mem="$(tartci_vm_lease_mem_mb tart-macos)"
   if [ -n "$candidate_labels" ]; then
@@ -88,10 +88,13 @@ tartci_lease_fit_probe(){
       [ -z "$fair_arg" ] || fair_args+=("$fair_arg")
     done < <(tartci_fair_share_hold_args)
   fi
+  if [ "${TARTCI_LEASE_FIT_NO_RECORD:-0}" != 1 ]; then
+    record_args=(--record "$STATE_DIR/$RUNNER_NAME.lease-fit.json")
+  fi
   python3 "$TARTCI_ROOT/scripts/lease_fit.py" --cores "$cores" --mem-mb "$mem" \
     ${priority_args[@]+"${priority_args[@]}"} ${cap_args[@]+"${cap_args[@]}"} \
     ${fair_args[@]+"${fair_args[@]}"} ${TARTCI_LEASE_FIT_NO_STAMP:+--no-stamp} \
-    --record "$STATE_DIR/$RUNNER_NAME.lease-fit.json" --lane "$RUNNER_NAME" || rc=$?
+    ${record_args[@]+"${record_args[@]}"} --lane "$RUNNER_NAME" || rc=$?
   return "$rc"
 }
 
