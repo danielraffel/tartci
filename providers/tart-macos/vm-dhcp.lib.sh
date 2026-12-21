@@ -90,12 +90,12 @@ print(v if re.fullmatch(r"[a-z_]{1,64}", str(v)) else "")' 2>/dev/null)" || VM_D
         _tartci_vm_dhcp_emit "$probe_out"
         probe_action="$(printf '%s' "$probe_out" | python3 -c \
           'import json,sys; print(json.load(sys.stdin).get("action", ""))' 2>/dev/null)"
-        if [ "$probe_action" = probe ]; then
+        if [ "$probe_action" = probe ] || [ "$probe_action" = clone ]; then
           VM_DHCP_BACKOFF=0
           VM_DHCP_BREAKER_OPEN="$(printf '%s' "$probe_out" | python3 -c \
             'import json,sys; print(1 if json.load(sys.stdin).get("breaker_open") else 0)' 2>/dev/null)"
           VM_DHCP_BLOCKED_BY=""
-          VM_DHCP_PROBE=1
+          [ "$probe_action" = probe ] && VM_DHCP_PROBE=1
           return 0
         fi
       fi

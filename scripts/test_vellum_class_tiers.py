@@ -278,7 +278,7 @@ class VmDhcpTests(unittest.TestCase):
                 "    result = {'action': 'backoff', 'breaker_open': False, "
                 "'blocked_by': 'capacity_exceeded', 'events': []}\n"
                 "else:\n"
-                "    result = {'action': 'probe', 'breaker_open': False, 'events': []}\n"
+                "    result = {'action': 'clone', 'breaker_open': False, 'events': []}\n"
                 "print(json.dumps(result))\n"
             )
             stamp = root / "probe-env"
@@ -297,7 +297,7 @@ class VmDhcpTests(unittest.TestCase):
             )
             proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(proc.stdout.strip(), "0|0|0||1")
+            self.assertEqual(proc.stdout.strip(), "0|0|0||0")
             self.assertEqual(stamp.read_text(), "1|1")
             self.assertEqual(count.read_text(), "2")
 
