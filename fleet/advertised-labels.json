@@ -9,7 +9,7 @@
       "profiles/m5-macos-fleet.toml",
       "profiles/m5studio-macos-fleet.toml"
     ],
-    "profiles_sha256": "498bce4e46c6e8f78938b157c4b893848e2f038ef3197fde6c585feeea7547b2"
+    "profiles_sha256": "faa42c2f5fd1883f51f96122d532415f24c231807c578260f20afbe93a0668ae"
   },
   "registrations": [
     {
@@ -221,6 +221,23 @@
       ],
       "workflows": [
         "Release-path PR gate"
+      ]
+    },
+    {
+      "profile": "m3-macos-fleet",
+      "host_id": "studio",
+      "lane": "tone3000-native-gate",
+      "repo": "Generous-Corp/tone3000-on-pulp-native",
+      "assignment_mode": "legacy",
+      "class_label": null,
+      "labels": [
+        "self-hosted",
+        "macOS",
+        "ARM64",
+        "tone3000-native-gate"
+      ],
+      "workflows": [
+        "TONE3000 Native macOS Acceptance"
       ]
     },
     {

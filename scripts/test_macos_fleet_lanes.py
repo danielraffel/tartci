@@ -4245,6 +4245,14 @@ replaces_launchd_labels=REPLACEMENT
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+    def test_m3_serves_native_tone3000_gate(self) -> None:
+        data = fleet.load(HOST_CONFIGS["m3"])
+        lane = next(row for row in data["lane"] if row["id"] == "tone3000-native-gate")
+        self.assertEqual(lane["repo"], "Generous-Corp/tone3000-on-pulp-native")
+        self.assertEqual(lane["registration_scope"], "repository")
+        self.assertEqual(lane["workflows"], ["TONE3000 Native macOS Acceptance"])
+        self.assertIn("tone3000-native-gate", lane["labels"])
+
     def test_m5_serves_gate_classes_and_no_release_lane(self) -> None:
         data = fleet.load(HOST_CONFIGS["m5"])
         lanes = {lane["id"]: lane for lane in data["lane"]}
