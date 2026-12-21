@@ -279,7 +279,7 @@ GOVERNOR_HELP: dict[str, str] = {
     "role": "dedicated-builder | dev-overflow | light; picks the defaults below",
     "human_reserved_cores": "cores never leased: left for the person at the keyboard",
     "gate_guarantee_cores": "static cores a gate lease is always guaranteed (today's reserve)",
-    "gate_prompt_reserve_cores": "cores kept free for the NEXT gate job while lending (auto: one gate VM)",
+    "gate_prompt_reserve_cores": "cores kept free for live gate demand while lending (auto)",
     "interactive_share_cores": "cap on all interactive build leases together (auto: lease capacity)",
     "background_share_cores": "cap on all background build leases together",
     "interactive_min_cores": "smallest partial lease an interactive build accepts",
@@ -622,11 +622,12 @@ def external_only_mode_setting(fleet_profile: str | None = None) -> str:
 
 # --- VM lease waiter ranking ---------------------------------------------------
 #
-# Opt-in `[leases]` table of the fleet profile. With rank_vm_waiters on, a VM
+# `[leases]` table of the fleet profile. Gate-serving hosts rank VM waiters by
+# default. Set `rank_vm_waiters = false` to disable it. With ranking on, a VM
 # lane that wants a lease registers as a waiter in the lease store, and a VM
 # acquisition is deferred while a strictly higher-priority waiter that fits now
-# would no longer fit after it (scripts/leases.py). Off (the default) the store
-# neither reads nor writes waiters. waiter_fresh_secs bounds how long a waiter
+# would no longer fit after it (scripts/leases.py). On hosts without gate lanes,
+# the store neither reads nor writes waiters. waiter_fresh_secs bounds how long a waiter
 # counts without being refreshed. TARTCI_RANK_VM_WAITERS (0/1) and
 # TARTCI_VM_WAITER_FRESH_SECS override the file for one shell.
 #
@@ -697,7 +698,7 @@ def _parse_leases_table(text: str) -> dict[str, Any]:
 
 def lease_policy_settings(fleet_profile: str | None = None) -> dict[str, Any]:
     """Return {rank_vm_waiters, vm_waiter_fresh_secs, vm_slot_lending, lease_policy_source}."""
-    enabled = False
+    enabled = fleet_profile_serves_gate(fleet_profile)
     fresh = LEASE_POLICY_DEFAULT_FRESH_SECS
     source = "default"
     path = fleet_profile_path(fleet_profile)
@@ -916,9 +917,9 @@ def build_class_settings(
     prompt = governor.get("gate_prompt_reserve_cores", AUTO)
     prompt_auto = prompt == AUTO
     if prompt_auto:
-        # One gate VM while this host serves gate lanes; the lease store
-        # refines this with the size of the last gate lease it admitted.
-        prompt = min(vm_pool, reserved_gate) if serves_gate else 0
+        # Auto mode reserves cores only while a live gate waiter exists. The
+        # lease store raises the value to that waiter's requested size.
+        prompt = 0
     prompt = min(max(0, int(prompt)), reserved_gate)
 
     interactive_share = governor.get("interactive_share_cores", AUTO)

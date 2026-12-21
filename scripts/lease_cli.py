@@ -95,6 +95,12 @@ def parse_args(
             help="override cores kept free for the next gate job while lending",
         )
         command_parser.add_argument(
+            "--gate-wait-latency-samples",
+            type=int,
+            default=20,
+            help="number of recent gate waiter-to-grant samples in status JSON",
+        )
+        command_parser.add_argument(
             "--interactive-share-cores",
             type=int,
             help="override the cap on all interactive build leases together",
