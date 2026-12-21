@@ -206,6 +206,59 @@ class SelectionTests(unittest.TestCase):
         """A failed scan of the first class must not be read as 'serve PR'."""
         self.assertTrue(self.select("ERR", "2").startswith("ERR|"))
 
+    def capacity_fallback(self, fit_by_label: dict[str, int], merge_group: str = "1",
+                          pr_head: str = "2") -> str:
+        fit_cases = " ".join(f"{label}) return {rc} ;;" for label, rc in fit_by_label.items())
+        script = (
+            "set -u\n"
+            "ASSIGNMENT_MODE=legacy\n"
+            "LABELS=self-hosted,macOS,ARM64,vellum-host-m5\n"
+            f"WORKFLOW_TIERS='{STERILE}|{WORKFLOW}'\n"
+            f"TIER_LABELS_CONFIG=$'{STERILE}\\n{MERGE_GROUP}\\n{PR_HEAD}'\n"
+            f"tier_queued_work(){{ case \"$1\" in {STERILE}) echo 0 ;; "
+            f"{MERGE_GROUP}) echo {merge_group} ;; {PR_HEAD}) echo {pr_head} ;; esac; }}\n"
+            "tartci_lease_fit_enabled(){ return 0; }\n"
+            f"tartci_lease_fit_probe(){{ case \"$1\" in {fit_cases} *) return 1 ;; esac; }}\n"
+            "event(){ :; }\n"
+            + runner_function("select_work_with_capacity_fallback") + "\n"
+            + f"select_work_with_capacity_fallback \"1|$LABELS,{MERGE_GROUP}|1\"\n"
+        )
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip()
+
+    def test_capacity_refusal_falls_through_to_fitting_merge_group(self) -> None:
+        self.assertEqual(
+            self.capacity_fallback({
+                f"$LABELS,{MERGE_GROUP}": 3,
+                f"$LABELS,{PR_HEAD}": 0,
+            }),
+            f"2|self-hosted,macOS,ARM64,vellum-host-m5,{PR_HEAD}|2",
+        )
+
+    def test_capacity_fallback_keeps_a_fitting_higher_tier(self) -> None:
+        self.assertEqual(
+            self.capacity_fallback({
+                f"$LABELS,{MERGE_GROUP}": 0,
+                f"$LABELS,{PR_HEAD}": 0,
+            }),
+            f"1|self-hosted,macOS,ARM64,vellum-host-m5,{MERGE_GROUP}|1",
+        )
+
+    def test_capacity_fallback_keeps_waiting_when_no_class_fits(self) -> None:
+        self.assertEqual(
+            self.capacity_fallback({
+                f"$LABELS,{MERGE_GROUP}": 3,
+                f"$LABELS,{PR_HEAD}": 3,
+            }),
+            f"1|self-hosted,macOS,ARM64,vellum-host-m5,{MERGE_GROUP}|1",
+        )
+
+    def test_capacity_message_does_not_call_refusal_a_network_probe_failure(self) -> None:
+        text = RUNNER.read_text()
+        self.assertIn("capacity admission is blocked", text)
+        self.assertNotIn("capacity_exceeded) — the VM-network verification probe cannot clone", text)
+
 
 class RefreshAfterServeTests(unittest.TestCase):
     """A lane that just served a merge-group job rescans uncached once.

@@ -52,7 +52,7 @@ for name, detail in value.get("events") or []:
 # 0: clone (closed, a probe granted, or the breaker could not be read).
 # 75: the breaker is open and this lane is not the probe; an idle pass.
 tartci_vm_dhcp_check(){
-  local lane="$1" out action
+  local lane="$1" selected_labels="${2:-}" out action blocked_reason probe_out probe_rc
   VM_DHCP_BACKOFF=0
   VM_DHCP_PROBE=0
   VM_DHCP_BREAKER_OPEN=0
@@ -74,6 +74,18 @@ tartci_vm_dhcp_check(){
 import json,re,sys
 v=json.load(sys.stdin).get("blocked_by") or ""
 print(v if re.fullmatch(r"[a-z_]{1,64}", str(v)) else "")' 2>/dev/null)" || VM_DHCP_BLOCKED_BY=""
+    blocked_reason="$VM_DHCP_BLOCKED_BY"
+    # A capacity-only breaker state records a refused probe, not a DHCP outage.
+    # If this class fits now, allow its own network verification to proceed.
+    if [ "$blocked_reason" = capacity_exceeded ] && [ -n "$selected_labels" ] \
+       && declare -F tartci_lease_fit_probe >/dev/null; then
+      probe_rc=0
+      probe_out="$(tartci_lease_fit_probe "$selected_labels" 2>/dev/null)" || probe_rc=$?
+      if [ "$probe_rc" -eq 0 ]; then
+        VM_DHCP_BLOCKED_BY=""
+        return 0
+      fi
+    fi
   fi
   [ "$action" = backoff ] && return 75
   return 0

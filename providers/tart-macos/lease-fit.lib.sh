@@ -60,13 +60,17 @@ tartci_lease_fit_candidate_labels(){
 # Prints the verdict JSON; returns lease_fit.py's code (0 now, 3 not now,
 # 4 never, 1 unknown).
 tartci_lease_fit_probe(){
-  local cores mem ngc labels priority_args=() cap_args=() fair_args=() fair_arg rc=0
+  local candidate_labels="${1:-}" cores mem ngc labels priority_args=() cap_args=() fair_args=() fair_arg rc=0
   cores="$(tartci_vm_lease_cores tart-macos)" || return 1
   mem="$(tartci_vm_lease_mem_mb tart-macos)"
-  while IFS= read -r labels; do
-    [ -n "$labels" ] || continue
-    priority_args+=(--priority "$(tartci_vm_lease_priority "$labels")")
-  done < <(tartci_lease_fit_candidate_labels)
+  if [ -n "$candidate_labels" ]; then
+    priority_args+=(--priority "$(tartci_vm_lease_priority "$candidate_labels")")
+  else
+    while IFS= read -r labels; do
+      [ -n "$labels" ] || continue
+      priority_args+=(--priority "$(tartci_vm_lease_priority "$labels")")
+    done < <(tartci_lease_fit_candidate_labels)
+  fi
   # Acquisition clamps a non-gate VM to the non-gate budget and derives memory
   # from the granted cores; the probe asks about that same lease.
   ngc="$(tartci_profile_value non_gate_capacity_cores 2>/dev/null)" || ngc=""
