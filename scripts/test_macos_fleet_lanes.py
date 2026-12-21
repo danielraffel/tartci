@@ -1611,7 +1611,10 @@ class MacosFleetLaneTests(unittest.TestCase):
                             and env["TARTCI_RUNNER_REPO"] == "Generous-Corp/pulp"
                             else "7"
                             if host_id == "studio"
-                            and env["TARTCI_RUNNER_REPO"] == "Generous-Corp/vellum"
+                            and env["TARTCI_RUNNER_REPO"] in {
+                                "Generous-Corp/vellum",
+                                "Generous-Corp/tone3000-on-pulp-native",
+                            }
                             else (
                                 "8"
                                 if host_id == "m5studio"
