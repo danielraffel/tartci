@@ -13,8 +13,10 @@ class must stay served: a lane with no demand above takes it on the same scan.
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -205,6 +207,154 @@ class SelectionTests(unittest.TestCase):
     def test_a_blind_merge_group_scan_is_blind_not_empty(self) -> None:
         """A failed scan of the first class must not be read as 'serve PR'."""
         self.assertTrue(self.select("ERR", "2").startswith("ERR|"))
+
+    def capacity_fallback(self, fit_by_label: dict[str, int], merge_group: str = "1",
+                          pr_head: str = "2") -> str:
+        fit_cases = " ".join(f"{label}) return {rc} ;;" for label, rc in fit_by_label.items())
+        script = (
+            "set -u\n"
+            "ASSIGNMENT_MODE=legacy\n"
+            "LABELS=self-hosted,macOS,ARM64,vellum-host-m5\n"
+            f"WORKFLOW_TIERS='{STERILE}|{WORKFLOW}'\n"
+            f"TIER_LABELS_CONFIG=$'{STERILE}\\n{MERGE_GROUP}\\n{PR_HEAD}'\n"
+            f"tier_queued_work(){{ case \"$1\" in {STERILE}) echo 0 ;; "
+            f"{MERGE_GROUP}) echo {merge_group} ;; {PR_HEAD}) echo {pr_head} ;; esac; }}\n"
+            "tartci_lease_fit_enabled(){ return 0; }\n"
+            f"tartci_lease_fit_probe(){{ test \"${{TARTCI_LEASE_FIT_NO_STAMP:-}}\" = 1 || return 9; test \"${{TARTCI_LEASE_FIT_NO_RECORD:-}}\" = 1 || return 10; case \"$1\" in {fit_cases} *) return 1 ;; esac; }}\n"
+            "event(){ :; }\n"
+            + runner_function("select_work_with_capacity_fallback") + "\n"
+            + f"select_work_with_capacity_fallback \"1|$LABELS,{MERGE_GROUP}|1\"\n"
+        )
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.strip()
+
+    def test_capacity_refusal_falls_through_to_fitting_merge_group(self) -> None:
+        self.assertEqual(
+            self.capacity_fallback({
+                f"$LABELS,{MERGE_GROUP}": 3,
+                f"$LABELS,{PR_HEAD}": 0,
+            }),
+            f"2|self-hosted,macOS,ARM64,vellum-host-m5,{PR_HEAD}|2",
+        )
+
+    def test_capacity_fallback_keeps_a_fitting_higher_tier(self) -> None:
+        self.assertEqual(
+            self.capacity_fallback({
+                f"$LABELS,{MERGE_GROUP}": 0,
+                f"$LABELS,{PR_HEAD}": 0,
+            }),
+            f"1|self-hosted,macOS,ARM64,vellum-host-m5,{MERGE_GROUP}|1",
+        )
+
+    def test_capacity_fallback_keeps_waiting_when_no_class_fits(self) -> None:
+        self.assertEqual(
+            self.capacity_fallback({
+                f"$LABELS,{MERGE_GROUP}": 3,
+                f"$LABELS,{PR_HEAD}": 3,
+            }),
+            f"1|self-hosted,macOS,ARM64,vellum-host-m5,{MERGE_GROUP}|1",
+        )
+
+    def test_capacity_message_does_not_call_refusal_a_network_probe_failure(self) -> None:
+        text = RUNNER.read_text()
+        self.assertIn("capacity admission is blocked", text)
+        self.assertNotIn("capacity_exceeded) — the VM-network verification probe cannot clone", text)
+
+
+class VmDhcpTests(unittest.TestCase):
+    def test_capacity_override_allows_network_check_and_clears_breaker_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            count = root / "checks"
+            (scripts / "vm_dhcp_breaker.py").write_text(
+                "import json, pathlib\n"
+                f"path = pathlib.Path({str(count)!r})\n"
+                "calls = int(path.read_text()) if path.exists() else 0\n"
+                "path.write_text(str(calls + 1))\n"
+                "if calls == 0:\n"
+                "    result = {'action': 'backoff', 'breaker_open': True, "
+                "'blocked_by': 'capacity_exceeded', 'events': []}\n"
+                "else:\n"
+                "    result = {'action': 'clone', 'breaker_open': False, 'events': []}\n"
+                "print(json.dumps(result))\n"
+            )
+            stamp = root / "probe-env"
+            script = (
+                "set -u\n"
+                f"TARTCI_ROOT={shlex.quote(str(root))}\n"
+                f"STATE_DIR={shlex.quote(str(root))}\n"
+                "RUNNER_NAME=test-lane\n"
+                "TARTCI_VM_DHCP_BREAKER=1\n"
+                f"STAMP_FILE={shlex.quote(str(stamp))}\n"
+                "event(){ :; }\n"
+                "tartci_lease_fit_probe(){ printf '%s|%s' \"${TARTCI_LEASE_FIT_NO_STAMP:-}\" \"${TARTCI_LEASE_FIT_NO_RECORD:-}\" > \"$STAMP_FILE\"; return 0; }\n"
+                f"source {shlex.quote(str(ROOT / 'providers/tart-macos/vm-dhcp.lib.sh'))}\n"
+                "tartci_vm_dhcp_check lane selected-labels\n"
+                "printf '%s|%s|%s|%s|%s\n' \"$?\" \"$VM_DHCP_BACKOFF\" \"$VM_DHCP_BREAKER_OPEN\" \"$VM_DHCP_BLOCKED_BY\" \"$VM_DHCP_PROBE\"\n"
+            )
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "0|0|0||0")
+            self.assertEqual(stamp.read_text(), "1|1")
+            self.assertEqual(count.read_text(), "2")
+
+    def test_capacity_override_does_not_bypass_another_lanes_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "vm_dhcp_breaker.py").write_text(
+                "import json, sys\n"
+                "lane = sys.argv[sys.argv.index('--lane') + 1]\n"
+                "if lane == 'lane-a':\n"
+                "    result = {'action': 'probe', 'breaker_open': False, 'events': []}\n"
+                "else:\n"
+                "    result = {'action': 'backoff', 'breaker_open': False, "
+                "'blocked_by': 'capacity_exceeded', 'events': []}\n"
+                "print(json.dumps(result))\n"
+            )
+            script = (
+                "set -u\n"
+                f"TARTCI_ROOT={shlex.quote(str(root))}\n"
+                "TARTCI_VM_DHCP_BREAKER=1\n"
+                "event(){ :; }\n"
+                "tartci_lease_fit_probe(){ return 0; }\n"
+                f"source {shlex.quote(str(ROOT / 'providers/tart-macos/vm-dhcp.lib.sh'))}\n"
+                "tartci_vm_dhcp_check lane-a selected-labels; a=$?\n"
+                "probe=$VM_DHCP_PROBE\n"
+                "b=0; tartci_vm_dhcp_check lane-b selected-labels || b=$?\n"
+                "printf 'a=%s probe=%s b=%s blocked=%s\n' \"$a\" \"$probe\" \"$b\" \"$VM_DHCP_BLOCKED_BY\"\n"
+            )
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "a=0 probe=1 b=75 blocked=capacity_exceeded")
+
+    def test_capacity_override_keeps_backoff_when_selected_class_does_not_fit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "vm_dhcp_breaker.py").write_text(
+                "import json\n"
+                "print(json.dumps({'action': 'backoff', 'breaker_open': False, "
+                "'blocked_by': 'capacity_exceeded', 'events': []}))\n"
+            )
+            script = (
+                "set -u\n"
+                f"TARTCI_ROOT={shlex.quote(str(root))}\n"
+                "TARTCI_VM_DHCP_BREAKER=1\n"
+                "event(){ :; }\n"
+                "tartci_lease_fit_probe(){ return 3; }\n"
+                f"source {shlex.quote(str(ROOT / 'providers/tart-macos/vm-dhcp.lib.sh'))}\n"
+                "rc=0; tartci_vm_dhcp_check lane selected-labels || rc=$?\n"
+                "printf '%s|%s|%s\n' \"$rc\" \"$VM_DHCP_BACKOFF\" \"$VM_DHCP_BLOCKED_BY\"\n"
+            )
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "75|1|capacity_exceeded")
 
 
 class RefreshAfterServeTests(unittest.TestCase):

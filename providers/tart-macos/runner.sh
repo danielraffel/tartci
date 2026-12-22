@@ -1552,6 +1552,51 @@ select_work(){
   printf '0|%s|%s\n' "$LABELS" "$tier"
 }
 
+# A queue head can be visible while its VM class is temporarily over the
+# host's capacity budget. Check each queued class without taking a lease and
+# choose the first class that fits. A fitting higher tier always wins.
+select_work_with_capacity_fallback(){
+  local selection="$1" q selected_labels selected_tier tier_labels tier=0 candidate_q fit_rc
+  IFS='|' read -r q selected_labels selected_tier <<< "$selection"
+  [ -n "$TIER_LABELS_CONFIG" ] || { printf '%s\n' "$selection"; return 0; }
+  printf '%s' "$q" | grep -qxE '[1-9][0-9]*' || { printf '%s\n' "$selection"; return 0; }
+  tartci_lease_fit_enabled || { printf '%s\n' "$selection"; return 0; }
+  fit_rc=0
+  TARTCI_LEASE_FIT_NO_STAMP=1 TARTCI_LEASE_FIT_NO_RECORD=1 \
+    tartci_lease_fit_probe "$selected_labels" >/dev/null 2>&1 || fit_rc=$?
+  case "$fit_rc" in
+    0) printf '%s\n' "$selection"; return 0 ;;
+    3|4) ;;
+    *) printf '%s\n' "$selection"; return 0 ;;
+  esac
+  while IFS= read -r tier_labels; do
+    [ -n "$tier_labels" ] || continue
+    if [ "$tier" -gt "$selected_tier" ]; then
+      candidate_q="$(tier_queued_work "$tier_labels" 0)" || {
+        printf '%s\n' "$selection"; return 0;
+      }
+      printf '%s' "$candidate_q" | grep -qxE '[1-9][0-9]*' || {
+        tier=$((tier + 1)); continue;
+      }
+      selected_labels="$LABELS,$tier_labels"
+      fit_rc=0
+      TARTCI_LEASE_FIT_NO_STAMP=1 TARTCI_LEASE_FIT_NO_RECORD=1 \
+        tartci_lease_fit_probe "$selected_labels" >/dev/null 2>&1 || fit_rc=$?
+      if [ "$fit_rc" -eq 0 ]; then
+        event capacity_fallback "from_tier=$selected_tier to_tier=$tier labels=$selected_labels"
+        printf '%s|%s|%s\n' "$candidate_q" "$selected_labels" "$tier"
+        return 0
+      fi
+      case "$fit_rc" in
+        3|4) ;;
+        *) printf '%s\n' "$selection"; return 0 ;;
+      esac
+    fi
+    tier=$((tier + 1))
+  done <<< "$TIER_LABELS_CONFIG"
+  printf '%s\n' "$selection"
+}
+
 # refresh_after_serve <served> <labels>: prints 1 when the lane's next
 # selection must bypass the scan caches, else 0. A merge-group run can queue a
 # dependent job the moment the job this lane served ends (Vellum's
@@ -3416,12 +3461,12 @@ run_one(){
   # lane that backs off here has taken no job claim. Order of the pre-boot
   # checks: this breaker, then the job claim, then (after the admission
   # precheck) the pre-clone demand check. See vm-dhcp.lib.sh.
-  if ! tartci_vm_dhcp_check "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}"; then
+  if ! tartci_vm_dhcp_check "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}" "$selected_labels"; then
     if [ -n "${VM_DHCP_BLOCKED_BY:-}" ]; then
       # Not DHCP: the verification probe cannot clone because VM admission
       # refuses it. Name the refusal, as a refused lease does.
       heartbeat vm-lease-denied
-      note "[$i] VM admission on this host refuses VMs ($VM_DHCP_BLOCKED_BY) — the VM-network verification probe cannot clone, so this lane waits; not a DHCP failure"
+      note "[$i] VM admission on this host refuses VMs ($VM_DHCP_BLOCKED_BY) — capacity admission is blocked; this is not a VM-network verification failure"
     elif [ "${VM_DHCP_BREAKER_OPEN:-0}" = 1 ]; then
       heartbeat vm-dhcp-breaker-open
       note "[$i] VM DHCP on this host is not answering (breaker open) — not cloning; one probe every ${TARTCI_VM_DHCP_PROBE_SECS:-300}s"
@@ -4162,6 +4207,7 @@ if [ "$LOOP" = 1 ]; then
     else
       selection="$(next_selection 0)"
     fi
+    selection="$(select_work_with_capacity_fallback "$selection")"
     IFS='|' read -r q selected_labels selected_tier <<< "$selection"
     if printf '%s' "$q" | grep -qxE '[1-9][0-9]*'; then
       selected_group_id="$(runner_group_id_for_tier "$selected_tier")" || selected_group_id=""
