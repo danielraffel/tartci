@@ -750,7 +750,7 @@ class ProfileTests(unittest.TestCase):
         data = self.data()
         lane = data["linux_lane"][0]
         self.assertEqual(lane["repo"], "danielraffel/fleet-handbook")
-        self.assertEqual(lane["workflow"], "ci")
+        self.assertEqual(lane["workflows"], ["ci", "Review verdict"])
         self.assertEqual(lane["labels"], LANE_LABELS.split(","))
         self.assertTrue(lane["enabled"])
         self.assertEqual(
@@ -758,12 +758,28 @@ class ProfileTests(unittest.TestCase):
             ["com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.plist",
              "com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.slot2.plist"])
 
-    def test_m5_fleet_handbook_renders_both_workflows(self) -> None:
-        data = self.m.load(ROOT / "profiles/m5-macos-fleet.toml")
-        name = "com.danielraffel.tartci.tart-runner-linux-fleet.m5.fleet-handbook-ci.plist"
-        env = plistlib.loads(self.m.rendered_plists(data)[name])["EnvironmentVariables"]
-        self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_NAMES"], "ci\nReview verdict")
-        self.assertNotIn("TARTCI_RUNNER_WORKFLOW_NAME", env)
+    def test_fleet_handbook_profiles_render_both_workflows(self) -> None:
+        hosts = set()
+        for profile in sorted((ROOT / "profiles").glob("*-macos-fleet.toml")):
+            data = self.m.load(profile)
+            for lane in data.get("linux_lane", []):
+                if lane["id"] != "fleet-handbook-ci":
+                    continue
+                hosts.add(data["host"]["id"])
+                with self.subTest(profile=profile.name):
+                    env = self.m.linux_lane_plist(data, lane)["EnvironmentVariables"]
+                    self.assertEqual(env.get("TARTCI_RUNNER_WORKFLOW_NAMES"), "ci\nReview verdict")
+                    self.assertNotIn("TARTCI_RUNNER_WORKFLOW_NAME", env)
+        self.assertTrue({"m1", "studio", "m5", "m5studio"} <= hosts)
+
+    def test_linux_lane_still_renders_the_singular_workflow(self) -> None:
+        data = self.data()
+        lane = data["linux_lane"][0]
+        lane["workflow"] = lane.pop("workflows")[0]
+        self.check(data)
+        env = self.m.linux_lane_plist(data, lane)["EnvironmentVariables"]
+        self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_NAME"], "ci")
+        self.assertNotIn("TARTCI_RUNNER_WORKFLOW_NAMES", env)
 
     def test_enabled_lane_renders_the_isolation_contract(self) -> None:
         data = self.data()
@@ -782,7 +798,7 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(env["TARTCI_LAUNCH_PROVIDER"], "linux")
             self.assertEqual(env["TARTCI_VM_LEASE_PRIORITY"], "vm")
             self.assertEqual(env["TARTCI_RUNNER_LABELS"], LANE_LABELS)
-            self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_NAME"], "ci")
+            self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_NAMES"], "ci\nReview verdict")
             self.assertEqual(env["TARTCI_RUNNER_REPO"], "danielraffel/fleet-handbook")
             self.assertNotIn("TARTCI_CI_CACHE", env)
             self.assertTrue(value["ProgramArguments"][0].endswith("tartci-launcher"))
@@ -814,12 +830,12 @@ class ProfileTests(unittest.TestCase):
             "pulp label": mutated(labels=["self-hosted", "Linux", "ARM64", "pulp-build-linux"]),
             "macos lane label": mutated(labels=["self-hosted", "Linux", "ARM64", "spectr-build"]),
             "extra label": mutated(labels=LANE_LABELS.split(",") + ["more"]),
-            "two workflows": mutated(workflow="ci,Review verdict"),
-            "no workflow field": mutated(workflow=KeyError),
-            "both workflow fields": mutated(workflows=["ci"]),
-            "empty workflow list": mutated(workflow=KeyError, workflows=[]),
-            "multiline name": mutated(workflow=KeyError, workflows=["ci\nReview verdict"]),
-            "duplicate name": mutated(workflow=KeyError, workflows=["ci", "ci"]),
+            "two workflows": mutated(workflow="ci,Review verdict", workflows=KeyError),
+            "no workflow field": mutated(workflows=KeyError),
+            "both workflow fields": mutated(workflow="ci"),
+            "empty workflow list": mutated(workflows=[]),
+            "multiline name": mutated(workflows=["ci\nReview verdict"]),
+            "duplicate name": mutated(workflows=["ci", "ci"]),
             "big vm": mutated(vm_cores=4),
             "three vms": mutated(supervisors=3),
             "no max job": mutated(max_job_seconds=KeyError),

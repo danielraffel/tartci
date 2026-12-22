@@ -456,7 +456,7 @@ runner_group_id = 8
 id = "fleet-handbook-ci"
 enabled = true
 repo = "danielraffel/fleet-handbook"
-workflow = "ci"
+workflows = ["ci", "Review verdict"]
 labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
 # A clone of pulp-linux-build:latest whose authorized keys hold only the
 # supervisor's key (the shared golden's authorized_keys_ci also holds a
