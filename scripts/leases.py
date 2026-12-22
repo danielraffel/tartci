@@ -1167,11 +1167,14 @@ def reconcile_borrowers(
         if share > 0:
             to_preempt.add(str(record.get("id")))
             overlap -= share
+    gate_active = any(is_gate_record(record, cfg) for record in live)
     now = iso(utcnow())
     actions: list[dict[str, Any]] = []
     for record in live:
         lease_id = str(record.get("id"))
-        wanted = lease_id in to_preempt
+        wanted = lease_id in to_preempt or (
+            gate_active and record.get("gate_reclaimed_for_gate") is True
+        )
         current = record.get("preempted") is True
         if wanted and not current:
             record["preempted"] = True
@@ -1180,6 +1183,7 @@ def reconcile_borrowers(
         elif current and not wanted:
             record.pop("preempted", None)
             record.pop("preempted_at", None)
+            record.pop("gate_reclaimed_for_gate", None)
             qos = "normal"
         else:
             continue
@@ -1190,6 +1194,81 @@ def reconcile_borrowers(
                 "summary": {"id": lease_id, "qos": qos, "pid": record_int(record, "pid")},
             }
         )
+    return actions
+
+
+def reclaim_borrowers_for_gate(
+    records: list[dict[str, Any]], cfg: dict[str, int], requested_cores: int
+) -> list[dict[str, Any]]:
+    """Shrink lent interactive leases so an arriving gate lease fits.
+
+    The newest borrowers yield first. Running borrowers remain alive and are
+    moved to background QoS, while their accounting shrinks to the cores that
+    remain available after the gate's demand. Gate records are never selected.
+    Called under the store lock on copies of the live records.
+    """
+    live = [record for record in records if not is_floor(record)]
+    total = int(cfg["total"])
+    guaranteed_limit = max(1, total - int(cfg["reserved_gate_cores"]))
+    used = sum(record_int(record, "lease_size_cores") for record in live)
+    needed = max(0, used + max(0, requested_cores) - total)
+    if needed <= 0:
+        return []
+    non_gate = [record for record in live if not is_gate_record(record, cfg)]
+    non_gate_used = sum(record_int(record, "lease_size_cores") for record in non_gate)
+    lent = max(
+        0,
+        non_gate_used - guaranteed_limit - vm_slot_allowance(live, cfg),
+    ) if lending_active(live, cfg) else 0
+    reclaim = min(needed, lent)
+    if reclaim < needed:
+        return []
+    borrowers = [
+        record
+        for _, _, record in sorted(
+            (
+                (str(record.get("created_at") or ""), index, record)
+                for index, record in enumerate(non_gate)
+                if record.get("build_class") == "interactive"
+            ),
+            key=lambda row: (row[0], row[1]),
+            reverse=True,
+        )
+    ]
+    if sum(max(0, record_int(record, "lease_size_cores") - 1) for record in borrowers) < needed:
+        return []
+    actions: list[dict[str, Any]] = []
+    now = iso(utcnow())
+    for record in borrowers:
+        if reclaim <= 0:
+            break
+        old_cores = record_int(record, "lease_size_cores")
+        shrunk = min(max(0, old_cores - 1), reclaim)
+        if shrunk <= 0:
+            continue
+        new_cores = old_cores - shrunk
+        old_mem = record_mem_mb(record, cfg["per_job_mem_mb"])
+        record["lease_size_cores"] = new_cores
+        # Reclaim changes CPU QoS only. The borrower keeps its original
+        # parallelism, so lowering its RAM reservation would undercount the
+        # host's memory usage. Materialise the estimate for legacy records so
+        # their reservation remains stable across the reclaim.
+        if not record_has_explicit_mem(record):
+            record["lease_size_mem_mb"] = old_mem
+        record["preempted"] = True
+        record["preempted_at"] = now
+        record["gate_reclaimed_for_gate"] = True
+        reclaim -= shrunk
+        actions.append({
+            "pid": record_int(record, "pid"),
+            "qos": "background",
+            "summary": {
+                "id": str(record.get("id")),
+                "qos": "background",
+                "pid": record_int(record, "pid"),
+                "shrunk_cores": shrunk,
+            },
+        })
     return actions
 
 
@@ -2268,6 +2347,22 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             cfg, current_usage, priority, lease_size, req_mem,
             build_class=build_class, reserve=reserve, vm_slot_open=vm_slot_open,
         )
+        admission_records = active
+        admission_usage = current_usage
+        reclaim_actions: list[dict[str, Any]] = []
+        if (
+            not memory_only
+            and priority >= cfg["gate_priority"]
+            and current_usage["used_cores"] + lease_size > cfg["total"]
+        ):
+            admission_records = [record.copy() for record in active]
+            reclaim_actions = reclaim_borrowers_for_gate(admission_records, cfg, lease_size)
+            if reclaim_actions:
+                admission_usage = usage(admission_records, cfg)
+                verdict = core_and_memory_verdict(
+                    cfg, admission_usage, priority, lease_size, req_mem,
+                    build_class=build_class, reserve=reserve, vm_slot_open=vm_slot_open,
+                )
         if check_mem is not None:
             verdict = {**verdict, "total_exceeded": False, "class_exceeded": False,
                        "mem_exceeded": False}
@@ -2290,7 +2385,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     else size * cfg["per_job_mem_mb"]
                 )
                 trial = core_and_memory_verdict(
-                    cfg, current_usage, priority, size, size_mem,
+                    cfg, admission_usage, priority, size, size_mem,
                     build_class=build_class, reserve=reserve, vm_slot_open=vm_slot_open,
                 )
                 if not (trial["total_exceeded"] or trial["class_exceeded"] or trial["mem_exceeded"]):
@@ -2374,8 +2469,8 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 kind=args.kind,
                 priority=requested_priority,
                 priority_class=priority_class,
-                before=active,
-                after=[*active, hypothetical],
+                before=admission_records,
+                after=[*admission_records, hypothetical],
                 waiter_id=waiter_id,
                 repo=fair_repo,
                 since=fair_since,
@@ -2480,11 +2575,11 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     ),
                 }
             )
-        active.append(record)
+        admission_records.append(record)
         if requested_priority >= cfg["gate_priority"] and lease_size > 0:
             write_gate_hint(store_dir, lease_size)
-        qos_actions = reconcile_borrowers(active, cfg)
-        write_records(store_dir, active)
+        qos_actions = [*reclaim_actions, *reconcile_borrowers(admission_records, cfg)]
+        write_records(store_dir, admission_records)
         settle_waiter(store_dir, cfg, waiter_id, granted=True)
         apply_qos_actions(qos_actions)
         floored = floor is not None or check_mem is not None
@@ -2499,7 +2594,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "requested_cores": requested_full,
             "qos_actions": [action["summary"] for action in qos_actions],
             "lease": record,
-            "capacity": usage(active, cfg),
+            "capacity": usage(admission_records, cfg),
             # Preserve the admission-time view: reserved is the pre-existing
             # commitment and requested is this lease. Status reports the
             # post-commit aggregate separately.
@@ -2962,10 +3057,12 @@ def heartbeat(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         records = load_records(store_dir)
         active, reaped, problems = reclaim(records, int(args.stale_secs), store_dir=store_dir)
         updated = False
+        revoked = False
         for record in active:
             if record.get("id") == args.id:
                 record["heartbeat_at"] = now
                 updated = True
+                revoked = record.get("revoked") is True
                 break
         qos_actions = reconcile_borrowers(active, cfg)
         write_records(store_dir, active)
@@ -2973,6 +3070,8 @@ def heartbeat(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         return {
             "ok": updated,
             "heartbeat": args.id if updated else None,
+            "revoked": revoked,
+            "reason": "lease_revoked" if revoked else None,
             "capacity": usage(active, cfg),
             "reaped": reaped_summary(reaped),
             "problems": problem_summary(problems),

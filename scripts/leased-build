@@ -85,7 +85,17 @@ print(d.get("message", ""))' 2>/dev/null || true)"
 fi
 # Heartbeat so a long build is not reported as a stale lease. Its output is
 # detached so a caller capturing ours does not wait for the loop to exit.
-( while kill -0 "$$" 2>/dev/null; do sleep 60; "$tartci" leases heartbeat --id "$id" --json >/dev/null 2>&1 || true; done ) >/dev/null 2>&1 &
+revoked=0
+trap 'revoked=1' USR1
+( while kill -0 "$$" 2>/dev/null; do
+    sleep "${LEASED_BUILD_HEARTBEAT_SECS:-60}"
+    heartbeat="$($tartci leases heartbeat --id "$id" --json 2>/dev/null || true)"
+    if printf '%s' "$heartbeat" | python3 -c 'import json,sys
+try: raise SystemExit(0 if json.load(sys.stdin).get("revoked") else 1)
+except Exception: raise SystemExit(1)' 2>/dev/null; then
+      kill -USR1 "$$" 2>/dev/null || true
+    fi
+  done ) >/dev/null 2>&1 &
 hb=$!
 trap 'kill "$hb" 2>/dev/null || true; "$tartci" leases release --id "$id" --json >/dev/null 2>&1 || true' EXIT
 echo "leased-build: lease $id granted $granted cores ($mode)" >&2
@@ -93,7 +103,13 @@ export LEASED_BUILD_ID="$id"
 export CMAKE_BUILD_PARALLEL_LEVEL="$granted" CTEST_PARALLEL_LEVEL="$granted"
 if [ "$mode" = floor ]; then
   # A floor grant is lent on condition of utility QoS so it yields to gate VMs.
-  taskpolicy -c utility nice -n 10 "$@"
-  exit $?
+  taskpolicy -c utility nice -n 10 "$@" || rc=$?
+else
+  nice -n 10 "$@" || rc=$?
 fi
-nice -n 10 "$@"
+rc="${rc:-0}"
+if [ "$revoked" -eq 1 ]; then
+  echo "leased-build: lease $id revoked for gate demand; retry placement" >&2
+  exit 75
+fi
+exit "$rc"

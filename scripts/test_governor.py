@@ -204,7 +204,144 @@ class LendingOffNonGateMatrix(StoreTestCase):
         self.assertEqual(self.qos_actions(), [])
 
 
+class GateReclaimDenials(StoreTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.env["TARTCI_DISK_PURGEABLE"] = "0"
+        env = mock.patch.dict(os.environ, self.env, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        pid_start = mock.patch.object(leases, "pid_start", return_value="test-owner-start")
+        pid_start.start()
+        self.addCleanup(pid_start.stop)
+
+        borrower, rc = leases.acquire(self.lease_args(
+            "acquire", "--id", "i1", "--cores", str(T), "--priority", "build",
+            "--kind", "test", "--class", "interactive",
+        ))
+        self.assertEqual(rc, 0, borrower)
+        self.assertEqual(borrower["lease"]["lease_size_cores"], T)
+        self.assertTrue(borrower["lease"]["borrowed"])
+
+    def lease_args(self, *args: str, capacity_mem_mb: int = 0):
+        return leases.parse_args([
+            *args, "--pid", str(os.getpid()), "--store-dir", str(self.store),
+            "--capacity", str(T), "--reserved-gate-cores", str(S),
+            "--capacity-mem-mb", str(capacity_mem_mb), "--dynamic-lending", "on",
+            "--gate-prompt-reserve-cores", "0", "--interactive-share-cores", str(T),
+            "--rank-vm-waiters", "on",
+        ])
+
+    def assert_gate_denial_preserves_borrower(
+        self, reason: str, *args: str, capacity_mem_mb: int = 0,
+    ) -> None:
+        records_path = self.store / "leases.json"
+        before = json.loads(records_path.read_text())
+        body, rc = leases.acquire(self.lease_args(
+            "acquire", "--id", "g1", "--cores", str(S), "--priority", "110",
+            "--kind", "tart-macos-vm", "--disk-path", self.tmp.name,
+            *args, capacity_mem_mb=capacity_mem_mb,
+        ))
+        self.assertEqual((rc, body["reason"]), (75, reason), body)
+        self.assertEqual(json.loads(records_path.read_text()), before)
+        self.assertEqual(body["capacity"]["used_cores"], T)
+        self.assertEqual(self.qos_actions(), [])
+
+    def test_memory_denial_keeps_full_borrower_lease(self) -> None:
+        self.assert_gate_denial_preserves_borrower(
+            "memory_exceeded", "--mem-mb", "100001", capacity_mem_mb=100000,
+        )
+
+    def test_disk_denial_keeps_full_borrower_lease(self) -> None:
+        free_mb = leases.disk_probe(self.tmp.name)["free_bytes"] // (1024 * 1024)
+        self.assert_gate_denial_preserves_borrower(
+            "disk_capacity_exceeded", "--disk-floor-mb", str(free_mb + 1024),
+        )
+
+    def test_waiter_deferral_keeps_full_borrower_lease(self) -> None:
+        waiter, rc = leases.register_waiter(self.lease_args(
+            "wait", "--id", "higher", "--cores", "1", "--priority", "120",
+            "--kind", "tart-macos-vm",
+        ))
+        self.assertEqual(rc, 0, waiter)
+        self.assertTrue(waiter["registered"])
+        self.assert_gate_denial_preserves_borrower("deferred_to_waiter")
+
+
 class InteractiveBorrowing(StoreTestCase):
+    def reclaim_cfg(self, *, capacity_mem_mb: int = 0) -> dict:
+        args = self.cli_args_for_reclaim(capacity_mem_mb)
+        return leases.capacity_config(args)
+
+    def cli_args_for_reclaim(self, capacity_mem_mb: int) -> object:
+        return leases.parse_args([
+            "status", "--capacity", str(T), "--reserved-gate-cores", str(S),
+            "--capacity-mem-mb", str(capacity_mem_mb), "--dynamic-lending", "on",
+            "--gate-prompt-reserve-cores", "0", "--interactive-share-cores", str(T),
+        ])
+
+    def test_gate_reclaim_preserves_explicit_memory_reservation(self) -> None:
+        cfg = self.reclaim_cfg(capacity_mem_mb=100000)
+        records = [{
+            "id": "i1", "priority": 10, "build_class": "interactive",
+            "lease_size_cores": 14, "lease_size_mem_mb": 28000,
+            "created_at": "2026-12-21T00:00:00Z",
+        }]
+        actions = leases.reclaim_borrowers_for_gate(records, cfg, 8)
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(records[0]["lease_size_cores"], 6)
+        self.assertEqual(records[0]["lease_size_mem_mb"], 28000)
+        self.assertEqual(leases.record_mem_mb(records[0], cfg["per_job_mem_mb"]), 28000)
+
+    def test_gate_reclaim_preserves_estimated_legacy_memory_reservation(self) -> None:
+        cfg = self.reclaim_cfg(capacity_mem_mb=100000)
+        records = [{
+            "id": "i1", "priority": 10, "build_class": "interactive",
+            "lease_size_cores": 14,
+            "created_at": "2026-12-21T00:00:00Z",
+        }]
+        estimated_mem = 14 * cfg["per_job_mem_mb"]
+        actions = leases.reclaim_borrowers_for_gate(records, cfg, 8)
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(records[0]["lease_size_cores"], 6)
+        self.assertEqual(records[0]["lease_size_mem_mb"], estimated_mem)
+        self.assertEqual(leases.record_mem_mb(records[0], cfg["per_job_mem_mb"]), estimated_mem)
+
+    def test_gate_reclaims_full_lending_with_prompt_reserve_zero(self) -> None:
+        borrower, rc = self.acquire(
+            "i1", 14, build_class="interactive", min_cores=2, lending="on", prompt=0
+        )
+        self.assertEqual(rc, 0, borrower)
+        gate, rc = self.gate("g1", 8, lending="on", prompt=0)
+        self.assertEqual(rc, 0, gate)
+        records = json.loads((self.store / "leases.json").read_text())
+        self.assertEqual(next(row["lease_size_cores"] for row in records if row["id"] == "i1"), 6)
+        self.assertEqual(gate["capacity"]["used_cores"], T)
+        self.assertEqual(gate["qos_actions"][0]["id"], "i1")
+        self.assertEqual(gate["qos_actions"][0]["shrunk_cores"], 8)
+
+    def test_non_gate_arrival_does_not_reclaim_full_lending(self) -> None:
+        borrower, rc = self.acquire(
+            "i1", 14, build_class="interactive", min_cores=2, lending="on", prompt=0
+        )
+        self.assertEqual(rc, 0, borrower)
+        denied, rc = self.acquire("b1", 1, lending="on", prompt=0)
+        self.assertEqual(rc, 75, denied)
+        records = json.loads((self.store / "leases.json").read_text())
+        self.assertEqual(next(row["lease_size_cores"] for row in records if row["id"] == "i1"), 14)
+
+    def test_reclaim_never_changes_a_gate_lease(self) -> None:
+        self.acquire("i1", 14, build_class="interactive", min_cores=2, lending="on", prompt=0)
+        first, rc = self.gate("g1", 6, lending="on", prompt=0)
+        self.assertEqual(rc, 0, first)
+        second, rc = self.gate("g2", 2, lending="on", prompt=0)
+        self.assertEqual(rc, 0, second)
+        records = json.loads((self.store / "leases.json").read_text())
+        self.assertEqual(
+            {row["id"]: row["lease_size_cores"] for row in records},
+            {"i1": 6, "g1": 6, "g2": 2},
+        )
+
     def test_interactive_borrows_idle_gate_reserve_minus_prompt_reserve(self) -> None:
         body, rc = self.acquire("i1", 14, build_class="interactive", min_cores=2, lending="on")
         self.assertEqual(rc, 0, body)
@@ -219,14 +356,15 @@ class InteractiveBorrowing(StoreTestCase):
         body, rc = self.gate("g1", 6, lending="on")
         self.assertEqual(rc, 0, body)
         self.assertEqual(self.qos_actions(), [])
-        # A second gate VM: the static model guarantees S=8, i.e. 2 more cores
-        # with the borrower's 2 lent cores excluded. 2 fits; 3 overlaps them.
+        # A second gate VM needs the borrower's two lent cores back.
         body, rc = self.gate("g2", 2, lending="on")
         self.assertEqual(rc, 0, body)
-        self.assertEqual(body["capacity"]["used_cores"], 16)
+        self.assertEqual(body["capacity"]["used_cores"], 14)
         actions = self.qos_actions()
         self.assertEqual([(a["id"], a["flag"]) for a in actions], [("i1", "-b")])
-        self.assertEqual(body["qos_actions"], [{"id": "i1", "qos": "background", "pid": os.getpid()}])
+        self.assertEqual(body["qos_actions"], [{
+            "id": "i1", "qos": "background", "pid": os.getpid(), "shrunk_cores": 2,
+        }])
         status, _ = self.cli("status", lending="on")
         self.assertEqual(status["capacity"]["preempted_lease_ids"], ["i1"])
 
@@ -237,6 +375,9 @@ class InteractiveBorrowing(StoreTestCase):
         # The gate finishes: the borrower is moved back to normal QoS.
         released, rc = self.cli("release", "--id", "g2", lending="on")
         self.assertEqual(rc, 0, released)
+        self.assertEqual([(a["id"], a["flag"]) for a in self.qos_actions()],
+                         [("i1", "-b")])
+        self.cli("release", "--id", "g1", lending="on")
         self.assertEqual([(a["id"], a["flag"]) for a in self.qos_actions()],
                          [("i1", "-b"), ("i1", "-B")])
         status, _ = self.cli("status", lending="on")

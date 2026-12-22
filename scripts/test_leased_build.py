@@ -17,6 +17,9 @@ if [ "$2" = acquire ]; then
   fi
   printf '{"ok": true, "lease": {"lease_size_cores": %s}}' "${FAKE_GRANT:-1}"
 fi
+if [ "$2" = heartbeat ] && [ -n "${FAKE_REVOKED:-}" ]; then
+  printf '%s' '{"ok": true, "revoked": true, "reason": "lease_revoked"}'
+fi
 exit 0
 """
 
@@ -34,6 +37,7 @@ class LeasedBuildTests(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}",
                     "FAKE_TARTCI_LOG": str(self.log)}
         self.env.pop("LEASED_BUILD_ID", None)
+        self.env.pop("LEASED_BUILD_CLASS", None)
 
     def run_wrapper(self, *args: str, **env: str) -> subprocess.CompletedProcess:
         return subprocess.run(["bash", str(SCRIPT), *args], text=True, capture_output=True,
@@ -80,6 +84,13 @@ class LeasedBuildTests(unittest.TestCase):
         self.assertEqual(result.returncode, 75)
         self.assertIn("quiet window until 2099-01-01T00:00:00Z (measurement)", result.stderr)
         self.assertIn("retry after 2099-01-01T00:00:00Z", result.stderr)
+
+    def test_revoked_lease_exits_with_infra_code(self) -> None:
+        result = self.run_wrapper(
+            "--", "sh", "-c", "sleep 0.2", FAKE_REVOKED="1", LEASED_BUILD_HEARTBEAT_SECS="0.01"
+        )
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("revoked for gate demand", result.stderr)
 
 
 if __name__ == "__main__":
