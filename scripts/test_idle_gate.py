@@ -24,6 +24,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import testing_support
+
 SCRIPT = Path(__file__).resolve().parents[1] / "providers" / "tart-macos" / "runner.sh"
 
 
@@ -239,6 +241,7 @@ esac
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.strip()
 
+    @testing_support.requires_tomllib
     def test_a_release_tag_yields_the_last_slot_to_a_merge_group_not_a_pr_head(self) -> None:
         for host in ("m5", "m5studio"):
             with self.subTest(host=host):
