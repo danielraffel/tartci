@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""A recovery or alarm launchd job runs at full priority.
+"""A launchd job runs at full priority unless it is listed as able to wait.
 
-These jobs act when the host is loaded or a disk is busy, which is when launchd
+Recovery and alarm jobs act when the host is loaded or a disk is busy, which is when launchd
 holds back a job marked Background, niced or low-priority for I/O, and every
 child it starts.
 """
@@ -11,8 +11,13 @@ import unittest
 
 LAUNCHD = pathlib.Path(__file__).resolve().parent.parent / "launchd"
 THROTTLES = ("LowPriorityIO", "LowPriorityBackgroundIO", "Nice", "ProcessType")
-# Jobs that notice a fault or repair one. Add a new one here.
-RECOVERY_OR_ALARM = ("persistent-runner-heal", "runner-host-health", "disk-watchdog", "launchd-watchdog")
+# Periodic work that may run slowly; each carries a throttle key on purpose.
+# Every other template, including a new one, must carry none.
+MAY_WAIT = {
+    "com.danielraffel.tartci.artifact-cache-refresh.plist.template",  # large fetches
+    "com.danielraffel.tartci.reclaim.plist.template",  # yields disk to gate VMs
+    "com.danielraffel.tartci.stranded-work.plist.template",  # only reports
+}
 
 
 def throttles(text):
@@ -22,10 +27,12 @@ def throttles(text):
 
 
 class JobPriority(unittest.TestCase):
-    def test_recovery_and_alarm_jobs_carry_no_throttle(self):
-        for name in RECOVERY_OR_ALARM:
-            path = LAUNCHD / f"com.danielraffel.tartci.{name}.plist.template"
-            self.assertEqual(throttles(path.read_text(encoding="utf-8")), [], name)
+    def test_only_listed_jobs_carry_a_throttle(self):
+        templates = sorted(LAUNCHD.glob("*.plist.template"))
+        self.assertEqual(MAY_WAIT - {p.name for p in templates}, set())
+        for path in templates:
+            if path.name not in MAY_WAIT:
+                self.assertEqual(throttles(path.read_text(encoding="utf-8")), [], path.name)
 
     def test_control_each_key_is_seen_and_a_comment_is_not(self):
         for key in THROTTLES:
