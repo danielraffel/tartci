@@ -392,7 +392,7 @@ replaces_launchd_labels = []
 # frozen guest otherwise holds the slot until the 2 h job timeout.
 guest_heartbeat_stale_seconds = 600
 
-# Three classes, served in this order. sterile-consumer, the 1.4 min journey
+# Classes, served in the order below. sterile-consumer, the 1.4 min journey
 # that installs a GPU proof's release archive on a VM without the proof's build
 # state, requests vellum-sterile-consumer once Vellum sets
 # VELLUM_LOCAL_MACOS_STERILE_RUNS_ON_JSON. A merge-group "Locked macOS GPU
@@ -405,6 +405,21 @@ guest_heartbeat_stale_seconds = 600
 # Rollback: unset Vellum's VELLUM_LOCAL_MACOS_STERILE_RUNS_ON_JSON first, wait
 # until no queued job requests vellum-sterile-consumer (a journey requesting a
 # label no lane registers queues forever), then delete this tier and re-render.
+# A release tag's GPU proof, first in every lane that serves it, so a release
+# waits at most for the job already on a slot, never behind queued merge groups
+# or PR heads. Vellum requests this class for v* and dry-run/v* tags once it sets
+# VELLUM_LOCAL_MACOS_RELEASE_RUNS_ON_JSON; until then no job carries the label and
+# the lane serves the next class on the same scan. Nothing running is stopped.
+# m1 does not serve it: that proof took 82 min on m5studio (2026-12-24) under a
+# 150 min job limit, and m1 is about 1.7 times slower.
+# Rollback: unset Vellum's variable first, wait until no queued job requests
+# vellum-build-macos-release (a label no lane registers queues forever), then
+# delete this tier and regenerate fleet/advertised-labels.json.
+[[lane.tier]]
+label = "vellum-build-macos-release"
+workflow = "Locked macOS GPU proof"
+runner_group_id = 8
+
 [[lane.tier]]
 label = "vellum-sterile-consumer"
 workflow = "Locked macOS GPU proof"

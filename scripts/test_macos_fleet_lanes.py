@@ -384,10 +384,12 @@ class MacosFleetLaneTests(unittest.TestCase):
         self.assertEqual(pr_first["vm_cores"], 7)
         self.assertEqual(
             [tier["label"] for tier in merge_first["tier"]],
-            ["vellum-sterile-consumer", "vellum-build-macos-merge-group", "vellum-build-macos"])
+            ["vellum-build-macos-release", "vellum-sterile-consumer",
+             "vellum-build-macos-merge-group", "vellum-build-macos"])
         self.assertEqual(
             [tier["label"] for tier in pr_first["tier"]],
-            ["vellum-sterile-consumer", "vellum-build-macos", "vellum-build-macos-merge-group"])
+            ["vellum-build-macos-release", "vellum-sterile-consumer",
+             "vellum-build-macos", "vellum-build-macos-merge-group"])
         # Apart from the id, the tier order, the retired slot-2 agent and the
         # discovery-budget settings (only vellum-gate carries them, see
         # test_m3_vellum_lanes_share_one_forced_discovery_allowance) the two
@@ -4273,7 +4275,8 @@ replaces_launchd_labels=REPLACEMENT
                          ["pulp-build-merge-group", "pulp-build-pr-head"])
         self.assertEqual(
             [tier["label"] for tier in lanes["vellum-gate"]["tier"]],
-            ["vellum-sterile-consumer", "vellum-build-macos-merge-group", "vellum-build-macos"],
+            ["vellum-build-macos-release", "vellum-sterile-consumer",
+             "vellum-build-macos-merge-group", "vellum-build-macos"],
         )
         self.assertEqual(lanes["spectr-gate"]["workflows"], ["Spectr M5 Product Acceptance", "Spectr Release"])
         self.assertEqual(lanes["forge-gate"]["workflows"], ["build", "protected macOS build"])

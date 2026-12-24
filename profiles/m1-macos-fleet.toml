@@ -372,6 +372,8 @@ runner_group_id = 8
 # #875, #879 and #881 behind it). m3 and m5studio serve that class; m1 keeps
 # PR proofs and sterile-consumer, like its Pulp lane.
 # Rollback: restore the merge-group tier between the two below and re-render.
+# Nor vellum-build-macos-release, for the same reason: a tag's proof is longer
+# still and has a 150 min limit.
 [[lane.tier]]
 label = "vellum-build-macos"
 workflow = "Locked macOS GPU proof"

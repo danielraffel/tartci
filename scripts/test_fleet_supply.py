@@ -115,18 +115,31 @@ class VerifySupplyTests(unittest.TestCase):
         self.assertEqual(result["state"], "match")
         self.assertEqual(result["host_id"], "studio")
         # One row per registration: pulp-gate's four classes (two gate, two
-        # release), the spectr, forge, and TONE3000 lanes, and three classes on each of
+        # release), the spectr, forge, and TONE3000 lanes, and four classes on each of
         # vellum's two lanes (merge-group first and PR first).
-        self.assertEqual(len(result["lanes"]), 13)
+        self.assertEqual(len(result["lanes"]), 15)
         for vellum_lane in ("vellum-gate", "vellum-gate-pr"):
             self.assertEqual(
                 sorted(row["class_label"] for row in result["lanes"] if row["lane"] == vellum_lane),
-                ["vellum-build-macos", "vellum-build-macos-merge-group", "vellum-sterile-consumer"])
+                ["vellum-build-macos", "vellum-build-macos-merge-group",
+                 "vellum-build-macos-release", "vellum-sterile-consumer"])
         self.assertEqual(
             sorted(row["class_label"] for row in result["lanes"] if row["lane"] == "pulp-gate"),
             ["pulp-build-merge-group", "pulp-build-pr-head",
              "pulp-release-pr-gate", "pulp-release-tagged"])
         self.assertTrue(all(row["verdict"] == fleet.MATCH for row in result["lanes"]))
+
+    def test_a_release_tag_is_first_wherever_a_merge_group_is_served(self) -> None:
+        release, merge = "vellum-build-macos-release", "vellum-build-macos-merge-group"
+        orders = {}
+        for row in self.published["registrations"]:
+            if row["repo"] == "Generous-Corp/vellum":
+                orders.setdefault((row["host_id"], row["lane"]), []).append(row["class_label"])
+        self.assertTrue(any(release in order for order in orders.values()))
+        for lane, order in orders.items():
+            # m1 is too slow for either class.
+            self.assertEqual(release in order, merge in order, lane)
+            self.assertEqual(order.index(release) if release in order else 0, 0, lane)
 
     def test_changed_labels_differ(self) -> None:
         result = self.verdicts(M3.read_text().replace(
