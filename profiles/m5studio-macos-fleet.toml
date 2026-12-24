@@ -467,8 +467,9 @@ runner_group_id = 8
 # host before registration, golden
 # checks, a capped job log, a maximum job time, a non-gate lease. Never a macOS
 # slot and never gate cores.
-# Only `ci` lands here: the exact label below is requested by fleet-handbook's
-# ci.yml and by nothing else. review-verdict stays GitHub-hosted.
+# TartCI starts a runner only for a workflow named in `workflows`, so every
+# handbook workflow that requests the label below must be listed. The handbook's
+# scripts/test_ci_workflow.py (WATCHED) fails when one is added and points here.
 # Two supervisors since 2026-12-13. With one, the lane ran one 3.5 min job at a
 # time while 11 jobs queued (oldest 112 min): 197 jobs in 24 h, 172 lease
 # denials, all on the 6-core non-gate cap that agent builds filled. Each VM is
@@ -487,7 +488,7 @@ runner_group_id = 8
 id = "fleet-handbook-ci"
 enabled = true
 repo = "danielraffel/fleet-handbook"
-workflows = ["ci", "Review verdict"]
+workflows = ["ci", "Review verdict", "publish pass manifest"]
 labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
 # A clone of pulp-linux-build:latest whose authorized keys hold only the
 # supervisor's key (the shared golden's authorized_keys_ci also holds a
