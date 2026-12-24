@@ -111,6 +111,7 @@ HOST_KEYS = {
     "vm_dhcp_breaker", "runner_breaker",
     "overflow", "overflow_min_queued_age_seconds", "mobile",
     "external_root", "external_only_mode", "removed_lanes",
+    "removed_release_labels",
     "lead_relay_command",
 }
 # An overflow host (`host.overflow = true`) takes only jobs that have already
@@ -748,6 +749,27 @@ def defined_lane_ids(data: dict) -> set[str]:
     return ids
 
 
+def is_release_label(label: str) -> bool:
+    """A label only a release job asks for: `release` is one of its dashed parts."""
+    return bool(LABEL.fullmatch(label)) and "release" in label.lower().split("-")
+
+
+def served_release_labels(data: dict) -> set[tuple[str, str]]:
+    """(repo, label) for every release label the profile's VM lanes register."""
+    served = set()
+    for lane in data.get("lane") or []:
+        if not isinstance(lane, dict):
+            continue
+        labels = lane.get("labels")
+        tiers = lane.get("tier")
+        names = (labels if isinstance(labels, list) else []) + [
+            tier.get("label") for tier in (tiers if isinstance(tiers, list) else [])
+            if isinstance(tier, dict)]
+        served |= {(str(lane.get("repo")), name.lower()) for name in names
+                   if isinstance(name, str) and is_release_label(name)}
+    return served
+
+
 def load(path: Path) -> dict:
     with path.open("rb") as handle:
         data = tomllib.load(handle)
@@ -793,6 +815,14 @@ def load(path: Path) -> dict:
     still_defined = sorted(set(removed) & defined_lane_ids(data))
     if still_defined:
         fail(f"host.removed_lanes names lanes the profile still defines: {still_defined}")
+    gone = host.get("removed_release_labels", [])
+    if (not isinstance(gone, list)
+            or not all(isinstance(item, str) and is_release_label(item) for item in gone)
+            or len(set(gone)) != len(gone)):
+        fail("host.removed_release_labels must be a list of unique release labels")
+    still_served = sorted(set(gone) & {label for _, label in served_release_labels(data)})
+    if still_served:
+        fail(f"host.removed_release_labels names labels the profile still serves: {still_served}")
     if "published" in host and type(host["published"]) is not bool:
         fail("host.published must be a boolean")
     github_api_timeout = host.get("github_api_timeout_seconds")
@@ -2096,6 +2126,27 @@ def undeclared_lane_removals(installed: dict, target: dict) -> list[str]:
     """
     declared = set(target["host"].get("removed_lanes", []))
     return sorted(defined_lane_ids(installed) - defined_lane_ids(target) - declared)
+
+
+def undeclared_release_label_losses(installed: dict, target: dict,
+                                    others: Iterable[dict]) -> list[str]:
+    """Release labels this host serves, the target drops and no other host serves.
+
+    A job that asks for a label no runner has waits forever, so the last host
+    of a release label keeps it until something else serves it: a lane of
+    another host's profile, or the host-native service `<label>-native`
+    (docs/spectr-release-runner.md) that a profile declares. Dropping it on
+    purpose is one line: `removed_release_labels = ["<label>"]` in the
+    target's [host] table.
+    """
+    profiles = [target, *others]
+    kept = set().union(*(served_release_labels(data) for data in profiles))
+    services = {label for data in profiles
+                for label in data["host"].get("persistent_runner_labels", []) or []}
+    declared = {label.lower() for label in target["host"].get("removed_release_labels", [])}
+    return sorted(label for repo, label in served_release_labels(installed) - kept
+                  if label not in declared
+                  and f"actions.runner.{repo.replace('/', '-')}.{label}-native" not in services)
 
 
 def replacements(data: dict) -> list[str]:
