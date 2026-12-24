@@ -857,8 +857,9 @@ Cost: a forced selection spends one uncached discovery per workflow set, not
 one per tier. Lower tiers of the same workflows read the snapshot the forced
 scan just published. That is about 5 to 14 API calls per served job.
 
-There is no refresh after a job of the lane's first class: that class is what
-the refresh looks for, and nothing is queued when one of its jobs ends. The
+There is no refresh after a class whose label ends in `-sterile-consumer`,
+wherever it stands in the lane: that class is what the refresh looks for, and
+nothing is queued when one of its jobs ends. The
 lane with `refresh_after_every_serve` must also set `forced_discoveries_per_hour`: its repository's post-serve
 discoveries an hour, fleet-wide (Vellum: 8). The lane renders it as
 `TARTCI_QUEUE_FORCED_DISCOVERIES_PER_HOUR`, and `queue_scan.py` adds those

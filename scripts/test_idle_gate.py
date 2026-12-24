@@ -217,6 +217,41 @@ esac
         self.assertEqual(self._merge_group_demand(
             "pulp-build-pr-head", self.VELLUM_MERGE_GROUP, None), "1")
 
+    def _release_demand(self, host: str, pulp_class: str, vellum_class: str,
+                        with_release_labels: bool = True) -> str:
+        """The last-slot answer with this host's real rendered lane settings."""
+        import plistlib
+        import sys
+        sys.path.insert(0, str(SCRIPT.parents[2] / "scripts"))
+        import macos_fleet_lanes as fleet
+        rendered = fleet.rendered_plists(fleet.load(
+            SCRIPT.parents[2] / "profiles" / f"{host}-macos-fleet.toml"))
+        lane = next(plistlib.loads(body)["EnvironmentVariables"]
+                    for name, body in rendered.items() if f".{host}.vellum-gate" in name)
+        env = {"TARTCI_RUNNER_REPO": "Generous-Corp/vellum",
+               "TARTCI_YIELD_TO_REPO": lane["TARTCI_YIELD_TO_REPO"]}
+        for key in ("TARTCI_YIELD_TO_LABELS_MERGE_GROUP", "TARTCI_YIELD_TO_LABELS_RELEASE"):
+            if key in lane and (with_release_labels or not key.endswith("_RELEASE")):
+                env[key] = lane[key]
+        r = self._run(self.STUB_PULP_DEMAND.replace('"pulp-build-pr-head"', f'"{pulp_class}"'),
+                      yield_labels=lane["TARTCI_YIELD_TO_LABELS"], extra_env=env,
+                      lane_labels=f"self-hosted,macOS,ARM64,vellum-host-{host},{vellum_class}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_a_release_tag_yields_the_last_slot_to_a_merge_group_not_a_pr_head(self) -> None:
+        for host in ("m5", "m5studio"):
+            with self.subTest(host=host):
+                release = "vellum-build-macos-release"
+                self.assertEqual(self._release_demand(host, "pulp-build-pr-head", release), "0")
+                self.assertEqual(self._release_demand(host, "pulp-build-merge-group", release), "1")
+                # Controls: without the key the release yields to the PR head,
+                # and a Vellum PR proof still does.
+                self.assertEqual(self._release_demand(
+                    host, "pulp-build-pr-head", release, with_release_labels=False), "1")
+                self.assertEqual(self._release_demand(
+                    host, "pulp-build-pr-head", "vellum-build-macos"), "1")
+
     # Vellum's sterile-consumer journey: one class label for both events, no
     # -merge-group suffix (m5s, 2026-12-16T04:06Z).
     VELLUM_STERILE = "self-hosted,macOS,ARM64,vellum-host-m5studio,vellum-sterile-consumer"

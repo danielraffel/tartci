@@ -4338,6 +4338,16 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   pulp-gate slot 1 took the slot for it. The narrower set scans under its own
   lane id and state file (`-priority-merge-group`), and `yielded_to_priority`
   records the selected `labels=`, so a merge-group yield is measurable.
+  `last_slot_yield.release_labels` (optional) is the same for a selected
+  release class (a tier label ending in `-release`), scanned under
+  `-priority-release`. It need not be a subset of `labels`, and may not name a
+  `*-pr-head` label. m5 and m5studio set it to Pulp's merge-group labels, so a
+  Vellum release tag leaves the last slot to a Pulp merge group but not to a
+  Pulp PR head. It changes only this yield: slot priority still ranks a
+  Vellum release tag behind a Pulp PR head that has waited past
+  `slot_priority_promote_after_secs`, and on a host without
+  `slot_priority_release_first` a tagged Pulp release and a Vellum one go by
+  age.
   (`rank_vm_waiters` cannot do this: a lane registers its lease waiter only
   after it holds a slot reservation.) Limits, by design: a Pulp job queued in
   the minute between the probe and the lease, or after both slots hold Vellum,

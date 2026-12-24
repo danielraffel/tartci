@@ -406,11 +406,17 @@ guest_heartbeat_stale_seconds = 600
 # Rollback: unset Vellum's VELLUM_LOCAL_MACOS_STERILE_RUNS_ON_JSON first, wait
 # until no queued job requests vellum-sterile-consumer (a journey requesting a
 # label no lane registers queues forever), then delete this tier and re-render.
-# A release tag's GPU proof, first in every lane that serves it, so a release
-# waits at most for the job already on a slot, never behind queued merge groups
-# or PR heads. Vellum requests this class for v* and dry-run/v* tags once it sets
+# A release tag's GPU proof, first in every lane that serves it: inside a Vellum
+# lane it goes ahead of queued merge groups and PR heads. Nothing running is
+# stopped. Against Pulp's lanes on this host slot priority decides who gets a
+# free slot: the release goes behind a Pulp merge group and ahead of a Pulp PR
+# head that has waited less than slot_priority_promote_after_secs (45 min). A PR
+# head that has waited longer can still go first.
+# A tagged Pulp release has no rank of its own here (slot_priority_release_first
+# is off), so it and a Vellum release go by age.
+# Vellum requests this class for v* and dry-run/v* tags once it sets
 # VELLUM_LOCAL_MACOS_RELEASE_RUNS_ON_JSON; until then no job carries the label and
-# the lane serves the next class on the same scan. Nothing running is stopped.
+# the lane serves the next class on the same scan.
 # m1 does not serve it: that proof took 82 min on m5studio (2026-12-24) under a
 # 150 min job limit, and m1 is about 1.7 times slower.
 # Rollback: unset Vellum's variable first, wait until no queued job requests
