@@ -54,7 +54,7 @@ class NotStable(Exception):
 
 
 class Unfinished(NotStable):
-    """A git entry without an index: its first checkout has not ended."""
+    """No git index or, for an archive, no marker: it is still being made."""
 
 
 def _head(git: Path) -> List[str]:
@@ -66,8 +66,17 @@ def _head(git: Path) -> List[str]:
     return lines
 
 
+def marker_of(entry: Path) -> Path:
+    return entry.parent / f".{entry.name}.complete"
+
+
 def entry_key(entry: Path) -> str:
-    """Digest of an entry's sources and checked-out commits, not its git metadata."""
+    """Digest of an entry's sources and checked-out commits, not its git metadata.
+
+    An archive entry has no git to check itself with: setup.sh trusts only its
+    marker and downloads it again without one, so the marker counts too. For a
+    git entry every run removes and rewrites the marker, so it does not.
+    """
     lines: List[str] = []
 
     def walk(directory: str, prefix: str) -> None:
@@ -99,6 +108,13 @@ def entry_key(entry: Path) -> str:
                                              *_head(Path(directory))]))
                     # A nested submodule lives in modules/<name>/modules.
                     names[:] = [name for name in names if name == "modules"]
+        else:
+            try:
+                marker = marker_of(entry).read_text(encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                raise Unfinished(f"{entry.name}: not marked complete yet") from None
+            lines.append(json.dumps(["marker", "", *(
+                line for line in marker.splitlines() if not line.startswith("completed="))]))
     except FileNotFoundError as exc:
         raise NotStable(f"{entry.name}: {exc.filename} disappeared") from exc
     return hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
@@ -135,7 +151,7 @@ def snapshot_name(keys: Dict[str, str]) -> str:
 
 
 def copy_stable(entry: Path, build: Path, deadline: float) -> Optional[str]:
-    """Copy one entry and return its key; None for an entry still being cloned."""
+    """Copy one entry and return its key; None for an entry still being made."""
     why: NotStable = NotStable(entry.name)
     for attempt in range(1, ATTEMPTS + 1):
         target = build / entry.name
@@ -143,18 +159,19 @@ def copy_stable(entry: Path, build: Path, deadline: float) -> Optional[str]:
             key = entry_key(entry)
             copy_entry(entry, target)
             drop_git_locks(target)
+            # Absent while a setup.sh run is re-checking a git entry; the
+            # guest's setup.sh then checks it again itself.
+            with contextlib.suppress(FileNotFoundError):
+                shutil.copy2(marker_of(entry), marker_of(target))
             if entry_key(target) == key:
-                marker = entry.parent / f".{entry.name}.complete"
-                # Absent while a setup.sh run is re-checking the entry; the
-                # guest's setup.sh then checks it again itself.
-                with contextlib.suppress(FileNotFoundError):
-                    shutil.copy2(marker, build / marker.name)
                 return key
             why = NotStable(f"{entry.name}: its sources changed during the copy")
         except NotStable as exc:
             why = exc
         if target.exists():
             shutil.rmtree(target)
+        with contextlib.suppress(FileNotFoundError):
+            marker_of(target).unlink()
         if attempt == ATTEMPTS or time.monotonic() + attempt > deadline:
             break
         time.sleep(attempt)
@@ -198,12 +215,16 @@ def discard(root: Path, path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def prune(root: Path, keep: str) -> None:
+def clear_leftovers(root: Path) -> None:
     """Under the lock, so every work directory belongs to a run that died."""
     for path in list(root.iterdir()):
         if path.name.startswith(WORK_PREFIXES):
             discard(root, path)
-        elif path.name.startswith(SNAPSHOT_PREFIX) and path.name != keep:
+
+
+def prune(root: Path, keep: str) -> None:
+    for path in list(root.iterdir()):
+        if path.name.startswith(SNAPSHOT_PREFIX) and path.name != keep:
             if time.time() - path.stat().st_mtime > KEEP_UNUSED_SECONDS:
                 discard(root, path)
 
@@ -218,6 +239,7 @@ def prepare(source: Path, timeout: float) -> Path:
     with contextlib.suppress(FileExistsError):
         (root / ".metadata_never_index").touch(exist_ok=False)
     with locked(root, deadline):
+        clear_leftovers(root)
         keys = source_keys(source)
         if keys is not None:
             ready = root / snapshot_name(keys)
@@ -225,15 +247,13 @@ def prepare(source: Path, timeout: float) -> Path:
                 os.utime(ready)  # last use, for prune
                 return ready
         build = root / f".build-{os.getpid()}"
-        if build.exists():
-            shutil.rmtree(build)
         build.mkdir()
         try:
             copied: Dict[str, str] = {}
             for entry in entries(source):
                 key = copy_stable(entry, build, deadline)
                 if key is None:
-                    print(f"fetchcontent-snapshot: left out {entry.name}: still being cloned",
+                    print(f"fetchcontent-snapshot: left out {entry.name}: still being made",
                           file=sys.stderr)
                 else:
                     copied[entry.name] = key

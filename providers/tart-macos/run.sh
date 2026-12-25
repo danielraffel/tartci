@@ -66,7 +66,7 @@ esac; done
 SRC="$(cd "$SRC" && pwd)"
 VM="${VM:-macos-job-$$}"
 FETCHCONTENT_SOURCE_ROOT="${PULP_SHARED_FETCHCONTENT_SOURCE_DIR:-$HOME/Library/Caches/Pulp/fetchcontent-src}"
-mkdir -p "$CACHE_ROOT/ccache"
+mkdir -p "$CACHE_ROOT/ccache" "$FETCHCONTENT_SOURCE_ROOT"
 tartci_fetchcontent_snapshot "$FETCHCONTENT_SOURCE_ROOT" \
   || die "no stable copy of the FetchContent sources ($FETCHCONTENT_SOURCE_ROOT); try again"
 
@@ -87,7 +87,7 @@ tart clone "$GOLDEN" "$VM"
 CLONED=1
 if [ -n "$DISK" ]; then tart set "$VM" --disk-size "$DISK"; note "disk → ${DISK}G"; fi
 
-note "booting with host mounts (src ro, ccache/fetchcontent rw); baked Skia expected in the golden"
+note "booting with host mounts (src and fetchcontent ro, ccache rw); baked Skia expected in the golden"
 boot_log="$(mktemp -t "tart-macos-run-$VM")"
 tart run --no-graphics ${audio_option:+"$audio_option"} \
   --dir="src:$SRC:ro" \

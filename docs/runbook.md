@@ -901,6 +901,8 @@ both commands.
   a checked-out commit changes. If sources keep changing, the boot is
   deferred before a lease or VM exists (event `fetchcontent_snapshot_failed`,
   `rc=75`; `rc=1` means the copy could not be made, and the lane log says why).
+  A lane this keeps from serving is reported NOT SERVING with the cause
+  `no stable FetchContent copy`.
   Copies unused for three days are removed at the next new copy.
 
 ### What the JIT runner declares to each job

@@ -3091,10 +3091,15 @@ boot_vm_to_ssh(){
   # Before the lease, the clone and the runner's registration, so a refusal
   # costs a retry and not a machine.
   local snapshot_rc=0
-  tartci_fetchcontent_snapshot "$FETCHCONTENT_SOURCE_ROOT" || snapshot_rc=$?
+  if tartci_prepare_disk_root "$FETCHCONTENT_SOURCE_ROOT"; then
+    tartci_fetchcontent_snapshot "$FETCHCONTENT_SOURCE_ROOT" || snapshot_rc=$?
+  else
+    snapshot_rc=1
+  fi
   if [ "$snapshot_rc" -ne 0 ]; then
     note "[$i] no stable FetchContent snapshot (rc=$snapshot_rc) — deferring new macOS VM clone"
     event fetchcontent_snapshot_failed "phase=pre_clone rc=$snapshot_rc"
+    heartbeat fetchcontent-snapshot-failed
     return 75
   fi
   if ! lease_cores="$(tartci_vm_lease_cores tart-macos)"; then
@@ -4482,6 +4487,7 @@ if [ "$LOOP" = 1 ]; then
         case "$LAST_HEARTBEAT_PHASE" in
           admission-precheck-error|admission-error) SERVING_BLOCKED_CAUSE="admission failing" ;;
           admission-precheck-deferred|admission-deferred) SERVING_BLOCKED_CAUSE="admission deferred" ;;
+          fetchcontent-snapshot-failed) SERVING_BLOCKED_CAUSE="no stable FetchContent copy" ;;
           *) SERVING_BLOCKED_CAUSE="unserved" ;;
         esac
         [ -n "$SERVING_BLOCKED_SINCE" ] \

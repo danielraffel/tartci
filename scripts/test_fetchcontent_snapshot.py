@@ -174,6 +174,39 @@ class SnapshotTests(unittest.TestCase):
         (self.dep / ".git/index").write_bytes(index)
         self.assertTrue((self.prepare() / "sdk-1/sdk.h").is_file())
 
+    def test_an_archive_waits_for_its_marker(self) -> None:
+        # setup.sh renames the archive into place, then writes the marker.
+        marker = self.live / ".archive-2.complete"
+        text = marker.read_text()
+        marker.unlink()
+        self.assertFalse((self.prepare() / "archive-2").exists())
+        marker.write_text(text)
+        path = self.prepare()
+        self.assertTrue((path / "archive-2/lib.a").is_file())
+        self.assertEqual((path / marker.name).read_text(), text)
+
+    def test_a_new_digest_in_an_archive_marker_makes_a_new_copy(self) -> None:
+        marker = self.live / ".archive-2.complete"
+        marker.write_text("ref=2\ncompleted=1\n")
+        first = self.prepare()
+        marker.write_text("ref=2\ncompleted=2\n")
+        self.assertEqual(self.prepare(), first)
+        marker.write_text("ref=2\nsha256=bb\ncompleted=3\n")
+        second = self.prepare()
+        self.assertNotEqual(second, first)
+        self.assertIn("sha256=bb", (second / marker.name).read_text())
+
+    def test_a_git_entry_without_its_marker_is_still_copied(self) -> None:
+        (self.live / ".sdk-1.complete").unlink()
+        self.assertTrue((self.prepare() / "sdk-1/sdk.h").is_file())
+
+    def test_a_killed_copy_is_removed_even_when_a_copy_is_reused(self) -> None:
+        path = self.prepare()
+        left = self.base / snap.ROOT_NAME / ".build-99"
+        (left / "sdk-1").mkdir(parents=True)
+        self.assertEqual(self.prepare(), path)
+        self.assertFalse(left.exists())
+
     def test_two_boots_at_once_share_one_copy(self) -> None:
         self.sleep.side_effect = lambda _seconds: None
         found: list = []

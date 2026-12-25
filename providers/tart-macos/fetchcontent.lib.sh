@@ -4,7 +4,7 @@
 # must never copy from it.
 _TARTCI_FETCHCONTENT_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../scripts" && pwd)"
 
-# tartci_fetchcontent_snapshot SOURCE_ROOT
+# tartci_fetchcontent_snapshot SOURCE_ROOT   (which must exist)
 # Sets FETCHCONTENT_MOUNT_ROOT to the directory to mount. Returns 75 when the
 # sources kept changing and 1 when no snapshot could be made; there is then
 # nothing safe to mount and the caller must not boot.
@@ -12,7 +12,6 @@ _TARTCI_FETCHCONTENT_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../scripts
 tartci_fetchcontent_snapshot(){
   local rc=0
   FETCHCONTENT_MOUNT_ROOT=""
-  mkdir -p "$1" || return 1
   FETCHCONTENT_MOUNT_ROOT="$(python3 "$_TARTCI_FETCHCONTENT_SCRIPTS/bounded_command.py" \
     --timeout "${TARTCI_FETCHCONTENT_SNAPSHOT_TIMEOUT_SECS:-180}" \
     --operation fetchcontent_snapshot -- \

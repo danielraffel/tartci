@@ -311,7 +311,7 @@ tartci_vm_dhcp_record(){ :; }
 tartci_vm_ssh_wait(){ return 0; }
 note(){ echo "note $*" >>"$calls"; }
 event(){ echo "event $*" >>"$calls"; }
-heartbeat(){ :; }
+heartbeat(){ echo "$1" >>"$calls.phase"; }
 CHROME_MOUNT_ARG=""
 verify_cft_mount(){ return 0; }
 """
@@ -351,6 +351,7 @@ class BootArgvTests(unittest.TestCase):
         live = self.base / "fetchcontent"
         (live / "dep-1").mkdir(parents=True)
         (live / "dep-1" / "a.h").write_text("a")
+        (live / ".dep-1.complete").write_text("ref=1\n")
         rc, argv, out = self.boot("self-hosted,macOS,ARM64,pulp-build-vm")
         self.assertEqual(rc, 0, out)
         mount, = [a for a in argv if a.startswith("--dir=fetchcontent:")]
@@ -369,6 +370,8 @@ class BootArgvTests(unittest.TestCase):
         self.assertIn("event fetchcontent_snapshot_failed phase=pre_clone rc=1", calls)
         self.assertNotIn("discard", calls)
         self.assertNotIn("release", calls)
+        self.assertEqual(Path(str(self.calls) + ".phase").read_text().split(),
+                         ["fetchcontent-snapshot-failed"])
 
     def test_a_pr_head_boot_mounts_both_read_write_caches(self) -> None:
         rc, argv, out = self.boot("self-hosted,macOS,ARM64,pulp-build-vm,pulp-build-pr-head")
