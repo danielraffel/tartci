@@ -316,7 +316,10 @@ IDLE_TIMEOUT="${TARTCI_RUNNER_IDLE_TIMEOUT_SECS:-900}"
 # Jobs", not when it is launched: GitHub's listener needs 40-68 s to get there
 # (m1 p50 60 s) and a clock that included that start-up killed 8-13% of boots
 # before they could be offered a job. A listener that never reaches listening
-# is killed at this cap instead.
+# is killed at this cap instead. One that has printed "Connected to GitHub" by
+# then gets twice the cap: it reached GitHub and waits for its session, so a
+# short GitHub or network stall passes, while a new VM costs minutes and a job
+# its place (m5studio, 2026-12-25, a merge-queue proof).
 LISTENER_STARTUP_CAP="${TARTCI_RUNNER_STARTUP_CAP_SECS:-180}"
 case "$LISTENER_STARTUP_CAP" in ''|*[!0-9]*|0) LISTENER_STARTUP_CAP=180 ;; esac
 # A listener whose guest stops writing TARTCI_GUEST_HEARTBEAT lines for this
@@ -2842,6 +2845,7 @@ run_runner_until_done_unlayered(){
   [ "$ASSIGNMENT_V2_IDLE_RETARGET_SECS" -le 0 ] \
     || retarget_next=$((start + ASSIGNMENT_V2_IDLE_RETARGET_SECS))
   local guest_beat_seen=0 guest_silent listening_at=0 idle_gate idle_busy=0
+  local startup_cap startup_connected
   while :; do
   while kill -0 "$ssh_pid" 2>/dev/null; do
     now="$(date +%s)"
@@ -2899,9 +2903,16 @@ run_runner_until_done_unlayered(){
       tartci_job_claim_release
       heartbeat job-running
     fi
+    startup_cap="${LISTENER_STARTUP_CAP:-180}"
+    startup_connected=0
+    if [ "$assigned" = 0 ] && [ "$listening_at" = 0 ] && [ "$idle_elapsed" -ge "$startup_cap" ] \
+       && grep -q 'Connected to GitHub' "$runner_log" 2>/dev/null; then
+      startup_connected=1
+      startup_cap=$((startup_cap * 2))
+    fi
     if [ "$assigned" = 0 ] && [ "$listening_at" = 0 ] \
-       && [ "$idle_elapsed" -ge "${LISTENER_STARTUP_CAP:-180}" ]; then
-      event listener_startup_timeout "elapsed=${idle_elapsed}s cap=${LISTENER_STARTUP_CAP:-180}s never_listening=1 rerun_eligible=false"
+       && [ "$idle_elapsed" -ge "$startup_cap" ]; then
+      event listener_startup_timeout "elapsed=${idle_elapsed}s cap=${startup_cap}s never_listening=1 connected=${startup_connected} rerun_eligible=false"
       ! declare -F tartci_runner_breaker_startup_timeout >/dev/null || tartci_runner_breaker_startup_timeout
       kill "$ssh_pid" 2>/dev/null || true
       wait "$ssh_pid" 2>/dev/null || true
