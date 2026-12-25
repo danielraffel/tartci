@@ -36,6 +36,7 @@ import datetime as dt
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -365,7 +366,8 @@ def alert(sdir: Path, pool_file: Path, host: str, now: float | None = None,
                                   {"since": current["since"], "minutes": current["minutes"],
                                    "target": current.get("target")}, now),
         render=lambda: (
-            f"[tartci] {host} left OFF by a failed self-update since {current['since']}",
+            f"[tartci] {host} left {'DRAINING' if current['pool_state'] == 'draining' else 'OFF'} "
+            f"by a failed self-update since {current['since']}",
             f"{current['detail']}\n\nReason: the self-update could not restore pool service. "
             "Remedy: inspect the named failure, then run `tartci pool status` and "
             "`tartci pool on` after the underlying issue is repaired.\n\nThe host's launchd watchdog and self-update agent "
@@ -391,6 +393,76 @@ def alert(sdir: Path, pool_file: Path, host: str, now: float | None = None,
         out["lead_relay"] = {"sent": False, "skipped": type(exc).__name__}
     out.pop("closed", None)
     return {"loud": current["loud"], **out}
+
+
+# A `pool on` that failed after it had begun to load lanes leaves the pool off,
+# or draining when a lane was mid-job. A self-update that ran it is covered by
+# status() above; one run by a person or a script was reported nowhere, and a
+# draining pool reads like a drain somebody asked for.
+FAILED_ON = "pool-on-failed.json"
+
+
+def record_failed_on(sdir: Path, pool_file: Path, now: float | None = None,
+                     since: str = "") -> None:
+    """Note that `pool on` just failed. The pool-state mtime ties the note to
+    the state it left: any later transition, by anyone, ends the episode.
+    `since` is the episode this `pool on` tried to end, read before it wrote
+    the pool state: retries must not keep the host from ever being reported."""
+    now = time.time() if now is None else now
+    _write_json(sdir / FAILED_ON, {
+        "since": since if _ts(since) is not None else _iso(now),
+        "pool_state": read_pool_state(pool_file), "pool_mtime": pool_file.stat().st_mtime})
+
+
+def failed_on(sdir: Path, pool_file: Path) -> dict | None:
+    """The failed `pool on` this host's pool state still comes from, or None."""
+    record = _read_json(sdir / FAILED_ON)
+    if record is None or _ts(record.get("since")) is None:
+        return None
+    try:
+        changed = pool_file.stat().st_mtime
+    except OSError:
+        return None
+    state = read_pool_state(pool_file)
+    if state == "on" or changed != record.get("pool_mtime"):
+        return None
+    return {"since": str(record["since"]), "pool_state": state}
+
+
+def failed_on_alert(sdir: Path, pool_file: Path, host: str, now: float | None = None,
+                    issue: Callable[[str, str], tuple[int, str]] | None = None,
+                    close: Callable[[str], tuple[int, str]] | None = None) -> str | None:
+    """Once per episode, an event and an issue for a host that a failed `pool on`
+    left out of service for LOUD_AFTER_SECONDS. Returns the watchdog's WARN
+    line while that lasts. It never changes the pool. A host a self-update left
+    out, or one updating now, belongs to status() and the update.
+    """
+    now = time.time() if now is None else now
+    record = failed_on(sdir, pool_file)
+    elsewhere = bool(status(sdir, pool_file, now)["unexpected"])
+    seconds = max(0.0, now - (_ts(record["since"]) or now)) if record else 0.0
+    # A running update keeps this quiet but resolves nothing: the host is still
+    # out, and an update that changes the pool ends the episode by itself.
+    active = record is not None and not elsewhere and not _active_update(sdir) \
+        and seconds >= LOUD_AFTER_SECONDS
+    since = record["since"] if record else None
+    detail = "" if record is None else (
+        f"`tartci pool on` failed on {host} and left the pool {record['pool_state']} for "
+        f"{int(seconds // 60)} min (since {since}); the host takes no new jobs")
+    episode_alert(
+        sdir / "pool-on-failed-alert.json", active=active,
+        resolved=record is None or elsewhere, since=since,
+        raise_event=lambda: event(sdir, "pool_on_failed_left_out", detail,
+                                  {"since": since, "minutes": int(seconds // 60)}, now),
+        render=lambda: (
+            f"[tartci] {host} out of service since a failed pool on at {since}",
+            f"{detail}.\n\nNothing turns it on by itself. On the host, `tartci pool status` "
+            "shows the pool and `tartci pool on` names the runner that does not load. If the "
+            "pool is draining, `tartci pool undrain` puts back the lanes that stayed loaded. "
+            "The issue closes itself when the pool changes state again."),
+        issue=issue, close=close,
+        issues_enabled=os.environ.get("TARTCI_HOST_OFF_ISSUE", "1") != "0")
+    return detail if active else None
 
 
 def _update_checkout() -> str | None:
@@ -439,3 +511,12 @@ def _close_issue(number: str) -> tuple[int, str]:
         return 1, "refused: issue writes from a scratch TARTCI_HOME (a test run) never reach GitHub"
     return _ghapp(["api", "-X", "PATCH", f"repos/{ISSUE_REPO}/issues/{number}",
                    "-f", "state=closed", "--jq", ".state"], _update_checkout())
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["failed-on-since"]:
+        print((failed_on(state_dir(), pool_state_file()) or {}).get("since", ""))
+    elif sys.argv[1:2] == ["record-failed-on"] and len(sys.argv) <= 3:
+        record_failed_on(state_dir(), pool_state_file(), since="".join(sys.argv[2:]))
+    else:
+        sys.exit("usage: host_off.py failed-on-since | record-failed-on [SINCE]")

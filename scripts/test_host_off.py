@@ -193,6 +193,89 @@ class AlertTests(Fixture):
         self.assertEqual(out["issue"], "7")
 
 
+class FailedPoolOnTests(Fixture):
+    """A `pool on` run outside a self-update failed and left the host out."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.opened: list[tuple[str, str]] = []
+        self.closed: list[str] = []
+
+    def write_pool(self, state: str, at: float) -> None:
+        self.pool.write_text(state + "\n")
+        os.utime(self.pool, (at, at))
+
+    def look(self, minutes: float) -> str | None:
+        def issue(title: str, body: str) -> tuple[int, str]:
+            self.opened.append((title, body))
+            return 0, "77"
+
+        def close(number: str) -> tuple[int, str]:
+            self.closed.append(number)
+            return 0, "closed"
+        return host_off.failed_on_alert(self.sdir, self.pool, "m3", LEFT_AT + minutes * 60,
+                                        issue=issue, close=close)
+
+    def test_a_host_left_draining_or_off_gets_one_issue_that_closes(self) -> None:
+        for state in ("draining", "off"):
+            with self.subTest(state):
+                self.opened.clear(), self.closed.clear()
+                self.write_pool(state, LEFT_AT)
+                host_off.record_failed_on(self.sdir, self.pool, LEFT_AT)
+                self.assertIsNone(self.look(14))
+                self.assertEqual([], self.opened)
+                self.assertIn(f"left the pool {state} for 16 min", self.look(16) or "")
+                self.assertIn(state, self.look(30) or "")
+                self.assertEqual(1, len(self.opened))
+                self.write_pool("on", LEFT_AT + 1900)
+                self.assertIsNone(self.look(40))
+                self.assertEqual(["77"], self.closed)
+
+    def test_a_drain_somebody_asked_for_raises_nothing(self) -> None:
+        self.write_pool("draining", LEFT_AT)
+        self.assertIsNone(self.look(600))
+        # Also when it follows a failed `pool on`.
+        host_off.record_failed_on(self.sdir, self.pool, LEFT_AT)
+        self.write_pool("draining", LEFT_AT + 60)
+        self.assertIsNone(self.look(600))
+        self.assertEqual([], self.opened)
+
+    def test_a_second_failure_keeps_the_first_time(self) -> None:
+        self.write_pool("draining", LEFT_AT)
+        host_off.record_failed_on(self.sdir, self.pool, LEFT_AT)
+        # As `tartci pool on` does it: read, rewrite the pool state, record.
+        since = (host_off.failed_on(self.sdir, self.pool) or {})["since"]
+        self.write_pool("draining", LEFT_AT + 600)
+        host_off.record_failed_on(self.sdir, self.pool, LEFT_AT + 600, since=since)
+        self.assertIn("for 16 min", self.look(16) or "")
+
+    def test_a_host_a_self_update_left_out_is_not_reported_twice(self) -> None:
+        self.left_off("draining")
+        host_off.record_failed_on(self.sdir, self.pool, LEFT_AT)
+        self.assertIsNone(self.look(60))
+        self.assertEqual([], self.opened)
+
+    def test_a_running_self_update_keeps_quiet_and_closes_nothing(self) -> None:
+        self.write_pool("draining", LEFT_AT)
+        host_off.record_failed_on(self.sdir, self.pool, LEFT_AT)
+        self.assertIsNotNone(self.look(60))
+        marker = self.sdir / "active.json"
+        marker.write_text(json.dumps({"pid": os.getpid()}))
+        self.assertIsNone(self.look(65))
+        marker.unlink()
+        self.assertIsNotNone(self.look(70))
+        self.assertEqual((1, []), (len(self.opened), self.closed))
+
+    def test_the_watchdog_pass_warns(self) -> None:
+        now = time.time()
+        self.write_pool("draining", now - 1200)
+        host_off.record_failed_on(self.sdir, self.pool, now - 1200)
+        with mock.patch.object(host_off, "state_dir", return_value=self.sdir), \
+                mock.patch.object(host_off, "pool_state_file", return_value=self.pool), \
+                mock.patch.object(host_off, "_open_issue", return_value=(0, "77")):
+            self.assertIn("WARN host-off: `tartci pool on` failed", wd.host_off_pass(now=now) or "")
+
+
 class SurfaceTests(Fixture):
     def setUp(self) -> None:
         super().setUp()

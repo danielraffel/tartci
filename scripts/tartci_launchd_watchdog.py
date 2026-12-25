@@ -2130,6 +2130,8 @@ def host_off_pass(status_only: bool = False, now: float | None = None) -> str | 
                                        who="launchd-watchdog")
             host_off.alert(sdir, pool_file, host=os.uname().nodename.split(".")[0], now=now)
         current = host_off.status(sdir, pool_file, now)
+        failed_on = None if status_only else host_off.failed_on_alert(
+            sdir, pool_file, host=os.uname().nodename.split(".")[0], now=now)
     except Exception as exc:  # noqa: BLE001 - the heal pass must go on
         return (f"{_iso(utcnow())} launchd-watchdog: WARN host-off check FAILED "
                 f"({type(exc).__name__}: {exc}); recovery of a host left OFF did not run")
@@ -2142,6 +2144,8 @@ def host_off_pass(status_only: bool = False, now: float | None = None) -> str | 
         elif outcome:
             tried = f"; {outcome.get('reason')}"
         return f"{_iso(now)} launchd-watchdog: WARN host-off: {current['detail']}{tried}"
+    if failed_on:
+        return f"{_iso(now)} launchd-watchdog: WARN host-off: {failed_on}"
     return None
 
 

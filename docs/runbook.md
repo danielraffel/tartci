@@ -5076,10 +5076,15 @@ lanes change.
   load or verify, `pool on` closes admission and turns the pool off again. If a
   lane is mid-job then, or its state cannot be read, it leaves the lanes that
   were already loaded alone and the pool `draining` instead, and still exits 7
-  (10 when it could not prove every runner disabled). This happens when a
+  (10 when it could not prove every runner disabled). TartCI's own lanes then
+  take no new work. A persistent `actions.runner.*` service that stays loaded
+  still can, as after `tartci pool drain`; when the lane check itself cannot
+  run, that includes one this very `pool on` started. This happens when a
   self-update gives up waiting for a job and puts the host back. Once the job
   is done, run `tartci pool off` and `tartci pool on`; `tartci pool undrain`
-  admits work again as before.
+  admits work again as before. After 15 minutes in either state the launchd
+  watchdog logs a WARN on every pass and opens one issue; it closes when the
+  pool changes state again. A drain or an off somebody asked for raises nothing.
   **`--plan` is not free:** for `off`/`drain` it takes the same dual-scope
   runner census the real transition takes (two paginated GitHub API calls per
   protected repository). Do not run it in a tight loop; poll no faster than
