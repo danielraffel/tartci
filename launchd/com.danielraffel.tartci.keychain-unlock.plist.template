@@ -40,9 +40,6 @@
     <key>StartInterval</key>
     <integer>900</integer>
 
-    <key>ProcessType</key>
-    <string>Background</string>
-
     <key>EnvironmentVariables</key>
     <dict>
         <key>TARTCI_LAUNCHD</key>
