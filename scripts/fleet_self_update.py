@@ -3159,6 +3159,11 @@ def lane_spawn_alert(cfg: Config, me: str, target: str, failures: list[str], *,
                      f"{stall_suffix}")
             outcome = ("The lanes run, but no supervisor is running the interval guard, so "
                        "nothing will restart a lane or timer that stops.")
+        elif pool_state == "draining":
+            title = f"[tartci] {me} left DRAINING by a self-update{stall_suffix}"
+            outcome = ("`pool on` failed while a lane was mid-job. That job may finish; the host "
+                       "takes no new ones. Run `tartci pool on` on the host, or `tartci pool "
+                       "undrain` to go on with the lanes that stayed loaded.")
         elif pool_state not in ("on", "undrained"):
             title = f"[tartci] {me} left {pool_state.upper()} by a self-update{stall_suffix}"
             outcome = ("Nothing retries `pool on` by itself: with the pool off no supervisor "
@@ -4657,7 +4662,9 @@ def _verified_recovery_pool_on(cfg: Config, sys_: System, receipt: Receipt, *,
     if run._pool_on():
         return Result(0, run.pool_on_text, state="on")
     detail = run.spawn_failure or run.pool_on_text or "pool on failed"
-    return Result(1, run.pool_on_text, detail, run.spawn_state or "off")
+    # A failed `pool on` leaves the pool off, or draining while a lane is mid-job.
+    left = "draining" if run._pool_state_quiet() == "draining" else "off"
+    return Result(1, run.pool_on_text, detail, run.spawn_state or left)
 
 
 def _recovery_lane_spawn_alert(cfg: Config, sys_: System, value: dict,
@@ -4674,8 +4681,8 @@ def _recovery_lane_spawn_alert(cfg: Config, sys_: System, value: dict,
     lane_spawn_alert(cfg, me, target or value.get("target") or "unknown", [detail],
                      rolled_back=False,
                      # The real state: a recovery `pool on` that failed leaves the pool
-                     # off, which is reported as left OFF, never as lanes down after a
-                     # rollback that this path did not perform.
+                     # off, or draining while a job runs, and is reported as that,
+                     # never as lanes down after a rollback this path did not perform.
                      pool_state=result.state or LANES_DOWN,
                      now=sys_.now(), during_stall=bool(stall and stall != "unknown"))
 
@@ -5154,7 +5161,8 @@ def recover_interrupted(cfg: Config, sys_: System, paths: list[Path]) -> None:
             notes.append("host is on" if on.rc == 0
                          else (f"host is on but recovery verification failed: {on.text[:200]}"
                                if on.state in (LANES_DOWN, GUARD_DOWN)
-                               else f"HOST LEFT OFF: pool on failed: {on.text[:200]}"))
+                               else f"HOST LEFT {(on.state or 'off').upper()}: pool on failed: "
+                                    f"{on.text[:200]}"))
         message = (f"interrupted: the self-update process (pid {value.get('pid')}) was killed "
                    f"during {value['steps'][-1]['step'] if value.get('steps') else 'start'}; "
                    f"host runs {str(running)[:12]}; " + "; ".join(notes)
@@ -5169,8 +5177,8 @@ def recover_interrupted(cfg: Config, sys_: System, paths: list[Path]) -> None:
                                                   "error": message, "at": value["finished_at"],
                                                   "receipt": str(path),
                                                   "host_off": left_off and not held,
-                                                  "pool_state": "off" if left_off
-                                                  else (on.state or "on")})
+                                                  "pool_state": (on.state if on else None)
+                                                  or ("off" if left_off else "on")})
         if pending is not None:
             tart_pin.hold(cfg.state_dir, sys_.now(), message)
         print(f"self-update: FAILED (recovered interrupted run): {message}", file=sys.stderr)

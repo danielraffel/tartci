@@ -1700,6 +1700,10 @@ class InstallMacosFleetTests(unittest.TestCase):
         return ((config / "pool-state").read_text().strip(),
                 (config / "native-build-participation").read_text().strip())
 
+    def failed_on_record(self) -> dict:
+        return json.loads(
+            (self.home / ".tartci/state/self-update/pool-on-failed.json").read_text())
+
     def test_pool_on_failure_never_stops_a_lane_that_is_mid_job(self) -> None:
         result, persistent, calls = self.failed_pool_on_with_a_loaded_lane()
         self.assertEqual(7, result.returncode, result.stderr)
@@ -1709,6 +1713,19 @@ class InstallMacosFleetTests(unittest.TestCase):
         # Admission is closed: no lane restarts, and none takes new work.
         self.assertIn(f"disable gui/{self.uid}/{self.FORGE_LANE}", calls)
         self.assertEqual(("draining", "0"), self.pool_records())
+        record = self.failed_on_record()
+        self.assertEqual("draining", record["pool_state"])
+        # A retry that fails again keeps the time the host went out.
+        path = self.home / ".tartci/state/self-update/pool-on-failed.json"
+        path.write_text(json.dumps({**record, "since": "2026-12-01T00:00:00Z"}))
+        retry = subprocess.run(
+            [str(self.bin / "tartci"), "pool", "on"],
+            text=True, capture_output=True, check=False,
+            env={**self.env, "FAKE_FAIL_KICKSTART_LABEL": persistent,
+                 "FAKE_BUSY_LABEL": self.FORGE_LANE},
+        )
+        self.assertEqual(7, retry.returncode, retry.stderr)
+        self.assertEqual("2026-12-01T00:00:00Z", self.failed_on_record()["since"])
         # What this call itself started, and is idle, is stopped again.
         self.assertIn(f"bootout gui/{self.uid}/{persistent}", calls)
         # The way back that the message names works.
@@ -1734,6 +1751,7 @@ class InstallMacosFleetTests(unittest.TestCase):
             self.assertIn(f"bootout gui/{self.uid}/{label}", calls)
         self.assertEqual({}, json.loads(self.launchctl_state.read_text()))
         self.assertEqual(("off", "0"), self.pool_records())
+        self.assertEqual("off", self.failed_on_record()["pool_state"])
 
     def test_pool_on_bootstrap_failure_stays_fail_closed(self) -> None:
         label, _ = self.configure_persistent_runner()

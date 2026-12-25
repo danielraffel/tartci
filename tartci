@@ -1113,6 +1113,11 @@ cmd_pool() {
     "$(tartci_pool_python)" "$HERE/scripts/manual_change_log.py" "pool $sub" "$outcome" "$@" \
       >/dev/null 2>&1 || true
   }
+  # Lets the launchd watchdog report a host that a failed `pool on` left out.
+  tartci_pool_note_failed_on() {
+    "$(tartci_pool_python)" "$HERE/scripts/host_off.py" record-failed-on "$1" >/dev/null 2>&1 \
+      || echo "warning: could not record the failed pool on; no alert will follow" >&2
+  }
   local host; host="$(scutil --get LocalHostName 2>/dev/null || hostname -s 2>/dev/null || echo host)"
   local agents_dir="$HOME/Library/LaunchAgents"
   if [ "$plan" = 1 ]; then
@@ -1310,7 +1315,7 @@ EOF
         fi
         if [ "$load_failed" != 0 ]; then
           rm -f "$loaded_receipt"
-          local rollback_failed=0 kept_rows="" kept_rc=0 lane_row_state
+          local rollback_failed=0 kept_rows="" kept_rc=0 lane_row_state failed_on_since
           # Any failed bootstrap, kickstart, or loaded-spec verification closes
           # admission, attempts to stop every receipted activation agent, and
           # proves the disabled/absent postcondition before claiming rollback.
@@ -1322,6 +1327,7 @@ EOF
           # cannot be read, the lanes loaded before this call stay loaded and
           # the pool is left draining, as `pool drain` leaves it: no lane takes
           # new work, `pool undrain` restores it, `pool off` stops it once idle.
+          failed_on_since="$("$(tartci_pool_python)" "$HERE/scripts/host_off.py" failed-on-since 2>/dev/null || true)"
           tartci_pool_write_participation 0
           tartci_pool_write_state draining
           kept_rows="$(tartci_pool_mid_job "$agents_dir" 2>&1)" || kept_rc=$?
@@ -1360,6 +1366,7 @@ EOF
             fi
           done
           if [ "$kept_rc" != 0 ]; then
+            tartci_pool_note_failed_on "$failed_on_since"
             tartci_pool_lock_release
             pool_change_log "failed: left draining, a lane is mid-job or unknown" "$@"
             {
@@ -1374,6 +1381,7 @@ EOF
             return 7
           fi
           tartci_pool_write_state off
+          tartci_pool_note_failed_on "$failed_on_since"
           tartci_pool_lock_release
           if [ "$rollback_failed" != 0 ]; then
             echo "pool on failed and rollback could not prove every runner disabled and stopped" >&2

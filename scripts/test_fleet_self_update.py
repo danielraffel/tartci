@@ -4246,6 +4246,23 @@ class StallSafeUpdateTests(Base):
         opened = [title for kind, title in self.issues if kind == "open"]
         self.assertTrue(any("interval guard NOT RUNNING" in t for t in opened), self.issues)
 
+    def test_a_failed_recovery_pool_on_that_left_the_pool_draining_says_so(self):
+        # `pool on` failed while a lane was mid-job: the job runs on.
+        su._write_json(self.cfg.state_dir / "last.json",
+                       {"status": "failed", "target": T_OLD, "host_off": True,
+                        "pool_state": "off", "at": su._iso(self.sys.now() - 1800),
+                        "error": "still mid-job"})
+        self.sys.pool_state = "draining"
+        self.sys.refuse_keeps_state = True
+        self.sys.on_rc = 7
+        outcome = su.recover_left_off(self.cfg, self.sys)
+        self.assertFalse(outcome["ok"])
+        self.assertTrue(self.last()["host_off"])
+        self.assertEqual("draining", self.last()["pool_state"])
+        opened = [title for kind, title in self.issues if kind == "open"]
+        self.assertTrue(any("left DRAINING" in title for title in opened), self.issues)
+        self.assertFalse(any("left OFF" in title for title in opened), self.issues)
+
     def test_a_failed_recovery_pool_on_is_reported_as_left_off(self):
         su._recovery_lane_spawn_alert(self.cfg, self.sys, {"target": T_OLD},
                                       su.Result(1, "pool on refused", "pool on refused", "off"),
