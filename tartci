@@ -1233,6 +1233,7 @@ cmd_pool() {
       fi
       local label n=0 launchd_target load_failed=0 activation_enabled disabled_line disabled_output
       local stopped_targets="" still_loaded=""
+      local newly_loaded=" "
       local -a activation_attempted=()
       while IFS= read -r label; do
         [ -n "$label" ] || continue
@@ -1271,6 +1272,7 @@ cmd_pool() {
           if [ "$activation_enabled" = 1 ] \
             && { launchctl print "$launchd_target" >/dev/null 2>&1 \
             || { launchctl bootstrap "gui/$(id -u)" "$agents_dir/$label.plist" >/dev/null 2>&1 \
+              && newly_loaded="$newly_loaded$label " \
               && launchctl print "$launchd_target" >/dev/null 2>&1; }; }; then
             if launchctl kickstart "$launchd_target" >/dev/null 2>&1; then
               echo "  enabled $label"; n=$((n + 1))
@@ -1308,10 +1310,21 @@ EOF
         fi
         if [ "$load_failed" != 0 ]; then
           rm -f "$loaded_receipt"
-          local rollback_failed=0
+          local rollback_failed=0 kept_rows="" kept_rc=0 lane_row_state
           # Any failed bootstrap, kickstart, or loaded-spec verification closes
           # admission, attempts to stop every receipted activation agent, and
           # proves the disabled/absent postcondition before claiming rollback.
+          #
+          # Unless a lane is mid-job: `pool on` also runs on a host that is
+          # still draining (a self-update that gave up waiting puts the host
+          # back with it), and a bootout there kills the job. Admission closes
+          # first, so an idle answer stays true. Then, if any lane is busy or
+          # cannot be read, the lanes loaded before this call stay loaded and
+          # the pool is left draining, as `pool drain` leaves it: no lane takes
+          # new work, `pool undrain` restores it, `pool off` stops it once idle.
+          tartci_pool_write_participation 0
+          tartci_pool_write_state draining
+          kept_rows="$(tartci_pool_mid_job "$agents_dir" 2>&1)" || kept_rc=$?
           for label in ${activation_attempted[@]+"${activation_attempted[@]}"}; do
             launchd_target="$(tartci_pool_launchd_target "$label")"
             launchctl disable "$launchd_target" >/dev/null 2>&1 \
@@ -1331,6 +1344,12 @@ EOF
             else
               rollback_failed=1
             fi
+            if [ "$kept_rc" != 0 ]; then
+              lane_row_state="$(printf '%s\n' "$kept_rows" \
+                | awk -F '\t' -v label="$label" '$1 == label { print $2; exit }')"
+              case "$newly_loaded" in *" $label "*) ;; *) continue ;; esac
+              case "$lane_row_state" in idle|absent) ;; *) continue ;; esac
+            fi
             launchctl bootout "$launchd_target" >/dev/null 2>&1 || true
             # bootout returns before the lane's TERM cleanup ends; judge
             # absence only after launchd lets go (tartci_pool_wait_unloaded).
@@ -1340,7 +1359,20 @@ EOF
                 || rollback_failed=1
             fi
           done
-          tartci_pool_write_participation 0
+          if [ "$kept_rc" != 0 ]; then
+            tartci_pool_lock_release
+            pool_change_log "failed: left draining, a lane is mid-job or unknown" "$@"
+            {
+              echo "pool on failed: a runner did not load or verify. The pool is left draining, not off, because a lane is mid-job or could not be read:"
+              printf '%s\n' "$kept_rows" | awk -F '\t' '$2 == "busy" || $2 == "unknown" { printf "  %s: %s (%s)\n", $1, $2, $3; next } NF < 2 && NF > 0 { print "  " $0 }'
+              echo "Running jobs may finish. Then run \`tartci pool off\` and \`tartci pool on\`, or \`tartci pool undrain\` to admit work again as before."
+            } >&2
+            if [ "$rollback_failed" != 0 ]; then
+              echo "pool on failed and rollback could not prove every runner disabled" >&2
+              return 10
+            fi
+            return 7
+          fi
           tartci_pool_write_state off
           tartci_pool_lock_release
           if [ "$rollback_failed" != 0 ]; then

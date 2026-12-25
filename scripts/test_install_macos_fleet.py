@@ -170,14 +170,15 @@ class InstallMacosFleetTests(unittest.TestCase):
                 raise SystemExit(64)
             if label not in state:
                 print(f'Bad request. Could not find service "{{target}}" in domain for user gui: {self.uid}', file=sys.stderr)
-                raise SystemExit(1)
+                raise SystemExit(113)  # as launchd answers
             path = Path(state[label])
             value = plistlib.loads(path.read_bytes())
             print("gui/{self.uid}/" + label + " = {{")
             print(f"\\tpath = {{path}}")
             print("\\ttype = LaunchAgent")
             print("\\tstate = running")
-            print("\\tpid = 4242\\n")
+            busy = os.environ.get("FAKE_BUSY_LABEL") == label
+            print(f"\\tpid = {{5151 if busy else 4242}}\\n")
             print(f"\\tprogram = {{value['ProgramArguments'][0]}}")
             print("\\targuments = {{")
             arguments = list(value["ProgramArguments"])
@@ -1657,6 +1658,82 @@ class InstallMacosFleetTests(unittest.TestCase):
             "0\n",
             (self.home / ".config/tartci/native-build-participation").read_text(),
         )
+
+    FORGE_LANE = "com.danielraffel.tartci.tart-runner-macos-fleet.m1.forge-gate"
+
+    def failed_pool_on_with_a_loaded_lane(
+        self, *, busy: bool = True, ps_rc: int = 0,
+    ) -> tuple[subprocess.CompletedProcess, str, str]:
+        """`pool on` on a draining host: the forge lane is loaded, the persistent
+        runner is not and fails its kickstart."""
+        persistent, _ = self.configure_persistent_runner()
+        installed = self.run_installer("--apply")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        subprocess.run(
+            [str(self.fakebin / "launchctl"), "bootstrap", f"gui/{self.uid}",
+             str(self.agents / f"{self.FORGE_LANE}.plist")],
+            text=True, capture_output=True, check=True, env=self.env,
+        )
+        ps = self.fakebin / "ps"
+        ps.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            case "$*" in *command*) ;; *) exec /bin/ps "$@" ;; esac
+            echo "  PID  PPID COMMAND"
+            echo " 4242     1 /bin/bash tartci serve macos --loop"
+            echo " 5151     1 /bin/bash tartci serve macos --loop"
+            echo " 5152  5151 /opt/homebrew/bin/tart run --no-graphics forge-1"
+            exit {ps_rc}
+        """))
+        ps.chmod(0o755)
+        (self.home / ".config/tartci/pool-state").write_text("draining\n")
+        self.calls.write_text("")
+        result = subprocess.run(
+            [str(self.bin / "tartci"), "pool", "on"],
+            text=True, capture_output=True, check=False,
+            env={**self.env, "FAKE_FAIL_KICKSTART_LABEL": persistent,
+                 **({"FAKE_BUSY_LABEL": self.FORGE_LANE} if busy else {})},
+        )
+        return result, persistent, self.calls.read_text()
+
+    def pool_records(self) -> tuple[str, str]:
+        config = self.home / ".config/tartci"
+        return ((config / "pool-state").read_text().strip(),
+                (config / "native-build-participation").read_text().strip())
+
+    def test_pool_on_failure_never_stops_a_lane_that_is_mid_job(self) -> None:
+        result, persistent, calls = self.failed_pool_on_with_a_loaded_lane()
+        self.assertEqual(7, result.returncode, result.stderr)
+        self.assertNotIn(f"bootout gui/{self.uid}/{self.FORGE_LANE}", calls)
+        self.assertIn(self.FORGE_LANE, json.loads(self.launchctl_state.read_text()))
+        self.assertIn(f"{self.FORGE_LANE}: busy", result.stderr)
+        # Admission is closed: no lane restarts, and none takes new work.
+        self.assertIn(f"disable gui/{self.uid}/{self.FORGE_LANE}", calls)
+        self.assertEqual(("draining", "0"), self.pool_records())
+        # What this call itself started, and is idle, is stopped again.
+        self.assertIn(f"bootout gui/{self.uid}/{persistent}", calls)
+        # The way back that the message names works.
+        undrain = subprocess.run(
+            [str(self.bin / "tartci"), "pool", "undrain"],
+            text=True, capture_output=True, check=False, env=self.env,
+        )
+        self.assertEqual(0, undrain.returncode, undrain.stderr)
+        self.assertEqual(("on", "1"), self.pool_records())
+
+    def test_pool_on_failure_stops_no_lane_whose_state_is_unknown(self) -> None:
+        result, persistent, calls = self.failed_pool_on_with_a_loaded_lane(ps_rc=1)
+        self.assertEqual(7, result.returncode, result.stderr)
+        self.assertNotIn("bootout", calls)
+        self.assertIn(f"{self.FORGE_LANE}: unknown", result.stderr)
+        self.assertIn(f"disable gui/{self.uid}/{persistent}", calls)
+        self.assertEqual(("draining", "0"), self.pool_records())
+
+    def test_pool_on_failure_still_turns_an_idle_host_off(self) -> None:
+        result, persistent, calls = self.failed_pool_on_with_a_loaded_lane(busy=False)
+        self.assertEqual(7, result.returncode, result.stderr)
+        for label in (self.FORGE_LANE, persistent):
+            self.assertIn(f"bootout gui/{self.uid}/{label}", calls)
+        self.assertEqual({}, json.loads(self.launchctl_state.read_text()))
+        self.assertEqual(("off", "0"), self.pool_records())
 
     def test_pool_on_bootstrap_failure_stays_fail_closed(self) -> None:
         label, _ = self.configure_persistent_runner()
