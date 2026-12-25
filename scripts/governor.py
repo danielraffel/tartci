@@ -153,7 +153,7 @@ def explain_payload() -> dict[str, Any]:
     with leases.locked_store(store_dir):
         records = leases.load_records(store_dir)
         active, _, _ = leases.reclaim(records, int(args.stale_secs))
-        reserve, reserve_source = leases.prompt_reserve(store_dir, cfg)
+        reserve, reserve_source = leases.prompt_reserve(store_dir, cfg, active)
     current = leases.usage(active, cfg)
     profile = host_profile.build_profile()
 

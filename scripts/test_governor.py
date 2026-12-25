@@ -470,18 +470,18 @@ class PromptReserve(StoreTestCase):
                "serves_gate": 1, "reserved_gate_cores": 8, "gate_priority": 100,
                "rank_vm_waiters": 1, "waiter_fresh_secs": 90}
         self.store.mkdir(parents=True)
-        self.assertEqual(leases.prompt_reserve(self.store, cfg), (0, "demand_idle"))
+        self.assertEqual(leases.prompt_reserve(self.store, cfg, []), (0, "demand_idle"))
         waiter = {"id": "gate-waiter", "priority": 110, "priority_class": "gate",
                   "lease_size_cores": 5}
         with mock.patch.object(leases, "load_waiters", return_value=([waiter], [])), \
              mock.patch.object(leases, "live_waiters", return_value=([waiter], [])):
-            self.assertEqual(leases.prompt_reserve(self.store, cfg), (5, "gate_waiters"))
+            self.assertEqual(leases.prompt_reserve(self.store, cfg, []), (5, "gate_waiters"))
         leases.write_gate_hint(self.store, 3)
-        self.assertEqual(leases.prompt_reserve(self.store, cfg), (0, "demand_idle"))
+        self.assertEqual(leases.prompt_reserve(self.store, cfg, []), (0, "demand_idle"))
         cfg["serves_gate"] = 0
         cfg["gate_prompt_reserve_cores"] = 6
         cfg["gate_prompt_reserve_auto"] = 0
-        self.assertEqual(leases.prompt_reserve(self.store, cfg), (6, "configured"))
+        self.assertEqual(leases.prompt_reserve(self.store, cfg, []), (6, "configured"))
 
     def test_gate_admission_records_the_hint(self) -> None:
         self.gate("g1", 5)

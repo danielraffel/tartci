@@ -11,7 +11,9 @@ for exactly one 6-core gate VM, with several VM lanes each acquiring after a
 from __future__ import annotations
 
 import testing_support  # noqa: E402
+from contextlib import redirect_stdout
 import datetime as dt
+import io
 import json
 import os
 import subprocess
@@ -58,11 +60,14 @@ class WaiterTestCase(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def cli_args(self, *args: str) -> list[str]:
+        return [*args, "--store-dir", str(self.store),
+                "--capacity", str(CAPACITY), "--reserved-gate-cores", str(RESERVED),
+                "--capacity-mem-mb", "0", "--agent-floor-cores", "0", "--json"]
+
     def cli(self, *args: str) -> tuple[int, dict]:
         proc = subprocess.run(
-            [sys.executable, str(SCRIPT), *args, "--store-dir", str(self.store),
-             "--capacity", str(CAPACITY), "--reserved-gate-cores", str(RESERVED),
-             "--capacity-mem-mb", "0", "--agent-floor-cores", "0", "--json"],
+            [sys.executable, str(SCRIPT), *self.cli_args(*args)],
             text=True, capture_output=True, check=False, env=self.env,
         )
         try:
@@ -97,6 +102,85 @@ class WaiterTestCase(unittest.TestCase):
     def waiter_rows(self) -> list[dict]:
         path = self.store / "waiters.json"
         return json.loads(path.read_text()) if path.exists() else []
+
+
+class MacOSGuestCapTests(WaiterTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.env["TARTCI_RANK_VM_WAITERS"] = "1"
+        self.cap_file = self.disk.parent / "cap"
+        self.env["TARTCI_MACOS_CAP_FILE"] = str(self.cap_file)
+        self.env["TARTCI_GOVERNOR_FILE"] = str(self.disk.parent / "absent-governor.toml")
+
+    def cli(self, *args: str) -> tuple[int, dict]:
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(output), \
+             mock.patch.object(leases, "pid_start", return_value="fake-start"), \
+             mock.patch.object(leases, "running_tart_vms", return_value=set()):
+            rc = leases.main(self.cli_args(*args))
+        return rc, json.loads(output.getvalue())
+
+    def test_builds_backfill_at_guest_cap_and_drain_when_a_slot_opens(self) -> None:
+        self.cap_file.write_text("2\n", encoding="utf-8")
+        self.assertEqual(self.vm("guest-a", "gate", cores=6)[0], 0)
+        self.assertEqual(self.vm("guest-b", "gate", cores=2)[0], 0)
+        self.assertEqual(self.wait("merge-waiter", "60")[0], 0)
+        self.assertEqual(self.wait("release-waiter", "60")[0], 0)
+
+        rc, status = self.cli("status")
+        self.assertEqual(rc, 0, status)
+        self.assertEqual(status["macos_guests"]["reason"], "slot_full")
+        self.assertEqual(status["capacity"]["available_cores"], 6)
+        rc, body = self.agent_build("backfill", cores=3)
+        self.assertEqual(rc, 0, body)
+
+        self.assertEqual(self.cli("release", "--id", "guest-b")[0], 0)
+        rc, body = self.agent_build("replacement", cores=1)
+        self.assertEqual((rc, body.get("reason")), (75, "deferred_to_waiter"), body)
+        self.assertEqual(self.cli("release", "--id", "backfill")[0], 0)
+        rc, body = self.vm("merge-vm", "60", waiter="merge-waiter")
+        self.assertEqual(rc, 0, body)
+
+
+    def test_eligible_gate_guest_can_drain_interactive_builds(self) -> None:
+        self.cap_file.write_text("2\n", encoding="utf-8")
+        self.assertEqual(self.vm("guest", "gate", cores=6)[0], 0)
+        self.assertEqual(self.agent_build("backfill", cores=3)[0], 0)
+        self.assertEqual(self.wait("gate-waiter", "gate")[0], 0)
+
+        rc, body = self.cli("acquire", "--id", "interactive", "--cores", "1",
+                            "--class", "interactive", "--priority", "build")
+        self.assertEqual((rc, body.get("reason")), (75, "deferred_to_waiter"), body)
+        self.assertEqual(self.cli("release", "--id", "backfill")[0], 0)
+        self.assertEqual(self.vm("gate-vm", "gate", waiter="gate-waiter")[0], 0)
+
+    def test_prompt_reserve_counts_only_waiters_that_can_take_a_slot(self) -> None:
+        self.cap_file.write_text("1\n", encoding="utf-8")
+        self.assertEqual(self.vm("guest", "gate", cores=4)[0], 0)
+        self.assertEqual(self.wait("macos-waiter", "gate")[0], 0)
+        self.assertEqual(self.wait("linux-waiter", "gate", cores=2, kind="tart-linux-vm")[0], 0)
+
+        options = ("--dynamic-lending", "on", "--gate-prompt-reserve-cores", "0")
+        rc, status = self.cli("status", *options)
+        self.assertEqual(rc, 0, status)
+        self.assertEqual(status["macos_guests"]["reason"], "slot_full")
+        self.assertEqual(status["capacity"]["gate_prompt_reserve_cores"], 2)
+
+        self.assertEqual(self.cli("release", "--id", "guest")[0], 0)
+        rc, status = self.cli("status", *options)
+        self.assertEqual(rc, 0, status)
+        self.assertEqual(status["capacity"]["gate_prompt_reserve_cores"], 8)
+
+
+    def test_parked_guest_preserves_its_waiter_reserve_at_cap(self) -> None:
+        self.cap_file.write_text("1\n", encoding="utf-8")
+        self.assertEqual(self.vm("parked-guest", "gate", memory_only=True)[0], 0)
+        self.assertEqual(self.wait("warm-handoff", "gate")[0], 0)
+
+        rc, status = self.cli("status", "--gate-prompt-reserve-cores", "0")
+        self.assertEqual(rc, 0, status)
+        self.assertEqual(status["macos_guests"]["reason"], "slot_full")
+        self.assertEqual(status["capacity"]["gate_prompt_reserve_cores"], 6)
 
 
 class RaceTests(WaiterTestCase):
