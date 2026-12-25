@@ -366,8 +366,8 @@ def alert(sdir: Path, pool_file: Path, host: str, now: float | None = None,
                                   {"since": current["since"], "minutes": current["minutes"],
                                    "target": current.get("target")}, now),
         render=lambda: (
-            f"[tartci] {host} left {current['pool_state'].upper()} by a failed self-update "
-            f"since {current['since']}",
+            f"[tartci] {host} left {'DRAINING' if current['pool_state'] == 'draining' else 'OFF'} "
+            f"by a failed self-update since {current['since']}",
             f"{current['detail']}\n\nReason: the self-update could not restore pool service. "
             "Remedy: inspect the named failure, then run `tartci pool status` and "
             "`tartci pool on` after the underlying issue is repaired.\n\nThe host's launchd watchdog and self-update agent "
