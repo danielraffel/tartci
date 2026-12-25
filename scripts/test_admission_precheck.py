@@ -108,6 +108,8 @@ class RunOneHarness:
         self.heartbeats = tmp / "heartbeats.log"
         self.state = tmp / "state"
         self.state.mkdir()
+        self.reservation = tmp / "guest-reservation"
+        self.reservation.touch()
 
     def _exe(self, name: str, body: str) -> Path:
         path = self.bin / name
@@ -144,6 +146,7 @@ class RunOneHarness:
         )
         body = function_body(source, "run_one")
         boot = function_body(source, "boot_vm_to_ssh")
+        release_slot = function_body(source, "tartci_release_unused_macos_slot")
         harness = self.tmp / "harness.sh"
         harness.write_text(
             "#!/bin/bash\n"
@@ -220,7 +223,7 @@ class RunOneHarness:
             "ASSIGNMENT_MODE='off'\n"
             "CURRENT_VM=''\n"
             "CURRENT_IP=''\n"
-            "CURRENT_RESV=''\n"
+            f"CURRENT_RESV={str(self.reservation)!r}\n"
             "CURRENT_RPID=''\n"
             "CURRENT_LABELS=''\n"
             "CURRENT_RUNNER_API_ROOT=''\n"
@@ -229,6 +232,7 @@ class RunOneHarness:
             "WARM_VM=''\n"
             "BOOT_LEASE_DENIED=0\n"
             f"boot_vm_to_ssh(){{\n{boot}}}\n"
+            f"tartci_release_unused_macos_slot(){{\n{release_slot}}}\n"
             f"run_one(){{\n{body}}}\n"
             f"run_one 1 {LABELS!r} 0\n"
             "exit $?\n",
@@ -313,6 +317,14 @@ class PrecheckSkipsTheCloneTests(unittest.TestCase):
             self.assertIn("admission_precheck_deferred", names)
             self.assertNotIn("clone_start", names)
             self.assertIn("admission-precheck-deferred", harness.heartbeats.read_text())
+
+    def test_refusal_releases_the_guest_slot_before_returning(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            harness = RunOneHarness(Path(raw))
+            harness.stub_shipyard(make_envelope("defer", "stale_compatible_runs"), 3)
+            result = harness.run()
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertFalse(harness.reservation.exists())
 
     def test_admit_reaches_the_clone(self) -> None:
         """The control. Without it, a probe that refused everything would pass
@@ -437,6 +449,7 @@ class RefusalReportsItsReasonTests(unittest.TestCase):
                 "heartbeat(){ :; }\n"
                 f"event(){{ printf '%s\\t%s\\n' \"$1\" \"${{2:-}}\" >>{str(events)!r}; }}\n"
                 "discard_current_vm(){ :; }\n"
+                "tartci_release_unused_macos_slot(){ :; }\n"
                 "tartci_release_vm_lease(){ :; }\n"
                 f"REPO={REPO!r}\n"
                 "i=1\n"

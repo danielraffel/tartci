@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import provider_admission_clean as admission
@@ -765,6 +766,38 @@ class ContentionWaitTests(unittest.TestCase):
             # 2 s budget at 1 s polls: the first ask plus at most three more.
             self.assertGreaterEqual(self.calls(root), 2)
             self.assertLessEqual(self.calls(root), 4)
+
+    def test_total_budget_includes_calls_and_contention_sleep(self) -> None:
+        args = admission.build_parser().parse_args([
+            "--repo", "example/project", "--labels", "self-hosted,macos",
+            "--time-budget-secs", "60",
+        ])
+        elapsed = 0.0
+        timeouts = []
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def ask(command, *, timeout, operation):
+            timeouts.append(timeout)
+            if len(timeouts) == 1:
+                advance(35)
+                response = envelope("defer", "observation_in_progress")
+                response.update(repo="example/project", labels=["macos", "self-hosted"])
+                return subprocess.CompletedProcess(command, 3, json.dumps(response), "")
+            advance(timeout)
+            result = subprocess.CompletedProcess(command, 124, "", "")
+            result.timed_out = True
+            return result
+
+        with mock.patch.object(admission, "run_bounded", side_effect=ask), \
+             mock.patch.object(admission, "bounded_timeout", return_value=300), \
+             mock.patch.object(admission, "contention_wait", return_value=(90, 5)):
+            with self.assertRaisesRegex(RuntimeError, "admission check timed out"):
+                admission.run(args, sleep=advance, clock=lambda: elapsed)
+        self.assertEqual(timeouts, [60, 20])
+        self.assertEqual(elapsed, 60)
 
     def test_contention_ending_in_error_stays_closed(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
