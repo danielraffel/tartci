@@ -115,6 +115,8 @@ source "$TARTCI_ROOT/providers/common/pool.lib.sh"
 source "$TARTCI_ROOT/providers/tart-macos/lifecycle.lib.sh"
 # shellcheck source=providers/tart-macos/lane-cache-root.lib.sh
 source "$TARTCI_ROOT/providers/tart-macos/lane-cache-root.lib.sh"
+# shellcheck source=providers/tart-macos/fetchcontent.lib.sh
+source "$TARTCI_ROOT/providers/tart-macos/fetchcontent.lib.sh"
 export TART_HOME="${TART_HOME:-$HOME/VMs}"
 # GitHub CLI used for every API call (queue polling, JIT mint, runner reclaim,
 # job/run polling, cancel). Default `gh` (the personal/host auth) keeps generic
@@ -3086,6 +3088,15 @@ boot_vm_to_ssh(){
       return 75 ;;
   esac
   audio_option="$(tartci_tart_run_options)" || return 1
+  # Before the lease, the clone and the runner's registration, so a refusal
+  # costs a retry and not a machine.
+  local snapshot_rc=0
+  tartci_fetchcontent_snapshot "$FETCHCONTENT_SOURCE_ROOT" || snapshot_rc=$?
+  if [ "$snapshot_rc" -ne 0 ]; then
+    note "[$i] no stable FetchContent snapshot (rc=$snapshot_rc) — deferring new macOS VM clone"
+    event fetchcontent_snapshot_failed "phase=pre_clone rc=$snapshot_rc"
+    return 75
+  fi
   if ! lease_cores="$(tartci_vm_lease_cores tart-macos)"; then
     note "[$i] VM size unavailable (gate-reserve rule could not be computed) — not booting"
     return 1
@@ -3188,7 +3199,7 @@ boot_vm_to_ssh(){
   elif [ "$CURRENT_SHARED_CACHE" = 1 ]; then
     tart_dirs+=(--dir="ccache:$CACHE_ROOT/ccache")
   fi
-  tart_dirs+=(--dir="fetchcontent:$FETCHCONTENT_SOURCE_ROOT:ro")
+  tart_dirs+=(--dir="fetchcontent:$FETCHCONTENT_MOUNT_ROOT:ro")
   # Under write isolation configure-checks is read-only too: a writable share
   # beside the read-only ccache store could be used to hard-link a shared
   # entry and write through it. The guest seeds a local copy instead.

@@ -189,6 +189,7 @@ class BootHelperUsesTheBoundedWaitTests(unittest.TestCase):
             "tartci_pool_lock_absent(){ return 0; }\n"
             "tartci_pool_read_state(){ echo draining; }\n"
             "running_macos_vms(){ echo 0; }\n"
+            "tartci_fetchcontent_snapshot(){ return 0; }\n"
             "tartci_tart_run_options(){ printf '%s\\n' --no-audio; }\n"
             "tartci_vm_lease_cores(){ echo 2; }\n"
             "tartci_vm_lease_mem_mb(){ echo 4096; }\n"

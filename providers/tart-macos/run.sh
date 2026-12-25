@@ -8,6 +8,8 @@ set -euo pipefail
 _TARTCI_MACOS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=../common/tart-run.lib.sh
 . "$_TARTCI_MACOS_ROOT/providers/common/tart-run.lib.sh"
+# shellcheck source=fetchcontent.lib.sh
+. "$_TARTCI_MACOS_ROOT/providers/tart-macos/fetchcontent.lib.sh"
 export TART_HOME="${TART_HOME:-$HOME/VMs}"
 SSH_KEY_PRIV="${TARTCI_VM_SSH_KEY:-${PULP_VM_SSH_KEY:-$HOME/.ssh/id_ed25519}}"
 VM_USER="${TARTCI_VM_USER:-${PULP_VM_USER:-admin}}"
@@ -64,7 +66,9 @@ esac; done
 SRC="$(cd "$SRC" && pwd)"
 VM="${VM:-macos-job-$$}"
 FETCHCONTENT_SOURCE_ROOT="${PULP_SHARED_FETCHCONTENT_SOURCE_DIR:-$HOME/Library/Caches/Pulp/fetchcontent-src}"
-mkdir -p "$CACHE_ROOT/ccache" "$FETCHCONTENT_SOURCE_ROOT"
+mkdir -p "$CACHE_ROOT/ccache"
+tartci_fetchcontent_snapshot "$FETCHCONTENT_SOURCE_ROOT" \
+  || die "no stable copy of the FetchContent sources ($FETCHCONTENT_SOURCE_ROOT); try again"
 
 cleanup(){
   if [ "$KEEP" = 1 ]; then note "--keep: leaving $VM (delete with: tart delete $VM)"; return; fi
@@ -88,7 +92,7 @@ boot_log="$(mktemp -t "tart-macos-run-$VM")"
 tart run --no-graphics ${audio_option:+"$audio_option"} \
   --dir="src:$SRC:ro" \
   --dir="ccache:$CACHE_ROOT/ccache" \
-  --dir="fetchcontent:$FETCHCONTENT_SOURCE_ROOT:ro" \
+  --dir="fetchcontent:$FETCHCONTENT_MOUNT_ROOT:ro" \
   "$VM" >"$boot_log" 2>&1 & RPID=$!
 
 IP=""

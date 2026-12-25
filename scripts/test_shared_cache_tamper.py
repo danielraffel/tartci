@@ -329,12 +329,14 @@ class BootArgvTests(unittest.TestCase):
         body = function_body(RUNNER.read_text(encoding="utf-8"), "boot_vm_to_ssh")
         script = (BOOT_STUBS + 'source "$1"; shift\n'
                   'source "$1"; shift\n'
+                  'source "$1"; shift\n'
                   'CACHE_ROOT="$1" HOST_CACHE_ROOT="" FETCHCONTENT_SOURCE_ROOT="$2"\n'
                   + body + '\nboot_vm_to_ssh 1 vm-1 "$3" gate log; rc=$?; wait\n'
                   'echo "rc=$rc shared=$CURRENT_SHARED_CACHE"\n')
         result = subprocess.run(
             ["/bin/bash", "-c", script, "_", str(self.calls), str(LIB),
-             str(ROOT / "providers/common/tart-run.lib.sh"), str(self.root),
+             str(ROOT / "providers/common/tart-run.lib.sh"),
+             str(ROOT / "providers/tart-macos/fetchcontent.lib.sh"), str(self.root),
              str(self.base / "fetchcontent"), labels],
             text=True, capture_output=True, check=False,
             env={"PATH": "/usr/bin:/bin", "TMPDIR": str(self.base), **env})
@@ -344,6 +346,29 @@ class BootArgvTests(unittest.TestCase):
 
     def dirs(self, argv: list[str]) -> list[str]:
         return [a.split("=", 1)[1].split(":", 1)[0] for a in argv if a.startswith("--dir=")]
+
+    def test_the_guest_gets_a_copy_of_the_sources_never_the_live_cache(self) -> None:
+        live = self.base / "fetchcontent"
+        (live / "dep-1").mkdir(parents=True)
+        (live / "dep-1" / "a.h").write_text("a")
+        rc, argv, out = self.boot("self-hosted,macOS,ARM64,pulp-build-vm")
+        self.assertEqual(rc, 0, out)
+        mount, = [a for a in argv if a.startswith("--dir=fetchcontent:")]
+        path, mode = mount.split(":", 1)[1].rsplit(":", 1)
+        self.assertEqual(mode, "ro")
+        self.assertNotEqual(path, str(live))
+        self.assertEqual((Path(path) / "dep-1" / "a.h").read_text(), "a")
+
+    def test_no_stable_sources_defers_before_a_lease_or_a_clone(self) -> None:
+        # A plain file where the snapshots belong: none can be made.
+        (self.base / "tartci-fetchcontent-snapshots").write_text("")
+        _rc, argv, out = self.boot("self-hosted,macOS,ARM64,pulp-build-vm")
+        self.assertIn("rc=75", out)
+        self.assertEqual(argv, [])
+        calls = self.calls.read_text()
+        self.assertIn("event fetchcontent_snapshot_failed phase=pre_clone rc=1", calls)
+        self.assertNotIn("discard", calls)
+        self.assertNotIn("release", calls)
 
     def test_a_pr_head_boot_mounts_both_read_write_caches(self) -> None:
         rc, argv, out = self.boot("self-hosted,macOS,ARM64,pulp-build-vm,pulp-build-pr-head")

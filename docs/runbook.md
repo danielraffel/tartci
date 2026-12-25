@@ -890,8 +890,18 @@ both commands.
 **Cache split (applies to every OS):**
 - **Immutable + expensive → baked into the golden** (Skia/Dawn static libs).
   CoW-shared, ~free per clone.
-- **Mutable + growing → host-mounted virtio-fs** (ccache, FetchContent). Match
-  guest/host uid so the shared cache is writable both ways.
+- **Mutable + growing → host-mounted virtio-fs** (ccache). Match guest/host uid
+  so the shared cache is writable both ways.
+- **FetchContent sources → a read-only snapshot.** Pulp's `setup.sh --deps-only`
+  replaces git indexes and submodule configs in the live cache on every run,
+  and a guest copying it then failed with `FetchContent seed changed during
+  three hydration attempts`. Before each boot `scripts/fetchcontent_snapshot.py`
+  copies the cache (copy-on-write on APFS) to `tartci-fetchcontent-snapshots`
+  beside it and the VM mounts that copy. A copy is reused until a source file or
+  a checked-out commit changes. If sources keep changing, the boot is
+  deferred before a lease or VM exists (event `fetchcontent_snapshot_failed`,
+  `rc=75`; `rc=1` means the copy could not be made, and the lane log says why).
+  Copies unused for three days are removed at the next new copy.
 
 ### What the JIT runner declares to each job
 
@@ -6196,7 +6206,7 @@ allowlist, read-only where possible, no `..`, no symlinks). Reviewed against
 | `ccache` (legacy) | mounted only for a shared-cache boot; release-tier boots mount nothing | lane roots: physical path must equal the named path (`tartci_lane_cache_root_refusal`) | no, by design (the guest writes it); replaced by the read-only layer under write isolation |
 | ccache layer | attached only when the layer boots | layer code | yes |
 | `configure-checks` | as `ccache` | as `ccache`, plus `tartci_shared_cache_tamper_refusal` checks its contents | yes under write isolation, otherwise no |
-| `fetchcontent` | always mounted | operator-set root | yes |
+| `fetchcontent` | always mounted, as a snapshot in `tartci-fetchcontent-snapshots` beside the operator-set root, never the live cache | operator-set root; a linked snapshot directory is refused | yes |
 | `pip-wheelhouse` | mounted only when it holds a wheel | **`.`/`..` and a linked directory refused** (`pip_wheelhouse_ready`) | yes |
 | `artifact-cache` | mounted only when it holds a mirror or blob | **`.`/`..` and a linked directory refused** (`artifact_cache_ready`) | yes |
 | `google-chrome`, chrome-for-testing | mounted only for a verified install | digest-verified install | yes |
