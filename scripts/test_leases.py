@@ -351,9 +351,8 @@ class AgentFloorTests(LeaseCliTestCase):
                 body = json.loads(granted.stdout)
                 self.assertEqual((body["floor"], body["floor_clamp"], body["qos"]), (True, clamp, "utility"))
                 self.run_cli("release", "--id", f"floor-{n}", "--capacity", "26")
-        share = json.loads(self.run_cli("acquire", "--id", "small", "--cores", "1", "--capacity", "26",
-                                        "--reserved-gate-cores", "0", "--priority", "build",
-                                        "--pid", str(self.pid), "--kind", "test").stdout)
+        share = json.loads(self.acquire("small", 1, capacity=26, reserved=0,
+                                        priority="build", pid=self.pid).stdout)
         self.assertEqual((share["floor"], share["floor_clamp"]), (False, None))
 
     def test_floor_does_not_take_gate_capacity(self) -> None:
