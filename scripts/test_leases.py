@@ -340,6 +340,22 @@ class AgentFloorTests(LeaseCliTestCase):
         self.assertEqual(body["qos"], "utility")
         self.assertEqual(body["lease"]["qos"], "utility")
 
+    def test_the_host_can_turn_the_clamp_of_floor_leases_off(self) -> None:
+        # leased-build reads floor_clamp; "qos" must not change with it, because Pulp's
+        # governed-build.sh takes an unknown qos for background, which is slower still.
+        self.fill_non_gate()
+        for n, (knob, clamp) in enumerate(((None, True), ("true", True), ("false", False), ("maybe", True))):
+            env = {} if knob is None else {"TARTCI_GOV_AGENT_FLOOR_CLAMP": knob}
+            with self.subTest(knob), mock.patch.dict(self.cli_env, env):
+                granted = self.floor_acquire(f"floor-{n}", 12, qos="utility")
+                body = json.loads(granted.stdout)
+                self.assertEqual((body["floor"], body["floor_clamp"], body["qos"]), (True, clamp, "utility"))
+                self.run_cli("release", "--id", f"floor-{n}", "--capacity", "26")
+        share = json.loads(self.run_cli("acquire", "--id", "small", "--cores", "1", "--capacity", "26",
+                                        "--reserved-gate-cores", "0", "--priority", "build",
+                                        "--pid", str(self.pid), "--kind", "test").stdout)
+        self.assertEqual((share["floor"], share["floor_clamp"]), (False, None))
+
     def test_floor_does_not_take_gate_capacity(self) -> None:
         self.fill_non_gate()
         self.assertEqual(self.floor_acquire("agent-2", 12).returncode, 0)

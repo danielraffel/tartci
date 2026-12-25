@@ -873,6 +873,7 @@ def capacity_config(args: argparse.Namespace) -> dict[str, int]:
         "agent_floor_cores": floor_cores,
         "agent_floor_pool_cores": floor_pool,
         "agent_floor_qos": floor_qos,
+        "agent_floor_clamp": int(bool(profile.get("agent_floor_clamp", True))),
         "reserved_gate_cores": reserved,
         "gate_priority": gate_priority,
         "total_mem_mb": total_mem,
@@ -2590,6 +2591,8 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "floor": floored,
             "check": check_mem is not None,
             "qos": cfg["agent_floor_qos"] if floored else None,
+            # Read by leased-build alone; other callers go by "qos", which stays as it is.
+            "floor_clamp": bool(cfg["agent_floor_clamp"]) if floored else None,
             "partial": lease_size < requested_full,
             "requested_cores": requested_full,
             "qos_actions": [action["summary"] for action in qos_actions],

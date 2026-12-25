@@ -4252,7 +4252,8 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   (headroom), `gate_guarantee_cores` (static gate reserve S),
   `gate_prompt_reserve_cores` (P), `interactive_share_cores`,
   `background_share_cores`, `interactive_min_cores`, `interactive_wait_secs`,
-  `agent_floor_cores`, `agent_floor_pool_cores`, `dynamic_lending`,
+  `agent_floor_cores`, `agent_floor_pool_cores`, `agent_floor_clamp`,
+  `dynamic_lending`,
   `fleet_hosts`.
 - **Build classes** — `leases acquire --class interactive|background`.
   *Interactive* (someone is waiting: `pulp build`, a release build) runs at
@@ -4264,6 +4265,14 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   role QoS and the agent floor. A lease without `--class` follows the exact
   pre-class rule. `host-profile` exports `TARTCI_GOVERNOR_SCHEMA=1` so a caller
   can tell the store accepts `--class`.
+- **Floor clamp** (`agent_floor_clamp`, default true). `leased-build` runs a
+  floor or check lease at utility QoS and nice 10, so it yields to gate VMs.
+  That also throttles its disk reads: on m5studio a self-test of about 5 s took
+  14 to 149 s in 12 of 27 clamped runs. `tartci governor set
+  agent_floor_clamp=false` runs such leases at nice 19 without the QoS, from the
+  next lease on; `agent_floor_clamp=true` puts it back. Watch the gate VMs' job times
+  while it is off. Callers that apply the lease's `qos` themselves, such as
+  Pulp's `governed-build.sh`, are not affected.
 - **Check class** — `leases acquire --class check` is for git and Python checks
   (fast gates, provenance verify, observatory reconcile), which used to queue
   behind compiles for 1 to 2.5 h on a busy m5studio. Whatever `--cores` asks,

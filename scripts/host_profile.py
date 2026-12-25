@@ -271,6 +271,7 @@ GOVERNOR_KEYS: dict[str, str] = {
     "interactive_wait_secs": "int",
     "agent_floor_cores": "int",
     "agent_floor_pool_cores": "int",
+    "agent_floor_clamp": "bool",
     "dynamic_lending": "bool",
     "fleet_hosts": "str",
 }
@@ -286,6 +287,7 @@ GOVERNOR_HELP: dict[str, str] = {
     "interactive_wait_secs": "how long an interactive build waits for that before going leaseless",
     "agent_floor_cores": "background-QoS floor lease for a denied background build (0 = off)",
     "agent_floor_pool_cores": "host-wide cap on concurrent floor-lease cores",
+    "agent_floor_clamp": "leased-build runs a floor lease at utility QoS (true) or only at nice 19 (false)",
     "dynamic_lending": "lend idle gate-reserved cores to interactive builds (preemptible)",
     "fleet_hosts": "comma-separated SSH aliases tartci governor fleet reads",
 }
@@ -1079,6 +1081,7 @@ def build_profile(
         "agent_floor_cores": agent_floor,
         "agent_floor_pool_cores": agent_floor_pool,
         "agent_floor_qos": agent_floor_qos_setting(fleet_profile),
+        "agent_floor_clamp": governor.get("agent_floor_clamp", True),
         "agent_floor_source": floor_source,
         "external_root": external_root_setting(fleet_profile),
         "external_only_mode": external_only_mode_setting(fleet_profile),

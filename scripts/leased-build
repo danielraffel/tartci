@@ -8,7 +8,8 @@
 # CMAKE_BUILD_PARALLEL_LEVEL and CTEST_PARALLEL_LEVEL set to the granted share,
 # so pass no -j/--parallel of your own. When the build share is full a
 # background build takes the host's agent floor, which runs at utility QoS so it
-# yields to gate VMs. The lease is heartbeated, bound to this process and
+# yields to gate VMs, or only at nice 19 where governor.toml has
+# agent_floor_clamp = false. The lease is heartbeated, bound to this process and
 # released on exit, including on error or interrupt. Commands that take their
 # own lease (pulp build, governed-build.sh) and nested calls run as is.
 #
@@ -68,7 +69,8 @@ granted="$(printf '%s' "$out" | python3 -c 'import json,sys
 try: d=json.load(sys.stdin)
 except Exception: sys.exit(1)
 l=d.get("lease") or {}
-print(l.get("lease_size_cores") or "", "floor" if d.get("floor") else "share") if d.get("ok") else sys.exit(1)' 2>/dev/null || true)"
+mode="share" if not d.get("floor") else "floor-nice" if d.get("floor_clamp") is False else "floor"
+print(l.get("lease_size_cores") or "", mode) if d.get("ok") else sys.exit(1)' 2>/dev/null || true)"
 mode="${granted#* }"; granted="${granted%% *}"
 if ! [[ "$granted" =~ ^[0-9]+$ ]] || [ "$granted" -lt 1 ]; then
   quiet_message="$(printf '%s' "$out" | python3 -c 'import json,sys
@@ -104,6 +106,9 @@ export CMAKE_BUILD_PARALLEL_LEVEL="$granted" CTEST_PARALLEL_LEVEL="$granted"
 if [ "$mode" = floor ]; then
   # A floor grant is lent on condition of utility QoS so it yields to gate VMs.
   taskpolicy -c utility nice -n 10 "$@" || rc=$?
+elif [ "$mode" = floor-nice ]; then
+  # Utility QoS also throttles disk reads: a 5 s self-test took up to 149 s (m5studio, 2026-12-25).
+  nice -n 19 "$@" || rc=$?
 else
   nice -n 10 "$@" || rc=$?
 fi
