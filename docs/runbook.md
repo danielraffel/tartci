@@ -5316,7 +5316,9 @@ JIT runner in each guest never printed `Connected to GitHub`. Every VM ended
 at the 180 s listener startup cap (`listener_startup_timeout
 never_listening=1`, `rc=124`): 58 VMs in 24 hours, no job served. Each boot
 also published a job claim that healthy peers counted as covering a queued
-job.
+job. A runner that did print `Connected to GitHub` but is not listening at the
+cap gets twice the cap (360 s) before its VM is thrown away; its event says
+`connected=1` and never counts for the breaker.
 
 Each host keeps one breaker (`scripts/runner_breaker.py`,
 `~/.tartci/state/runner-breaker/breaker.json`), on by default:

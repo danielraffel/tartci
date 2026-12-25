@@ -47,10 +47,31 @@ class ListenerIdleClockTests(unittest.TestCase):
         events = listener.event_text()
         self.assertIn("rc=124", result.stdout, result.stderr)
         self.assertIn("listener_startup_timeout", events)
-        self.assertIn("never_listening=1", events)
+        self.assertIn("cap=12s never_listening=1 connected=0", events)
         self.assertNotIn("idle_timeout", events)
         self.assertGreaterEqual(elapsed, 12)
         self.assertLess(elapsed, 30)
+
+    def test_a_connected_listener_that_is_slow_to_listen_outlives_the_startup_cap(self) -> None:
+        # VM 757 on m5studio, 2026-12-25: connected, then stopped at the cap
+        # while GitHub requests from the host stalled.
+        listener = Listener(self, "echo 'Connected to GitHub'\nsleep 16\n"
+                                  "echo 'Listening for Jobs'\nsleep 1\n"
+                                  "echo 'Running job: build'\nsleep 8\nexit 0\n")
+        result, _ = listener.run(stale=600, idle=4, cap=10)
+        events = listener.event_text()
+        self.assertIn("rc=0", result.stdout, result.stderr)
+        self.assertIn("job_assigned", events)
+        self.assertNotIn("listener_startup_timeout", events)
+
+    def test_a_connected_listener_that_never_listens_is_killed_at_twice_the_cap(self) -> None:
+        listener = Listener(self, "echo 'Connected to GitHub'\nexec sleep 300\n")
+        result, elapsed = listener.run(stale=600, idle=4, cap=10)
+        events = listener.event_text()
+        self.assertIn("rc=124", result.stdout, result.stderr)
+        self.assertIn("cap=20s never_listening=1 connected=1", events)
+        self.assertGreaterEqual(elapsed, 20)
+        self.assertLess(elapsed, 45)
 
 
 if __name__ == "__main__":
