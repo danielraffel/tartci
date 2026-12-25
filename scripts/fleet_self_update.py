@@ -4817,6 +4817,30 @@ def checked_in_profile(cfg: Config) -> Path:
     raise Refused(f"no checked-in profile named {name!r} at the target commit")
 
 
+def installed_as_recorded(cfg: Config) -> dict | None:
+    """The installed profile, unvalidated, when it is the very file the install recorded.
+
+    A profile was valid when it was installed, but a later TartCI may refuse
+    it: m5studio's was refused from 2026-12-20, so that host could not take the
+    very update that replaces it. The install receipt's digest tells that case
+    from a file that was edited or damaged since. Only for comparing lanes:
+    nothing is rendered, installed or served from it.
+    """
+    try:
+        receipt = json.loads((cfg.home / ".config/tartci/macos-fleet-install.json").read_text())
+        body = cfg.installed_profile.read_bytes()
+        if hashlib.sha256(body).hexdigest() != receipt.get("config_sha256"):
+            return None
+        data = tomllib.loads(body.decode())
+    except (OSError, ValueError, AttributeError):
+        return None
+    lanes = data.get("lane")
+    if not isinstance(lanes, list) or not lanes or not all(
+            isinstance(lane, dict) and isinstance(lane.get("id"), str) for lane in lanes):
+        return None
+    return data
+
+
 def undeclared_lane_removal_refusal(cfg: Config, target_profile: Path) -> str | None:
     """Why the target profile may not replace the installed one, or None.
 
@@ -4825,7 +4849,9 @@ def undeclared_lane_removal_refusal(cfg: Config, target_profile: Path) -> str | 
     rolls the update back after the host was drained. A profile either side
     cannot parse is not judged here; validation reports it. The installed
     profile is the baseline of the comparison, so one that cannot be read or
-    validated is refused: proceeding would skip the check.
+    validated is refused: proceeding would skip the check. The exception is a
+    file unchanged since its install (installed_as_recorded), whose lanes are
+    compared as written. The same goes for the last host of a release label.
     """
     if tomllib is None:
         return None
@@ -4835,9 +4861,13 @@ def undeclared_lane_removal_refusal(cfg: Config, target_profile: Path) -> str | 
     try:
         installed = macos_fleet_lanes.load(cfg.installed_profile)
     except Exception as exc:  # noqa: BLE001 - any load failure leaves nothing to compare against
-        return (f"cannot compare lanes: the installed profile {cfg.installed_profile} "
-                f"failed to load ({type(exc).__name__}: {exc}). Refused before drain, "
-                "nothing stopped")
+        installed = installed_as_recorded(cfg)
+        if installed is None:
+            return (f"cannot compare lanes: the installed profile {cfg.installed_profile} "
+                    f"failed to load ({type(exc).__name__}: {exc}). Refused before drain, "
+                    "nothing stopped")
+        print(f"self-update: the installed profile no longer validates ({exc}); it is "
+              "unchanged since its install, so its lanes are compared as written")
     try:
         target = macos_fleet_lanes.load(target_profile)
     except Exception as exc:  # noqa: BLE001 - an unreadable target is validation's to report
@@ -4845,6 +4875,20 @@ def undeclared_lane_removal_refusal(cfg: Config, target_profile: Path) -> str | 
         return None
     dropped = macos_fleet_lanes.undeclared_lane_removals(installed, target)
     if not dropped:
+        others = []
+        for path in sorted(target_profile.parent.glob(macos_fleet_lanes.FLEET_PROFILE_GLOB)):
+            if path == target_profile:
+                continue
+            try:
+                others.append(macos_fleet_lanes.load(path))
+            except Exception as exc:  # noqa: BLE001 - counts as serving nothing
+                print(f"self-update: {path.name} not counted as serving: {exc}")
+        lost = macos_fleet_lanes.undeclared_release_label_losses(installed, target, others)
+        if lost:
+            return (f"the target profile drops release label(s) {', '.join(lost)}, which no "
+                    "other host serves; a release would wait forever. Give another host or a "
+                    "host-native runner the label, or add it to `removed_release_labels` in "
+                    "the [host] table if that is intended. Refused before drain, nothing stopped")
         return None
     return (f"the target profile drops installed lane(s) {', '.join(dropped)} without declaring "
             "them; add them to `removed_lanes` in its [host] table if that is intended, "
