@@ -439,9 +439,12 @@ def failed_on_alert(sdir: Path, pool_file: Path, host: str, now: float | None = 
     """
     now = time.time() if now is None else now
     record = failed_on(sdir, pool_file)
-    elsewhere = bool(status(sdir, pool_file, now)["unexpected"]) or _active_update(sdir)
+    elsewhere = bool(status(sdir, pool_file, now)["unexpected"])
     seconds = max(0.0, now - (_ts(record["since"]) or now)) if record else 0.0
-    active = record is not None and not elsewhere and seconds >= LOUD_AFTER_SECONDS
+    # A running update keeps this quiet but resolves nothing: the host is still
+    # out, and an update that changes the pool ends the episode by itself.
+    active = record is not None and not elsewhere and not _active_update(sdir) \
+        and seconds >= LOUD_AFTER_SECONDS
     since = record["since"] if record else None
     detail = "" if record is None else (
         f"`tartci pool on` failed on {host} and left the pool {record['pool_state']} for "

@@ -255,6 +255,17 @@ class FailedPoolOnTests(Fixture):
         self.assertIsNone(self.look(60))
         self.assertEqual([], self.opened)
 
+    def test_a_running_self_update_keeps_quiet_and_closes_nothing(self) -> None:
+        self.write_pool("draining", LEFT_AT)
+        host_off.record_failed_on(self.sdir, self.pool, LEFT_AT)
+        self.assertIsNotNone(self.look(60))
+        marker = self.sdir / "active.json"
+        marker.write_text(json.dumps({"pid": os.getpid()}))
+        self.assertIsNone(self.look(65))
+        marker.unlink()
+        self.assertIsNotNone(self.look(70))
+        self.assertEqual((1, []), (len(self.opened), self.closed))
+
     def test_the_watchdog_pass_warns(self) -> None:
         now = time.time()
         self.write_pool("draining", now - 1200)
