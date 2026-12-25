@@ -5072,6 +5072,14 @@ lanes change.
   (6) and the loaded-generation verification cannot run without acting, so they
   run only on the real `pool on`, and a `0` from `on --plan` does not promise
   that `on` succeeds.
+- **A failed `pool on` does not stop a running job.** When a runner does not
+  load or verify, `pool on` closes admission and turns the pool off again. If a
+  lane is mid-job then, or its state cannot be read, it leaves the lanes that
+  were already loaded alone and the pool `draining` instead, and still exits 7
+  (10 when it could not prove every runner disabled). This happens when a
+  self-update gives up waiting for a job and puts the host back. Once the job
+  is done, run `tartci pool off` and `tartci pool on`; `tartci pool undrain`
+  admits work again as before.
   **`--plan` is not free:** for `off`/`drain` it takes the same dual-scope
   runner census the real transition takes (two paginated GitHub API calls per
   protected repository). Do not run it in a tight loop; poll no faster than
