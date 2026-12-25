@@ -128,6 +128,8 @@ IDLE_PHASES = frozenset({
     # The host's runner-unreachable breaker is open (runner-breaker.lib.sh).
     "runner-unreachable",
     "inventory-unavailable",
+    # Before the lease: no stable copy of the FetchContent sources to mount.
+    "fetchcontent-snapshot-failed",
     # A parked warm VM: booted, holding no job and no cores. Stopping the lane
     # discards it and loses nothing (see parked_warm_vm below).
     "warm-parked",

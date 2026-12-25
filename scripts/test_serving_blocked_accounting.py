@@ -166,7 +166,11 @@ class ServeLessStreakTests(unittest.TestCase):
         self.assertEqual(value["last_phase"], "admission-error")
 
     def test_admission_deferrals_are_not_labeled_as_failures(self) -> None:
-        for phase in ("admission-precheck-deferred", "admission-deferred"):
+        for phase, cause in (
+            ("admission-precheck-deferred", "admission deferred"),
+            ("admission-deferred", "admission deferred"),
+            ("fetchcontent-snapshot-failed", "no stable FetchContent copy"),
+        ):
             value = self.accounting.run(["unserved"], phase=phase)
             self.assertEqual(value["streak"], 1)
             self.assertEqual(value["last_phase"], phase)
@@ -186,7 +190,7 @@ class ServeLessStreakTests(unittest.TestCase):
             ) % (phase, block)
             result = subprocess.run(["/bin/bash", "-c", script], capture_output=True,
                                     text=True, check=True)
-            self.assertEqual(result.stdout.strip().splitlines()[-1], "admission deferred")
+            self.assertEqual(result.stdout.strip().splitlines()[-1], cause)
 
     def test_a_verification_wait_on_a_disk_refused_probe_counts_as_disk(self) -> None:
         # m1 2026-11-08: the idle slot backed off on a DHCP verification whose
