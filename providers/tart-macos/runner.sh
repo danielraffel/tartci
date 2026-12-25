@@ -239,6 +239,9 @@ YIELD_LABELS="${TARTCI_YIELD_TO_LABELS:-}"
 # yields to while the class it selected is a merge group (a label ending in
 # -merge-group). Empty = the same YIELD_LABELS for every class (unchanged).
 YIELD_LABELS_MERGE_GROUP="${TARTCI_YIELD_TO_LABELS_MERGE_GROUP:-}"
+# last_slot_yield release_labels: the same for a selected release class (a label
+# ending in -release). Empty = YIELD_LABELS.
+YIELD_LABELS_RELEASE="${TARTCI_YIELD_TO_LABELS_RELEASE:-}"
 # Another repository's priority work (last_slot_yield); empty = this lane's own.
 YIELD_REPO="${TARTCI_YIELD_TO_REPO:-}"
 # last_slot_yield: yield only when this boot would take the host's LAST macOS
@@ -1613,14 +1616,15 @@ select_work_with_capacity_fallback(){
 refresh_after_serve(){
   if [ "${1:-0}" = 1 ] && [ -n "${2:-}" ]; then
     case ",${2:-}," in *-merge-group,*) printf '%s\n' 1; return 0 ;; esac
-    # Not after the lane's first class: that class is what the refresh looks
-    # for, and nothing is created when one of its jobs ends.
+    # Not after a journey (a class label ending in -sterile-consumer): that is
+    # what the refresh looks for, and nothing is created when one ends. The rule
+    # is the class, not its place in the lane: a release tag's proof may be the
+    # first class, and it queues a journey like every other proof.
     # Tier loop only, as the profile validator requires; a hand-set env on a
     # single-label or event-class-v2 lane stays off.
     if [ "${TARTCI_REFRESH_AFTER_EVERY_SERVE:-0}" = 1 ] && [ -n "${TIER_LABELS_CONFIG:-}" ] \
-       && [ "${ASSIGNMENT_MODE:-legacy}" != event-class-v2 ] \
-       && [ "${2##*,}" != "$(printf '%s\n' "$TIER_LABELS_CONFIG" | sed -n '1p')" ]; then
-      printf '%s\n' 1; return 0
+       && [ "${ASSIGNMENT_MODE:-legacy}" != event-class-v2 ]; then
+      case "${2##*,}" in *-sterile-consumer) ;; *) printf '%s\n' 1; return 0 ;; esac
     fi
   fi
   printf '%s\n' 0
@@ -1759,6 +1763,10 @@ last_slot_occupancy(){
 # stalled behind them (m5s, 2026-12-16T04:06Z). The scan's slot-demand detail
 # for the selected class records each job's event; merge_group demand there
 # selects the merge-group list too.
+#
+# A lane that set release_labels yields, while its selected class is a release
+# (a label ending in -release), only to the jobs those labels serve: a Vellum
+# release tag leaves the last slot to a Pulp merge group, not to a Pulp PR head.
 selection_has_merge_group_demand(){
   local detail
   detail="$(fair_share_detail_file "${selected_tier:-0}" 2>/dev/null)" || return 1
@@ -1768,6 +1776,11 @@ selection_has_merge_group_demand(){
 }
 
 yield_labels_for_selection(){
+  if [ -n "$YIELD_LABELS_RELEASE" ]; then
+    case ",${selected_labels:-$LABELS}," in
+      *-release,*) printf '%s\n' "$YIELD_LABELS_RELEASE"; return 0 ;;
+    esac
+  fi
   if [ -n "$YIELD_LABELS_MERGE_GROUP" ]; then
     case ",${selected_labels:-$LABELS}," in
       *-merge-group,*) printf '%s\n' "$YIELD_LABELS_MERGE_GROUP"; return 0 ;;
@@ -1796,9 +1809,13 @@ priority_demand(){
   # required gate. (`local x=$(...)` masks the substitution's exit code, so vars
   # are declared first and assigned separately so `||` actually fires.)
   yield_labels="$(yield_labels_for_selection)"
-  # The narrower set keeps its own scan state, so neither label set's cached
-  # count answers for the other.
-  [ "$yield_labels" = "$YIELD_LABELS" ] || scan_suffix="-merge-group"
+  # Each narrower set keeps its own scan state, so no label set's cached count
+  # answers for another.
+  case "$yield_labels" in
+    "$YIELD_LABELS") ;;
+    "$YIELD_LABELS_RELEASE") scan_suffix="-release" ;;
+    *) scan_suffix="-merge-group" ;;
+  esac
   run_scan_capture python3 "$TARTCI_ROOT/scripts/queue_scan.py" \
     --repo "${YIELD_REPO:-$REPO}" \
     --workflow "$YIELD_WORKFLOW" \

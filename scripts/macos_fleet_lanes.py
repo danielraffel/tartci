@@ -1470,7 +1470,8 @@ def load(path: Path) -> dict:
             if (not isinstance(second_yield, dict)
                     or not {"repo", "workflow", "labels"} <= set(second_yield)
                     or not set(second_yield) <= {"repo", "workflow", "labels",
-                                                 "merge_group_labels"}
+                                                 "merge_group_labels",
+                                                 "release_labels"}
                     or not isinstance(second_yield["repo"], str)
                     or not REPO.fullmatch(second_yield["repo"])
                     or not isinstance(second_yield["workflow"], str)
@@ -1503,6 +1504,24 @@ def load(path: Path) -> dict:
                      "unique labels, a subset of its labels including "
                      f"{sorted(REQUIRED_BASE_LABELS)}, on a lane with a "
                      "*-merge-group tier")
+            # release_labels: the same while its selected class is a release
+            # tag. It may name a label that `labels` lacks: m5's list leaves out
+            # Pulp merge groups, which a release must still yield to. It may
+            # never name the PR-head class, the one thing it exists to leave out.
+            release_labels = second_yield.get("release_labels")
+            if release_labels is not None and (
+                    not isinstance(release_labels, list)
+                    or not all(isinstance(v, str) and LABEL.fullmatch(v)
+                               for v in release_labels)
+                    or len(release_labels) != len(set(release_labels))
+                    or not REQUIRED_BASE_LABELS.issubset(release_labels)
+                    or any(v.endswith("-pr-head") for v in release_labels)
+                    or not any(str(t.get("label", "")).endswith("-release")
+                               for t in lane.get("tier") or []
+                               if isinstance(t, dict))):
+                fail(f"lane {lane_id}: last_slot_yield release_labels must be "
+                     f"unique labels including {sorted(REQUIRED_BASE_LABELS)} and "
+                     "no *-pr-head label, on a lane with a *-release tier")
             if lane.get("supervisors", 1) != 2 or yield_workflow is not None:
                 fail(f"lane {lane_id}: last_slot_yield needs supervisors = 2 and "
                      "no yield_to_workflow")
@@ -4159,6 +4178,9 @@ def lane_plist(
         if second_yield.get("merge_group_labels"):
             env["TARTCI_YIELD_TO_LABELS_MERGE_GROUP"] = ",".join(
                 second_yield["merge_group_labels"])
+        if second_yield.get("release_labels"):
+            env["TARTCI_YIELD_TO_LABELS_RELEASE"] = ",".join(
+                second_yield["release_labels"])
     if lane.get("yield_max_wait_seconds"):
         env["TARTCI_YIELD_MAX_WAIT_SECONDS"] = str(lane["yield_max_wait_seconds"])
     if lane.get("claim_rank"):

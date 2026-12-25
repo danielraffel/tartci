@@ -750,7 +750,7 @@ class ProfileTests(unittest.TestCase):
         data = self.data()
         lane = data["linux_lane"][0]
         self.assertEqual(lane["repo"], "danielraffel/fleet-handbook")
-        self.assertEqual(lane["workflows"], ["ci", "Review verdict"])
+        self.assertEqual(lane["workflows"], ["ci", "Review verdict", "publish pass manifest"])
         self.assertEqual(lane["labels"], LANE_LABELS.split(","))
         self.assertTrue(lane["enabled"])
         self.assertEqual(
@@ -758,7 +758,7 @@ class ProfileTests(unittest.TestCase):
             ["com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.plist",
              "com.danielraffel.tartci.tart-runner-linux-fleet.m5studio.fleet-handbook-ci.slot2.plist"])
 
-    def test_fleet_handbook_profiles_render_both_workflows(self) -> None:
+    def test_fleet_handbook_profiles_render_every_workflow(self) -> None:
         hosts = set()
         for profile in sorted((ROOT / "profiles").glob("*-macos-fleet.toml")):
             data = self.m.load(profile)
@@ -768,7 +768,7 @@ class ProfileTests(unittest.TestCase):
                 hosts.add(data["host"]["id"])
                 with self.subTest(profile=profile.name):
                     env = self.m.linux_lane_plist(data, lane)["EnvironmentVariables"]
-                    self.assertEqual(env.get("TARTCI_RUNNER_WORKFLOW_NAMES"), "ci\nReview verdict")
+                    self.assertEqual(env.get("TARTCI_RUNNER_WORKFLOW_NAMES"), "ci\nReview verdict\npublish pass manifest")
                     self.assertNotIn("TARTCI_RUNNER_WORKFLOW_NAME", env)
         self.assertTrue({"m1", "studio", "m5", "m5studio"} <= hosts)
 
@@ -798,7 +798,7 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(env["TARTCI_LAUNCH_PROVIDER"], "linux")
             self.assertEqual(env["TARTCI_VM_LEASE_PRIORITY"], "vm")
             self.assertEqual(env["TARTCI_RUNNER_LABELS"], LANE_LABELS)
-            self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_NAMES"], "ci\nReview verdict")
+            self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_NAMES"], "ci\nReview verdict\npublish pass manifest")
             self.assertEqual(env["TARTCI_RUNNER_REPO"], "danielraffel/fleet-handbook")
             self.assertNotIn("TARTCI_CI_CACHE", env)
             self.assertTrue(value["ProgramArguments"][0].endswith("tartci-launcher"))

@@ -393,7 +393,7 @@ replaces_launchd_labels = []
 # frozen guest otherwise holds the slot until the 2 h job timeout.
 guest_heartbeat_stale_seconds = 600
 
-# Three classes, served in this order. sterile-consumer, the 1.4 min journey
+# Classes, served in the order below. sterile-consumer, the 1.4 min journey
 # that installs a GPU proof's release archive on a VM without the proof's build
 # state, requests vellum-sterile-consumer once Vellum sets
 # VELLUM_LOCAL_MACOS_STERILE_RUNS_ON_JSON. A merge-group "Locked macOS GPU
@@ -406,6 +406,27 @@ guest_heartbeat_stale_seconds = 600
 # Rollback: unset Vellum's VELLUM_LOCAL_MACOS_STERILE_RUNS_ON_JSON first, wait
 # until no queued job requests vellum-sterile-consumer (a journey requesting a
 # label no lane registers queues forever), then delete this tier and re-render.
+# A release tag's GPU proof, first in every lane that serves it: inside a Vellum
+# lane it goes ahead of queued merge groups and PR heads. Nothing running is
+# stopped. Against Pulp's lanes on this host slot priority decides who gets a
+# free slot: the release goes behind a Pulp merge group and ahead of a Pulp PR
+# head that has waited less than slot_priority_promote_after_secs (45 min). A PR
+# head that has waited longer can still go first.
+# A tagged Pulp release has no rank of its own here (slot_priority_release_first
+# is off), so it and a Vellum release go by age.
+# Vellum requests this class for v* and dry-run/v* tags once it sets
+# VELLUM_LOCAL_MACOS_RELEASE_RUNS_ON_JSON; until then no job carries the label and
+# the lane serves the next class on the same scan.
+# m1 does not serve it: that proof took 82 min on m5studio (2026-12-24) under a
+# 150 min job limit, and m1 is about 1.7 times slower.
+# Rollback: unset Vellum's variable first, wait until no queued job requests
+# vellum-build-macos-release (a label no lane registers queues forever), then
+# delete this tier and regenerate fleet/advertised-labels.json.
+[[lane.tier]]
+label = "vellum-build-macos-release"
+workflow = "Locked macOS GPU proof"
+runner_group_id = 8
+
 [[lane.tier]]
 label = "vellum-sterile-consumer"
 workflow = "Locked macOS GPU proof"
@@ -425,7 +446,7 @@ runner_group_id = 8
 # PR heads on its one slot, and the queue rebuilds groups constantly, so with
 # both slots in that order PR-head proofs (the required gpu-macos-arm64 check)
 # queued 1-4 h with no runner on 2026-11-28. This lane is identical to
-# vellum-gate except its tier order (sterile-consumer first, then PR, then merge
+# vellum-gate except its tier order (release tag and sterile-consumer first, then PR, then merge
 # group, so it still serves merge groups whenever no PR proof waits) and that it
 # sets neither refresh_after_every_serve nor forced_discoveries_per_hour nor the
 # merge-group yield: forced_discoveries_per_hour is one fleet-wide Vellum share
@@ -460,6 +481,11 @@ replaces_launchd_labels = ["com.danielraffel.tartci.tart-runner-macos-fleet.stud
 guest_heartbeat_stale_seconds = 600
 
 [[lane.tier]]
+label = "vellum-build-macos-release"
+workflow = "Locked macOS GPU proof"
+runner_group_id = 8
+
+[[lane.tier]]
 label = "vellum-sterile-consumer"
 workflow = "Locked macOS GPU proof"
 runner_group_id = 8
@@ -487,7 +513,7 @@ runner_group_id = 8
 id = "fleet-handbook-ci"
 enabled = false
 repo = "danielraffel/fleet-handbook"
-workflows = ["ci", "Review verdict"]
+workflows = ["ci", "Review verdict", "publish pass manifest"]
 labels = ["self-hosted", "Linux", "ARM64", "fleet-handbook-ci"]
 golden = "fleet-handbook-linux-build"
 runner_group_id = 1
