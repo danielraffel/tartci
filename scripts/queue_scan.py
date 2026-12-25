@@ -1312,6 +1312,10 @@ def lane_scan_argvs(env: dict[str, str]) -> list[list[str]]:
         mg_labels = env.get("TARTCI_YIELD_TO_LABELS_MERGE_GROUP") or ""
         if mg_labels and mg_labels != yield_labels:
             variants.append((mg_labels, "-merge-group"))
+        # A release selection does the same with release_labels.
+        release_labels = env.get("TARTCI_YIELD_TO_LABELS_RELEASE") or ""
+        if release_labels and release_labels != yield_labels:
+            variants.append((release_labels, "-release"))
         for scan_labels, suffix in variants:
             argvs.append(["--repo", env.get("TARTCI_YIELD_TO_REPO") or repo,
                           "--workflow", yield_workflow,
