@@ -6539,6 +6539,71 @@ class UndeclaredLaneRemovalTests(Base):
         self.assertIn("installed profile", refusal)
         self.assertIn("nothing stopped", refusal)
 
+    # m5studio, 2026-12-20: a newer TartCI refuses the installed profile's
+    # spectr-release label, so the host could not take any later update.
+
+    def install(self, text: str) -> None:
+        """TEXT as an earlier TartCI installed it: the receipt records its digest."""
+        self.cfg.installed_profile.write_text(text)
+        receipt = self.home / ".config/tartci/macos-fleet-install.json"
+        receipt.write_text(json.dumps({**json.loads(receipt.read_text()),
+                                       "config_sha256": hashlib.sha256(text.encode()).hexdigest()}))
+
+    def with_signing_label(self) -> str:
+        text = self.cfg.installed_profile.read_text()
+        old = '"spectr-build", "spectr-build-vm"'
+        self.assertEqual(text.count(old), 1)
+        return text.replace(old, old + ', "spectr-release"')
+
+    def declare(self, line: str) -> None:
+        target = self.target_profile()
+        text = target.read_text()
+        self.assertIn('[host]\nid = "m1"\n', text)
+        target.write_text(text.replace('[host]\nid = "m1"\n', f'[host]\nid = "m1"\n{line}\n', 1))
+
+    def refusal(self) -> str | None:
+        return su.undeclared_lane_removal_refusal(self.cfg, self.target_profile())
+
+    def test_the_last_host_of_a_release_label_keeps_it(self) -> None:
+        self.install(self.with_signing_label())
+        self.assertEqual(self.apply(), su.EXIT_REFUSED)
+        self.assertEqual(self.sys.mutations(), [])
+        self.assertIn("drops release label(s) spectr-release, which no other host serves", self.refusal())
+
+    def test_a_declared_release_label_loss_updates(self) -> None:
+        self.install(self.with_signing_label())
+        self.declare('removed_release_labels = ["spectr-release"]')
+        self.assertUpdated(self.apply())
+
+    def test_a_declared_host_native_signing_runner_serves_the_label(self) -> None:
+        self.install(self.with_signing_label())
+        self.declare('persistent_runner_labels = ["actions.runner.danielraffel-other.spectr-release-native"]')
+        self.assertIn("spectr-release", self.refusal() or "")  # control: another repository's runner
+        text = self.target_profile().read_text()
+        self.target_profile().write_text(text.replace("danielraffel-other", "danielraffel-spectr"))
+        self.assertIsNone(self.refusal())
+
+    def test_a_release_label_another_host_serves_may_move(self) -> None:
+        import macos_fleet_lanes as fleet
+        installed = {"lane": [{"id": "a", "repo": "o/r", "labels": ["x-release"]}]}
+        target = {"host": {}, "lane": [{"id": "a", "repo": "o/r", "labels": ["x"]}]}
+        other = {"host": {}, "lane": [{"id": "b", "repo": "o/r", "labels": [],
+                                       "tier": [{"label": "x-release"}]}]}
+        elsewhere = {"host": {}, "lane": [{"id": "b", "repo": "o/other", "labels": ["x-release"]}]}
+        self.assertEqual(fleet.undeclared_release_label_losses(installed, target, [other]), [])
+        self.assertEqual(fleet.undeclared_release_label_losses(installed, target, [elsewhere]), ["x-release"])
+
+    def test_an_unchanged_invalid_profile_still_has_its_lanes_compared(self) -> None:
+        self.install(self.with_signing_label())
+        self.drop_lane("spectr-gate", declare=False)
+        self.assertIn("drops installed lane(s) spectr-gate", self.refusal())
+
+    def test_an_invalid_profile_changed_since_its_install_is_refused(self) -> None:
+        text = self.with_signing_label()
+        self.install(text)
+        self.cfg.installed_profile.write_text(text + "\n")
+        self.assertIn("failed to load", self.refusal())
+
     def test_a_target_profile_that_fails_validation_is_left_to_validation(self) -> None:
         target = self.target_profile()
         target.write_text("bogus_top_level_key = 1\n" + target.read_text())

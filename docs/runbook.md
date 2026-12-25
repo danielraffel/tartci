@@ -3145,6 +3145,20 @@ fleet`), and check GitHub's job history against it with
   `draining`. A peer that is not serving for any other reason is reported with
   how long its pool state has been unchanged (the mtime of its
   `~/.config/tartci/pool-state`).
+- **What a target profile may not drop.** Before anything drains, the update
+  compares the installed profile with the target. It refuses a target that
+  drops a lane not named in `[host] removed_lanes`. It also refuses one that
+  drops a release label (`release` is one of its dashed parts, such as
+  `spectr-release`) that no other host's profile serves for that repository,
+  because the release job would wait forever. A host-native service declared as
+  `actions.runner.<owner>-<repo>.<label>-native` counts as serving it. To drop
+  such a label on purpose, name it in `[host] removed_release_labels`; when
+  every host drops it in one change, each of their profiles needs that line.
+- **An installed profile that newer rules refuse.** If the file is still the
+  one the install receipt recorded (`config_sha256`), its lanes and labels are
+  compared as written, so a tightened rule cannot lock a host out of the update
+  that fixes its profile. A file changed since its install is refused. The
+  target profile is always validated in full.
 - **A long markerless drain stops holding the turn.** A peer that is
   `draining` with no live update marker, whose pool state has not changed for
   `PEER_DRAIN_STALE_SECONDS` (3 h, the marker's own TTL), is treated like an
