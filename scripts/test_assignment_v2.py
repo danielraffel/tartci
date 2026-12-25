@@ -1902,7 +1902,9 @@ else:
                 "python3", str(SCANNER), "--repo", "Generous-Corp/pulp",
                 "--workflow", "Build and Test", "--labels", "pulp-build-merge-group",
                 "--require-label", "pulp-build-merge-group", "--gh-cli", str(fake),
-                "--observation-lock-file", str(lock), "--scan-timeout", "10",
+                "--observation-lock-file", str(lock),
+                # Four calls of 2 s and a retry. The proof is the 5 s limit of the lock, not this one.
+                "--scan-timeout", "25",
             ]
             env = {**os.environ, "ENTERED": str(marker)}
             holder = subprocess.Popen(
