@@ -15,7 +15,7 @@ if [ "$2" = acquire ]; then
     printf '%s' '{"ok": false, "reason": "quiet_window", "message": "host is in a quiet window until 2099-01-01T00:00:00Z (measurement); retry after 2099-01-01T00:00:00Z"}'
     exit 75
   fi
-  printf '{"ok": true, "lease": {"lease_size_cores": %s}}' "${FAKE_GRANT:-1}"
+  printf '{"ok": true, "lease": {"lease_size_cores": %s}%s}' "${FAKE_GRANT:-1}" "${FAKE_FLOOR:-}"
 fi
 if [ "$2" = heartbeat ] && [ -n "${FAKE_REVOKED:-}" ]; then
   printf '%s' '{"ok": true, "revoked": true, "reason": "lease_revoked"}'
@@ -84,6 +84,34 @@ class LeasedBuildTests(unittest.TestCase):
         self.assertEqual(result.returncode, 75)
         self.assertIn("quiet window until 2099-01-01T00:00:00Z (measurement)", result.stderr)
         self.assertIn("retry after 2099-01-01T00:00:00Z", result.stderr)
+
+    def started(self, floor: str) -> tuple[list[str], list[str]]:
+        """How the command was started for this acquire answer: the taskpolicy calls and the values given to nice.
+
+        Fakes record both, so the answer is the same at any priority of the caller; leased-build itself
+        runs this suite at nice 10 or 19."""
+        log = Path(self.tmp.name) / "started.log"
+        log.write_text("")
+        for name, words in (("taskpolicy", 2), ("nice", 2)):
+            fake = Path(self.tmp.name) / "bin" / name
+            fake.write_text(f'#!/bin/bash\necho "{name} $1 $2" >> "$STARTED_LOG"\nshift {words}\nexec "$@"\n')
+            fake.chmod(0o755)
+        result = self.run_wrapper("--", "true", FAKE_FLOOR=floor, STARTED_LOG=str(log))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = log.read_text().splitlines()
+        return [c for c in calls if c.startswith("taskpolicy")], [c for c in calls if c.startswith("nice")]
+
+    def test_a_floor_lease_is_clamped_unless_the_host_turned_that_off(self) -> None:
+        clamped = (["taskpolicy -c utility"], ["nice -n 10"])
+        self.assertEqual(self.started(', "floor": true, "floor_clamp": true'), clamped)
+        self.assertEqual(self.started(', "floor": true'), clamped)  # an older tartci says nothing about it
+        self.assertEqual(self.started(', "floor": true, "floor_clamp": null'), clamped)
+        self.assertEqual(self.started(', "floor": true, "floor_clamp": false'), ([], ["nice -n 19"]))
+
+    def test_a_share_lease_is_never_clamped(self) -> None:
+        for floor in ("", ', "floor": false, "floor_clamp": null', ', "floor": false, "floor_clamp": false'):
+            with self.subTest(floor):
+                self.assertEqual(self.started(floor), ([], ["nice -n 10"]))
 
     def test_revoked_lease_exits_with_infra_code(self) -> None:
         result = self.run_wrapper(

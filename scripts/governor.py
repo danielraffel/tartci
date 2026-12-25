@@ -50,6 +50,7 @@ PROFILE_KEYS = (
     "qos",
     "agent_floor_cores",
     "agent_floor_pool_cores",
+    "agent_floor_clamp",
 )
 
 
