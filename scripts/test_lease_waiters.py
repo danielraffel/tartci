@@ -217,18 +217,6 @@ tartci_effective_cap
         self.assertEqual(rc, 0, body)
 
 
-    def test_eligible_gate_guest_can_drain_interactive_builds(self) -> None:
-        self.cap_file.write_text("2\n", encoding="utf-8")
-        self.assertEqual(self.vm("guest", "gate", cores=6)[0], 0)
-        self.assertEqual(self.agent_build("backfill", cores=3)[0], 0)
-        self.assertEqual(self.wait("gate-waiter", "gate")[0], 0)
-
-        rc, body = self.cli("acquire", "--id", "interactive", "--cores", "1",
-                            "--class", "interactive", "--priority", "build")
-        self.assertEqual((rc, body.get("reason")), (75, "deferred_to_waiter"), body)
-        self.assertEqual(self.cli("release", "--id", "backfill")[0], 0)
-        self.assertEqual(self.vm("gate-vm", "gate", waiter="gate-waiter")[0], 0)
-
     def test_prompt_reserve_counts_only_waiters_that_can_take_a_slot(self) -> None:
         self.cap_file.write_text("1\n", encoding="utf-8")
         self.assertEqual(self.vm("guest", "gate", cores=4)[0], 0)
@@ -245,7 +233,6 @@ tartci_effective_cap
         rc, status = self.cli("status", *options)
         self.assertEqual(rc, 0, status)
         self.assertEqual(status["capacity"]["gate_prompt_reserve_cores"], 8)
-
 
     def test_parked_guest_preserves_its_waiter_reserve_at_cap(self) -> None:
         self.cap_file.write_text("1\n", encoding="utf-8")

@@ -332,7 +332,7 @@ class ShadowTests(ShortFirstBase):
                       '"${CURRENT_JOB_ID:-}"', body[assigned:assigned + 400])
         boot = body.index('run_one "$i" "$selected_labels" "$selected_tier" || run_rc=$?')
         self.assertIn('tartci_slot_priority_short_outcome "" "" no_job',
-                      body[boot:boot + 300])
+                      body[boot:boot + 400])
 
 
 class DetailTests(unittest.TestCase):

@@ -1814,27 +1814,27 @@ def blocking_waiter(
         waiter_kind = waiter.get("command_kind")
         if not is_vm_kind(waiter_kind) or (slots_full and waiter_needs_macos_slot(waiter, before)):
             continue
-        waiter_priority = record_int(waiter, "priority")
-        gate_guest = holds_macos_slot(waiter_kind) and waiter_priority >= cfg["gate_priority"]
         waiter_class = normalize_priority_class(waiter.get("priority_class"), waiter.get("priority"))
         ranks_vm_ahead_of_build = (
-            normalize_priority_class(priority_class, priority) == "build"
-            and (waiter_class == "vm" or gate_guest)
+            normalize_priority_class(priority_class, priority) == "build" and waiter_class == "vm"
         )
         if not is_vm_kind(kind) and not ranks_vm_ahead_of_build:
             continue
         if starved_self and fair_share.other_repo(waiter.get("repo"), repo):
             continue
+        waiter_priority = record_int(waiter, "priority")
         if waiter_priority <= priority:
             continue
         cores = record_int(waiter, "lease_size_cores")
         mem = record_int(waiter, "lease_size_mem_mb")
-        # Once a gate guest has a slot, let existing builds drain even if they
-        # leave enough room for a new interactive build. Otherwise each build
-        # can hand its cores to the next one before the guest fits.
+        # With `drain_builds` (a new non-interactive build), a build yields to
+        # a waiting vm-class runner that would fit once the running builds
+        # end, not only to one that fits now: otherwise builds that already
+        # hold the non-gate cap hand freed cores to the next build and the
+        # runner never fits. An interactive build keeps the fits-now rule: it
+        # may borrow idle gate cores that a non-gate runner could never use.
         fit_base = (
-            without_builds(before)
-            if ranks_vm_ahead_of_build and (drain_builds or gate_guest) else before
+            without_builds(before) if ranks_vm_ahead_of_build and drain_builds else before
         )
         if not admits(cfg, fit_base, waiter_priority, cores, mem, waiter_kind):
             continue

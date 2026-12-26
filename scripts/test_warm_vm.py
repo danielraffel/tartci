@@ -527,7 +527,10 @@ class RunnerWiringTests(unittest.TestCase):
         self.assertNotIn("tartci_claim_macos_slot", loop)
         self.assertIn("tartci_warm_try_park", loop)
         self.assertIn("tartci_warm_note_demand slot_full", loop)
-        self.assertIn('[ "$resv" != "$WARM_RESV" ]', loop)
+        # A denied warm hand-off leaves the VM parked on its own reservation.
+        self.assertIn("tartci_release_unused_macos_slot", loop)
+        release = self.source[self.source.index("tartci_release_unused_macos_slot(){"):]
+        self.assertIn('[ "$CURRENT_RESV" != "${WARM_RESV:-}" ]', release[:release.index("\n}")])
 
     def test_cleanup_discards_a_parked_vm_before_releasing_capacity(self) -> None:
         body = self.source[self.source.index("cleanup(){"):self.source.index("handle_supervisor_signal(){")]
