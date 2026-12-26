@@ -71,7 +71,8 @@ class ShippedAccounting:
         assert accounting is not None, (
             "the per-work-entry accounting no longer follows the run_one call"
         )
-        self.accounting = accounting.group("block")
+        release_unused_slot = function_source(self.source, "tartci_release_unused_macos_slot")
+        self.accounting = release_unused_slot + "\n" + accounting.group("block")
         idle = IDLE_RE.search(self.source)
         assert idle is not None, "the idle pass no longer clears the streak"
         self.idle = idle.group("block")
