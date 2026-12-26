@@ -941,7 +941,8 @@ class ShellQueueHeadHoldTests(unittest.TestCase):
             "tartci_vm_leases_enabled(){ return 0; }\n"
             # lease_fit.py's answer: a starved Forge lane wants this slot.
             "tartci_lease_fit_probe(){\n"
-            "  if tartci_fair_share_hold_args | grep -q -- --fair-share-hold; then\n"
+            "  hold_args=\"$(tartci_fair_share_hold_args)\"\n"
+            "  if case \"$hold_args\" in *--fair-share-hold*) true;; *) false;; esac; then\n"
             "    echo '{\"requested_cores\":4,\"fair_share_yield_skipped\":{\"reason\":\"'"
             "\"$(tartci_fair_share_hold_reason)\"'\",\"yield_to\":{\"lane\":\"studio-forge-gate\","
             "\"repo\":\"Generous-Corp/forge\"}}}'; return 0\n"
