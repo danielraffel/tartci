@@ -4148,6 +4148,7 @@ if [ "$LOOP" = 1 ]; then
   # watchdog's crash-loop signature (lane_crash_loop.py) read it.
   event supervisor_start "pid=$$ runner=$RUNNER_NAME"
   tartci_lane_claim
+  tartci_publish_startup_macos_cap || note "could not publish macOS startup cap"
   heartbeat loop
   while true; do
     if [ -n "$CURRENT_VM" ]; then
@@ -4643,6 +4644,7 @@ else
     || die "storage health refused one-shot admission"
   tartci_pool_admission_open || die "pool $(tartci_pool_read_state): refusing one-shot admission"
   ! declare -F tartci_host_mode_apply >/dev/null || tartci_host_mode_apply
+  tartci_publish_startup_macos_cap || note "could not publish macOS startup cap"
   # Loop mode claims the host-wide Apple guest slot before calling run_one.
   # --once enters run_one directly, so make the same atomic reservation here;
   # the inventory value is bounded and must be numeric before it can be used.
