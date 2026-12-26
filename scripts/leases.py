@@ -826,13 +826,16 @@ def capacity_config(args: argparse.Namespace) -> dict[str, int]:
         else bool(profile.get("vm_slot_lending", False))
     )
     cap_override = getattr(args, "macos_vm_cap", None)
+    startup_cap = os.environ.get("TARTCI_MACOS_VM_CAP") or os.environ.get("PULP_VM_CAP")
+    if startup_cap is None or not startup_cap.isdigit() or int(startup_cap) < 1:
+        startup_cap = int(profile.get("macos_vm_cap", 2))
     macos_vm_cap = (
         int(cap_override)
         if cap_override is not None and int(cap_override) > 0
         else host_profile.effective_macos_cap(
             pathlib.Path(os.environ.get("TARTCI_MACOS_CAP_FILE") or
                          "~/.config/tartci/macos-vm-cap").expanduser(),
-            int(profile.get("macos_vm_cap", 2)),
+            int(startup_cap),
         )
     )
     lending_override = getattr(args, "dynamic_lending", None)

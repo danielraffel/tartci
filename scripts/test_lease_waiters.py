@@ -120,6 +120,19 @@ class MacOSGuestCapTests(WaiterTestCase):
             rc = leases.main(self.cli_args(*args))
         return rc, json.loads(output.getvalue())
 
+    def test_startup_cap_lower_than_profile_applies_without_cap_file(self) -> None:
+        self.profile.write_text(
+            'schema = 1\n[leases]\nmacos_vm_cap = 2\n', encoding="utf-8"
+        )
+        self.env["TARTCI_MACOS_VM_CAP"] = "1"
+        self.cap_file.unlink(missing_ok=True)
+
+        args = leases.parse_args(["status", "--capacity", "14", "--reserved-gate-cores", "8"])
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            config = leases.capacity_config(args)
+
+        self.assertEqual(config["macos_vm_cap"], 1)
+
     def test_builds_backfill_at_guest_cap_and_drain_when_a_slot_opens(self) -> None:
         self.cap_file.write_text("2\n", encoding="utf-8")
         self.assertEqual(self.vm("guest-a", "gate", cores=6)[0], 0)
