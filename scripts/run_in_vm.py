@@ -53,6 +53,7 @@ from typing import Callable, Dict, List, Optional, Union
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import fetchcontent_snapshot  # noqa: E402
 import tart_run  # noqa: E402
 
 from python_child import child_python  # noqa: E402
@@ -745,6 +746,7 @@ class Run:
         self.heartbeat_thread: Optional[threading.Thread] = None
         self.tmp: Optional[str] = None
         self.export: Optional[Path] = None
+        self.fetchcontent: Optional[Path] = None
         self.admit_again: Optional[Callable[[], None]] = None
         self.preempted = ""
         self.result: Dict[str, object] = {"vm": self.name, "guest_rc": None}
@@ -819,10 +821,8 @@ class Run:
         shared = root / "ccache-layers-v1" / "shared"
         if shared.is_dir() and not shared.is_symlink():
             dirs.append(f"--dir=ccache-shared:{shared}:ro")
-        fetch = Path(os.environ.get("PULP_SHARED_FETCHCONTENT_SOURCE_DIR")
-                     or os.path.expanduser("~/Library/Caches/Pulp/fetchcontent-src"))
-        if fetch.is_dir():
-            dirs.append(f"--dir=fetchcontent:{fetch}:ro")
+        if self.fetchcontent:
+            dirs.append(f"--dir=fetchcontent:{self.fetchcontent}:ro")
         for name in ("pip-wheelhouse", "artifact-cache"):
             if (root / name).is_dir():
                 dirs.append(f"--dir={name}:{root / name}:ro")
@@ -847,8 +847,23 @@ class Run:
                 self.args.src, self.export, self.args.exclude or [], deadline)
         except subprocess.TimeoutExpired:
             raise TimedOut("host preparation ran past --timeout") from None
+        self.fetchcontent = self.fetchcontent_sources(deadline)
         deadline.bound(1)
         return bundled
+
+    @staticmethod
+    def fetchcontent_sources(deadline: Deadline) -> Optional[Path]:
+        """A copy of the shared FetchContent sources that host builds do not
+        write to; None runs the VM without them, as on a host that has none."""
+        live = Path(os.environ.get("PULP_SHARED_FETCHCONTENT_SOURCE_DIR")
+                    or os.path.expanduser("~/Library/Caches/Pulp/fetchcontent-src"))
+        if not live.is_dir():
+            return None
+        try:
+            return fetchcontent_snapshot.prepare(live, deadline.bound(120))
+        except (fetchcontent_snapshot.NotStable, OSError) as exc:
+            note(f"no stable FetchContent copy ({clean(str(exc))}); running without it")
+            return None
 
     def bundle(self, deadline: Deadline) -> tuple[bool, str, str, List[str]]:
         """A bundle of HEAD (and origin/main when present), never the .git dir:

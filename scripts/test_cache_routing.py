@@ -43,7 +43,10 @@ class CacheRoutingTests(unittest.TestCase):
         for body in (direct, jit):
             self.assertIn(canonical, body)
             self.assertIn("PULP_SHARED_FETCHCONTENT_SOURCE_DIR", body)
-            self.assertIn('--dir="fetchcontent:$FETCHCONTENT_SOURCE_ROOT:ro"', body)
+            # Never the live cache: host builds rewrite it during the copy.
+            self.assertIn('--dir="fetchcontent:$FETCHCONTENT_MOUNT_ROOT:ro"', body)
+            self.assertNotIn("fetchcontent:$FETCHCONTENT_SOURCE_ROOT", body)
+            self.assertIn('tartci_fetchcontent_snapshot "$FETCHCONTENT_SOURCE_ROOT"', body)
             self.assertNotIn("export FETCHCONTENT_BASE_DIR", body)
 
     def test_jit_guest_mounts_a_persistent_configure_check_cache(self) -> None:

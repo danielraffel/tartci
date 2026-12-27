@@ -108,6 +108,8 @@ BLOCKED_PHASES = frozenset({
     # runner-breaker.lib.sh: this host's guest runners are not reaching GitHub.
     "runner-unreachable",
     "inventory-unavailable",
+    # fetchcontent.lib.sh: no stable copy of the FetchContent sources to mount.
+    "fetchcontent-snapshot-failed",
     # vm-lease.lib.sh: refused for disk, freeing caches before one retry.
     "disk-denial-reclaim",
 })
