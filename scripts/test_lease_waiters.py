@@ -11,7 +11,9 @@ for exactly one 6-core gate VM, with several VM lanes each acquiring after a
 from __future__ import annotations
 
 import testing_support  # noqa: E402
+from contextlib import redirect_stdout
 import datetime as dt
+import io
 import json
 import os
 import subprocess
@@ -24,6 +26,7 @@ from pathlib import Path
 import leases
 
 SCRIPT = Path(__file__).with_name("leases.py")
+MACOS_PROVIDER = SCRIPT.parents[1] / "providers" / "tart-macos"
 
 CAPACITY = 14
 RESERVED = 8  # non-gate budget = 6: exactly the agent build's share
@@ -58,11 +61,14 @@ class WaiterTestCase(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def cli_args(self, *args: str) -> list[str]:
+        return [*args, "--store-dir", str(self.store),
+                "--capacity", str(CAPACITY), "--reserved-gate-cores", str(RESERVED),
+                "--capacity-mem-mb", "0", "--agent-floor-cores", "0", "--json"]
+
     def cli(self, *args: str) -> tuple[int, dict]:
         proc = subprocess.run(
-            [sys.executable, str(SCRIPT), *args, "--store-dir", str(self.store),
-             "--capacity", str(CAPACITY), "--reserved-gate-cores", str(RESERVED),
-             "--capacity-mem-mb", "0", "--agent-floor-cores", "0", "--json"],
+            [sys.executable, str(SCRIPT), *self.cli_args(*args)],
             text=True, capture_output=True, check=False, env=self.env,
         )
         try:
@@ -97,6 +103,146 @@ class WaiterTestCase(unittest.TestCase):
     def waiter_rows(self) -> list[dict]:
         path = self.store / "waiters.json"
         return json.loads(path.read_text()) if path.exists() else []
+
+
+class MacOSGuestCapTests(WaiterTestCase):
+    now = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.env["TARTCI_RANK_VM_WAITERS"] = "1"
+        self.cap_file = self.disk.parent / "cap"
+        self.env["TARTCI_MACOS_CAP_FILE"] = str(self.cap_file)
+        self.env["TARTCI_GOVERNOR_FILE"] = str(self.disk.parent / "absent-governor.toml")
+        self.env.pop("TARTCI_MACOS_VM_CAP", None)
+        self.env.pop("PULP_VM_CAP", None)
+
+    def cli(self, *args: str) -> tuple[int, dict]:
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.env, clear=True), redirect_stdout(output), \
+             mock.patch.object(leases, "pid_start", return_value="fake-start"), \
+             mock.patch.object(leases, "_pid_exists", return_value=True), \
+             mock.patch.object(leases, "host_boot_time", return_value="fake-boot"), \
+             mock.patch.object(leases, "utcnow", return_value=self.now), \
+             mock.patch.object(leases, "running_tart_vms", return_value=set()):
+            rc = leases.main(self.cli_args(*args))
+        return rc, json.loads(output.getvalue())
+
+    def test_startup_cap_lower_than_profile_applies_without_cap_file(self) -> None:
+        self.profile.write_text(
+            'schema = 1\n[leases]\nmacos_vm_cap = 2\n', encoding="utf-8"
+        )
+        self.env["TARTCI_MACOS_VM_CAP"] = "1"
+        self.cap_file.unlink(missing_ok=True)
+
+        args = leases.parse_args(["status", "--capacity", "14", "--reserved-gate-cores", "8"])
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            config = leases.capacity_config(args)
+
+        self.assertEqual(config["macos_vm_cap"], 1)
+
+    def publish_runner_cap(self, env_cap: str, *args: str) -> int:
+        runner = (MACOS_PROVIDER / "runner.sh").read_text()
+        startup = next(line for line in runner.splitlines() if line.startswith("CAP="))
+        parser = runner[runner.index("while [ $# -gt 0 ]; do case"):]
+        parser = parser[:parser.index("esac; done") + len("esac; done")]
+        env = dict(self.env, TARTCI_LEASE_DIR=str(self.store), TARTCI_MACOS_VM_CAP=env_cap)
+        script = f"""set -eu
+{startup}
+{parser}
+source "{MACOS_PROVIDER / 'macos-vm-cap.lib.sh'}"
+tartci_pid_token() {{ printf fake-start; }}
+RUNNER_NAME=test-runner
+tartci_publish_startup_macos_cap
+tartci_effective_cap
+"""
+        proc = subprocess.run(
+            ["/bin/bash", "-c", script, "test-runner", *args],
+            env=env, text=True, capture_output=True, check=True,
+        )
+        return int(proc.stdout)
+
+    def test_runner_cli_cap_allows_build_backfill(self) -> None:
+        self.assertEqual(self.publish_runner_cap("2", "--cap", "01"), 1)
+        self.assertEqual(self.vm("guest", "gate")[0], 0)
+        self.assertEqual(self.agent_build("running-build", cores=3)[0], 0)
+        self.assertEqual(self.wait("gate-waiter", "gate")[0], 0)
+
+        rc, body = self.agent_build("backfill", cores=1)
+        self.assertEqual(rc, 0, body.get("reason"))
+        rc, status = self.cli("status")
+        self.assertEqual(rc, 0, status)
+        self.assertEqual(status["macos_guests"]["cap"], 1)
+
+    def test_runner_only_env_cap_yields_to_live_file_and_survives_its_removal(self) -> None:
+        self.cap_file.write_text("2\n")
+        self.assertEqual(self.publish_runner_cap("1"), 2)
+        self.assertEqual(self.cli("status")[1]["macos_guests"]["cap"], 2)
+        self.cap_file.unlink()
+        self.assertEqual(self.cli("status")[1]["macos_guests"]["cap"], 1)
+
+    def test_missing_stale_or_invalid_receipt_uses_existing_fallback(self) -> None:
+        self.assertEqual(self.cli("status")[1]["macos_guests"]["cap"], 2)
+        self.store.mkdir(exist_ok=True)
+        receipt = self.store / "macos-cap.test.1.receipt"
+        for payload in ("1 123 old-start\n", "invalid\n", "3 123 fake-start\n"):
+            with self.subTest(payload=payload):
+                receipt.write_text(payload)
+                self.assertEqual(self.cli("status")[1]["macos_guests"]["cap"], 2)
+
+    def test_conflicting_runner_caps_use_existing_fallback(self) -> None:
+        self.assertEqual(self.publish_runner_cap("1"), 1)
+        (self.store / "macos-cap.other.1.receipt").write_text("2 123 fake-start\n")
+        self.assertEqual(self.cli("status")[1]["macos_guests"]["cap"], 2)
+
+    def test_builds_backfill_at_guest_cap_and_drain_when_a_slot_opens(self) -> None:
+        self.cap_file.write_text("2\n", encoding="utf-8")
+        self.assertEqual(self.vm("guest-a", "gate", cores=6)[0], 0)
+        self.assertEqual(self.vm("guest-b", "gate", cores=2)[0], 0)
+        self.assertEqual(self.wait("merge-waiter", "60")[0], 0)
+        self.assertEqual(self.wait("release-waiter", "60")[0], 0)
+
+        rc, status = self.cli("status")
+        self.assertEqual(rc, 0, status)
+        self.assertEqual(status["macos_guests"]["reason"], "slot_full")
+        self.assertEqual(status["capacity"]["available_cores"], 6)
+        rc, body = self.agent_build("backfill", cores=3)
+        self.assertEqual(rc, 0, body)
+
+        self.assertEqual(self.cli("release", "--id", "guest-b")[0], 0)
+        rc, body = self.agent_build("replacement", cores=1)
+        self.assertEqual((rc, body.get("reason")), (75, "deferred_to_waiter"), body)
+        self.assertEqual(self.cli("release", "--id", "backfill")[0], 0)
+        rc, body = self.vm("merge-vm", "60", waiter="merge-waiter")
+        self.assertEqual(rc, 0, body)
+
+
+    def test_prompt_reserve_counts_only_waiters_that_can_take_a_slot(self) -> None:
+        self.cap_file.write_text("1\n", encoding="utf-8")
+        self.assertEqual(self.vm("guest", "gate", cores=4)[0], 0)
+        self.assertEqual(self.wait("macos-waiter", "gate")[0], 0)
+        self.assertEqual(self.wait("linux-waiter", "gate", cores=2, kind="tart-linux-vm")[0], 0)
+
+        options = ("--dynamic-lending", "on", "--gate-prompt-reserve-cores", "0")
+        rc, status = self.cli("status", *options)
+        self.assertEqual(rc, 0, status)
+        self.assertEqual(status["macos_guests"]["reason"], "slot_full")
+        self.assertEqual(status["capacity"]["gate_prompt_reserve_cores"], 2)
+
+        self.assertEqual(self.cli("release", "--id", "guest")[0], 0)
+        rc, status = self.cli("status", *options)
+        self.assertEqual(rc, 0, status)
+        self.assertEqual(status["capacity"]["gate_prompt_reserve_cores"], 8)
+
+    def test_parked_guest_preserves_its_waiter_reserve_at_cap(self) -> None:
+        self.cap_file.write_text("1\n", encoding="utf-8")
+        self.assertEqual(self.vm("parked-guest", "gate", memory_only=True)[0], 0)
+        self.assertEqual(self.wait("warm-handoff", "gate")[0], 0)
+
+        rc, status = self.cli("status", "--gate-prompt-reserve-cores", "0")
+        self.assertEqual(rc, 0, status)
+        self.assertEqual(status["macos_guests"]["reason"], "slot_full")
+        self.assertEqual(status["capacity"]["gate_prompt_reserve_cores"], 6)
 
 
 class RaceTests(WaiterTestCase):

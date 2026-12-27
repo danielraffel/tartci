@@ -79,6 +79,8 @@ class Harness:
         self.events = tmp / "events.tsv"
         self.calls = tmp / "shipyard-calls"
         self.discards = tmp / "discards"
+        self.reservation = tmp / "guest-reservation"
+        self.reservation.touch()
 
     def _exe(self, name: str, body: str) -> None:
         path = self.bin / name
@@ -135,6 +137,8 @@ class Harness:
 
     def run(self, script: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         harness = self.tmp / "harness.sh"
+        release_slot = function_body(RUNNER.read_text(encoding="utf-8"),
+                                     "tartci_release_unused_macos_slot")
         harness.write_text(
             "#!/bin/bash\nset -euo pipefail\n"
             f"TARTCI_ROOT={str(ROOT)!r}\n"
@@ -142,7 +146,10 @@ class Harness:
             f"source {str(PROOF_LIB)!r}\n"
             "note(){ :; }\nheartbeat(){ :; }\n"
             f"event(){{ printf '%s\\t%s\\n' \"$1\" \"${{2:-}}\" >>{str(self.events)!r}; }}\n"
-            f"discard_current_vm(){{ echo discard >>{str(self.discards)!r}; }}\n"
+            f"discard_current_vm(){{ echo discard >>{str(self.discards)!r}; CURRENT_VM=''; }}\n"
+            f"tartci_release_unused_macos_slot(){{\n{release_slot}}}\n"
+            f"CURRENT_RESV={str(self.reservation)!r}\n"
+            "CURRENT_VM='test-guest'\n"
             "tartci_release_vm_lease(){ :; }\n"
             f"REPO={REPO!r}\n"
             f"STATE_DIR={str(self.state)!r}\n"
@@ -267,6 +274,7 @@ class RefusalsStillDiscardTests(unittest.TestCase):
             self.assertIn("admission_deferred", h.event_names())
             self.assertEqual(h.discards.read_text().split(), ["discard"])
             self.assertEqual(len(h.call_times()), 1)
+            self.assertFalse(h.reservation.exists())
 
     def test_parallel_access_denial_reaches_the_refusal_path(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

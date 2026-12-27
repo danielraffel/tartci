@@ -21,6 +21,8 @@ import sys
 import time
 from typing import Any, Callable, Sequence
 
+from bounded_subprocess import run_bounded
+
 
 COMMAND = "runner:admission-clean"
 VERDICT_EXIT = {"admit": 0, "defer": 3, "error": 1}
@@ -360,6 +362,8 @@ def validate_configuration(args: argparse.Namespace) -> list[str]:
     if not re.fullmatch(r"[A-Za-z0-9._/-]+", args.base):
         raise ConfigurationError("base must be a branch name")
     labels = parse_labels(args.labels)
+    if args.time_budget_secs is not None and not 1 <= args.time_budget_secs <= 1800:
+        raise ConfigurationError("--time-budget-secs must be 1..1800")
     bounded_timeout()
     contention_wait()
     reuse_window()
@@ -377,9 +381,18 @@ def run(
         return 0
     wait_total, wait_poll = contention_wait()
     started = clock()
+    budget = args.time_budget_secs
     waits = 0
     while True:
-        value, unknown_reason = _ask_shipyard(args, labels)
+        timeout = None
+        if budget is not None:
+            remaining = budget - (clock() - started)
+            if remaining <= 0:
+                if waits:
+                    break
+                raise RuntimeError("admission check exceeded its time budget")
+            timeout = min(bounded_timeout(), remaining)
+        value, unknown_reason = _ask_shipyard(args, labels, timeout=timeout)
         if (
             value["verdict"] != "defer"
             or value["reason"] not in CONTENTION_DEFER_REASONS
@@ -388,7 +401,10 @@ def run(
         # Only the wait is bounded here; the verdict that ends it is always a
         # fresh Shipyard answer.  Running out of budget returns the contention
         # defer itself, exactly as a single-shot call would have.
-        remaining = wait_total - (clock() - started)
+        elapsed = clock() - started
+        remaining = wait_total - elapsed
+        if budget is not None:
+            remaining = min(remaining, budget - elapsed)
         if remaining <= 0:
             break
         sleep(min(wait_poll, remaining))
@@ -401,27 +417,29 @@ def run(
 
 
 def _ask_shipyard(
-    args: argparse.Namespace, labels: Sequence[str]
+    args: argparse.Namespace, labels: Sequence[str], *, timeout: float | None
 ) -> tuple[dict[str, Any], bool]:
-    completed = subprocess.run(
-        [
-            args.shipyard,
-            "runner",
-            "admission-clean",
-            "--repo",
-            args.repo,
-            "--base",
-            args.base,
-            "--labels",
-            ",".join(labels),
-            "--apply",
-            "--json",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=bounded_timeout(),
-    )
+    command = [
+        args.shipyard,
+        "runner",
+        "admission-clean",
+        "--repo",
+        args.repo,
+        "--base",
+        args.base,
+        "--labels",
+        ",".join(labels),
+        "--apply",
+        "--json",
+    ]
+    if timeout is None:
+        completed = subprocess.run(
+            command, check=False, capture_output=True, text=True, timeout=bounded_timeout()
+        )
+    else:
+        completed = run_bounded(command, timeout=timeout, operation="admission-clean")
+        if getattr(completed, "timed_out", False):
+            raise RuntimeError("admission check timed out")
     if completed.returncode == 2:
         raise ConfigurationError(
             "Shipyard rejected admission-clean configuration"
@@ -548,6 +566,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base", default="main")
     parser.add_argument("--labels", required=True)
     parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument("--time-budget-secs", type=int,
+                        metavar="SECONDS", help="total budget for calls and contention waits")
     return parser
 
 

@@ -60,6 +60,7 @@ from typing import Any, Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fleet_lane_discovery  # noqa: E402
+from host_profile import effective_macos_cap  # noqa: E402
 import lane_busy  # noqa: E402
 from python_child import child_python  # noqa: E402
 
@@ -118,7 +119,6 @@ HEARTBEAT_STALE_POLLS = 6
 HEARTBEAT_STALE_FLOOR = 120
 DEFAULT_POLL = 20
 DEFAULT_VM_CAP = 2
-HARD_MAX_VMS = 2
 RESERVATION_TTL = 7200
 
 
@@ -205,17 +205,6 @@ def pool_state(state_file: Path, participation_file: Path) -> str:
     except OSError:
         return "unknown"
     return value if value in ("on", "draining", "off") else "on"
-
-
-def effective_cap(cap_file: Path, default: int = DEFAULT_VM_CAP) -> int:
-    cap = default
-    try:
-        digits = "".join(ch for ch in cap_file.read_text() if ch.isdigit())[:2]
-        if digits and int(digits) >= 1:
-            cap = int(digits)
-    except OSError:
-        pass
-    return max(1, min(cap, HARD_MAX_VMS))
 
 
 def _pid_token(pid: int) -> str:
@@ -481,7 +470,7 @@ def host_report(repo: str, class_label: str, *, lanes_only: bool = False,
             Path(os.environ.get("TARTCI_POOL_STATE_FILE") or config / "pool-state"),
             Path(os.environ.get("TARTCI_POOL_PARTICIPATION_FILE")
                  or config / "native-build-participation")),
-        cap_reader=lambda: effective_cap(
+        cap_reader=lambda: effective_macos_cap(
             Path(os.environ.get("TARTCI_MACOS_CAP_FILE") or config / "macos-vm-cap")),
         reservations_reader=lambda: live_reservations(
             Path(os.environ.get("TARTCI_MACOS_RESV_DIR") or config / "macos-vm-reservations"),

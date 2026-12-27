@@ -34,6 +34,7 @@ A git checkout of this repository is not what a host's supervisors run.
 |---|---|
 | `goldens/`, `bench/`, `windows/`, `iso/` | image stores created by `tartci setup` |
 | `state/leases/leases.json` | host lease store (`TARTCI_LEASE_DIR`) |
+| `state/leases/macos-cap.*.receipt` | Each macOS supervisor publishes its clamped startup cap with its PID and process start time. Without a valid live cap file, the governor uses the reported cap when live supervisors agree. Otherwise it uses its environment or profile. |
 | `state/macos/`, `state/linux/` | per-lane state files and heartbeats; macOS JIT denial receipts (`TARTCI_STATE_DIR`) |
 | `state/job-claims/` | live boot claims |
 | `state/pool-log/events.jsonl` | pool status history |

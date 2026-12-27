@@ -21,11 +21,33 @@ tartci_effective_cap(){
     v="$(tr -dc '0-9' < "$TARTCI_MACOS_CAP_FILE" 2>/dev/null | head -c 2)"
     if [ -n "$v" ] && [ "$v" -ge 1 ] 2>/dev/null; then c="$v"; fi
   fi
-  # Hard clamp both ends — protects against a bad cap file AND a bad startup $CAP.
+  tartci_clamp_macos_cap "$c"
+}
+
+tartci_clamp_macos_cap(){
+  local c="$1"
   case "$c" in ""|*[!0-9]*) c=1;; esac
   [ "$c" -ge 1 ] 2>/dev/null || c=1
   [ "$c" -le "$TARTCI_MACOS_HARD_MAX" ] 2>/dev/null || c="$TARTCI_MACOS_HARD_MAX"
   printf '%s' "$c"
+}
+
+tartci_publish_startup_macos_cap(){
+  local store="${TARTCI_LEASE_DIR:-$HOME/.tartci/state/leases}" cap started tmp receipt
+  store="${store/#\~\//$HOME/}"
+  case "$RUNNER_NAME" in ''|*/*) return 1 ;; esac
+  started="$(unset TZ; LC_ALL=C LANG=C tartci_pid_token "$$")"
+  [ -n "$started" ] || return 1
+  mkdir -p "$store" || return 1
+  receipt="$store/macos-cap.$RUNNER_NAME.${LOOP:-1}.receipt"
+  tmp="$(mktemp "$receipt.tmp.XXXXXX")" || return 1
+  cap="$(tartci_clamp_macos_cap "${CAP:-2}")"
+  if printf '%s %s %s\n' "${cap#"${cap%%[!0]*}"}" "$$" "$started" >"$tmp" &&
+     mv -f "$tmp" "$receipt"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
 }
 
 # A process's start time with the spaces removed ("Mon Nov  3 10:00:00 2026" →

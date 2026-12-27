@@ -74,6 +74,11 @@ tartci_boundary_proof_abandon(){
   BOUNDARY_PROOF_DIR=""
 }
 
+# A macOS slot is already held. Limit the whole check, including contention retries.
+tartci_admission_clean_macos(){
+  tartci_admission_clean "$1" "$2" --time-budget-secs 60
+}
+
 # Start both proofs for this boot. Each writes its payload, then its rc file
 # last, so a present rc file means a complete result.
 tartci_boundary_proof_start(){
@@ -89,7 +94,7 @@ tartci_boundary_proof_start(){
     set +e
     if tartci_admission_clean_enabled; then
       (
-        json="$(tartci_admission_clean "$REPO" "$labels")"
+        json="$(tartci_admission_clean_macos "$REPO" "$labels")"
         rc=$?
         printf '%s\n' "$json" >"$dir/admission.json"
         # A reused admit was observed before this call answered; date the

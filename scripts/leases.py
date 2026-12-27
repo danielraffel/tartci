@@ -740,6 +740,41 @@ def profile_for_args(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def runner_startup_macos_cap(store_dir: pathlib.Path) -> int | None:
+    caps = set()
+    for receipt in store_dir.glob("macos-cap.*.receipt"):
+        try:
+            cap, pid_text, started = receipt.read_text(encoding="ascii").split()
+        except (OSError, ValueError):
+            continue
+        if cap not in ("1", "2") or not pid_text.isdecimal() or len(pid_text) > 10:
+            continue
+        pid = int(pid_text)
+        if cap not in caps and 0 < pid <= 2**31 - 1 and started == pid_start(pid).replace(" ", ""):
+            caps.add(cap)
+    # A host cap requires agreement among the live supervisors.
+    return int(caps.pop()) if len(caps) == 1 else None
+
+
+def macos_cap(args: argparse.Namespace, profile: dict[str, Any]) -> int:
+    override = getattr(args, "macos_vm_cap", None)
+    if override is not None and int(override) > 0:
+        return int(override)
+    cap_file = pathlib.Path(os.environ.get("TARTCI_MACOS_CAP_FILE") or
+                            "~/.config/tartci/macos-vm-cap").expanduser()
+    live_cap = host_profile.read_macos_cap(cap_file)
+    if live_cap is not None:
+        return live_cap
+    store_dir = pathlib.Path(getattr(args, "store_dir", default_store_dir())).expanduser()
+    runner_cap = runner_startup_macos_cap(store_dir)
+    if runner_cap is not None:
+        return runner_cap
+    startup = os.environ.get("TARTCI_MACOS_VM_CAP") or os.environ.get("PULP_VM_CAP")
+    if startup and startup.isdecimal() and int(startup) >= 1:
+        return min(int(startup), 2)
+    return max(1, min(int(profile.get("macos_vm_cap", 2)), 2))
+
+
 def capacity_config(args: argparse.Namespace) -> dict[str, int]:
     profile = profile_for_args(args)
     total = int(args.capacity) if getattr(args, "capacity", None) else int(profile["lease_capacity_cores"])
@@ -825,12 +860,6 @@ def capacity_config(args: argparse.Namespace) -> dict[str, int]:
         if slot_override in ("on", "off")
         else bool(profile.get("vm_slot_lending", False))
     )
-    cap_override = getattr(args, "macos_vm_cap", None)
-    macos_vm_cap = (
-        int(cap_override)
-        if cap_override is not None and int(cap_override) > 0
-        else int(profile.get("macos_vm_cap", 2))
-    )
     lending_override = getattr(args, "dynamic_lending", None)
     dynamic_lending = (
         lending_override == "on"
@@ -866,7 +895,7 @@ def capacity_config(args: argparse.Namespace) -> dict[str, int]:
         ),
         "rank_vm_waiters": int(rank_vm_waiters),
         "vm_slot_lending": int(vm_slot_lending),
-        "macos_vm_cap": max(1, macos_vm_cap),
+        "macos_vm_cap": macos_cap(args, profile),
         "waiter_fresh_secs": max(1, waiter_fresh),
         "fair_share_after_secs": fair_share_after,
         "fair_share_claim_secs": fair_share_claim,
@@ -964,6 +993,28 @@ MACOS_GUEST_KIND = "tart-macos-vm"
 
 def holds_macos_slot(kind: Any) -> bool:
     return str(kind or "") == MACOS_GUEST_KIND
+
+
+def macos_guest_count(records: list[dict[str, Any]]) -> int:
+    return sum(
+        1 for record in records
+        if not is_floor(record) and holds_macos_slot(record.get("command_kind"))
+    )
+
+
+def waiter_needs_macos_slot(waiter: dict[str, Any], active: list[dict[str, Any]]) -> bool:
+    if not holds_macos_slot(waiter.get("command_kind")):
+        return False
+    # A warm handoff upgrades the supervisor's parked lease in place.
+    start = waiter.get("process_start_time")
+    return not any(
+        start
+        and record.get("memory_only") is True
+        and holds_macos_slot(record.get("command_kind"))
+        and record.get("pid") == waiter.get("pid")
+        and record.get("process_start_time") == start
+        for record in active
+    )
 
 
 def macos_guest_status(records: list[dict[str, Any]], cfg: dict[str, int]) -> dict[str, Any]:
@@ -1082,7 +1133,7 @@ def write_gate_hint(store_dir: pathlib.Path, cores: int) -> None:
 
 
 def prompt_reserve(
-    store_dir: pathlib.Path | None, cfg: dict[str, int]
+    store_dir: pathlib.Path | None, cfg: dict[str, int], active: list[dict[str, Any]]
 ) -> tuple[int, str]:
     """Effective prompt reserve P and where it came from. Under the store lock.
 
@@ -1097,10 +1148,12 @@ def prompt_reserve(
     if store_dir is not None and cfg.get("rank_vm_waiters"):
         waiters, _ = load_waiters(store_dir)
         live, _ = live_waiters(waiters, int(cfg.get("waiter_fresh_secs", 90)))
+        slots_full = macos_guest_count(active) >= int(cfg.get("macos_vm_cap", 2))
         waiting = sum(
             record_int(row, "lease_size_cores")
             for row in live
             if record_int(row, "priority") >= cfg["gate_priority"]
+            and not (slots_full and waiter_needs_macos_slot(row, active))
         )
         if waiting > reserve:
             reserve, source = waiting, "gate_waiters"
@@ -1754,10 +1807,12 @@ def blocking_waiter(
             str(row.get("id") or ""),
         ),
     )
+    slots_full = macos_guest_count(before) >= int(cfg.get("macos_vm_cap", 2))
     for waiter in ranked:
         if self_waiter_id and str(waiter.get("id")) == self_waiter_id:
             continue
-        if not is_vm_kind(waiter.get("command_kind")):
+        waiter_kind = waiter.get("command_kind")
+        if not is_vm_kind(waiter_kind) or (slots_full and waiter_needs_macos_slot(waiter, before)):
             continue
         waiter_class = normalize_priority_class(waiter.get("priority_class"), waiter.get("priority"))
         ranks_vm_ahead_of_build = (
@@ -1781,7 +1836,6 @@ def blocking_waiter(
         fit_base = (
             without_builds(before) if ranks_vm_ahead_of_build and drain_builds else before
         )
-        waiter_kind = waiter.get("command_kind")
         if not admits(cfg, fit_base, waiter_priority, cores, mem, waiter_kind):
             continue
         if admits(cfg, after, waiter_priority, cores, mem, waiter_kind):
@@ -2098,7 +2152,7 @@ def status_digest(args: argparse.Namespace | None = None) -> dict[str, Any]:
                 waiter_rows["ci_runner_waits"] = long_ci_waits
         capacity = usage(active, cfg)
         if "dynamic_lending" in cfg:
-            reserve, _ = prompt_reserve(store_dir, cfg)
+            reserve, _ = prompt_reserve(store_dir, cfg, active)
             capacity.update(class_available(active, cfg, reserve))
         latency_samples = max(0, int(getattr(args, "gate_wait_latency_samples", 20) or 0))
         gate_wait_to_grant = []
@@ -2332,7 +2386,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                          if one_core_ok and not memory_only else None)
             # A full check pool queues like any background build.
             build_class = None if check_mem is not None else "background"
-        reserve, reserve_source = prompt_reserve(store_dir, cfg)
+        reserve, reserve_source = prompt_reserve(store_dir, cfg, active)
         vm_slot_open = (
             holds_macos_slot(args.kind)
             and priority < cfg["gate_priority"]

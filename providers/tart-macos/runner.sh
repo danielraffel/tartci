@@ -2158,8 +2158,16 @@ tart_vm_proved_absent(){
   return "$rc"
 }
 
-# Release the capacity a pending-delete VM held: its VM lease and its macOS
-# slot reservation, and forget the VM.
+# A parked warm VM still owns its slot after a refused hand-off.
+tartci_release_unused_macos_slot(){
+  [ -z "${CURRENT_VM:-}" ] && [ -n "${CURRENT_RESV:-}" ] || return 0
+  if [ -z "${WARM_VM:-}" ] || [ "$CURRENT_RESV" != "${WARM_RESV:-}" ]; then
+    rm -f "$CURRENT_RESV" 2>/dev/null || true
+  fi
+  CURRENT_RESV=""
+}
+
+# Release the capacity a pending-delete VM held and forget the VM.
 tartci_release_pending_delete(){
   CURRENT_VM=""
   CURRENT_IP=""
@@ -3584,10 +3592,11 @@ run_one(){
     local precheck_json="" precheck_rc=0
     heartbeat admission-precheck
     event admission_precheck "repo=$REPO labels=$selected_labels"
-    if precheck_json="$(tartci_admission_clean "$REPO" "$selected_labels")"; then
+    if precheck_json="$(tartci_admission_clean_macos "$REPO" "$selected_labels")"; then
       precheck_rc=0
     else
       precheck_rc=$?
+      tartci_release_unused_macos_slot
     fi
     # One rolling envelope per lane: the reason now travels in the event, so
     # this is a fallback copy and must not grow a file per attempt.
@@ -3818,7 +3827,7 @@ run_one(){
       event admission_check "repo=$REPO labels=$selected_labels source=parallel age=${BOUNDARY_ADMISSION_AGE}s"
     else
       event admission_check "repo=$REPO labels=$selected_labels source=boundary"
-      if admission_json="$(tartci_admission_clean "$REPO" "$selected_labels")"; then
+      if admission_json="$(tartci_admission_clean_macos "$REPO" "$selected_labels")"; then
         admission_rc=0
       else
         admission_rc=$?
@@ -3841,8 +3850,10 @@ run_one(){
         "rc=$admission_rc unregistered=true $admission_detail"
       [ "${PRECHECK_OVERLAP_RUN:-0}" != 1 ] || tartci_precheck_overlap_note_refusal "$admission_rc" boundary
       note "[$i] Shipyard admission $([ "$admission_rc" -eq 3 ] && printf deferred || printf failed) at the JIT boundary — discarding unregistered VM and backing off ($admission_detail)"
-      discard_current_vm
-      tartci_release_vm_lease
+      if discard_current_vm; then
+        tartci_release_unused_macos_slot
+        tartci_release_vm_lease
+      fi
       return "$admission_rc"
     fi
   fi
@@ -4153,6 +4164,7 @@ if [ "$LOOP" = 1 ]; then
   # watchdog's crash-loop signature (lane_crash_loop.py) read it.
   event supervisor_start "pid=$$ runner=$RUNNER_NAME"
   tartci_lane_claim
+  tartci_publish_startup_macos_cap || note "could not publish macOS startup cap"
   heartbeat loop
   while true; do
     if [ -n "$CURRENT_VM" ]; then
@@ -4439,6 +4451,7 @@ if [ "$LOOP" = 1 ]; then
       # shellcheck disable=SC2034 # read by tartci_vm_dhcp_cancel (vm-dhcp.lib.sh)
       VM_DHCP_PROBE_BLOCKED_BY=""
       run_one "$i" "$selected_labels" "$selected_tier" || run_rc=$?
+      tartci_release_unused_macos_slot
       # A boot that a short-job-first event stood for and that ran no job.
       ! declare -F tartci_slot_priority_short_outcome >/dev/null \
         || tartci_slot_priority_short_outcome "" "" no_job
@@ -4541,11 +4554,6 @@ if [ "$LOOP" = 1 ]; then
       # each time (tartci_guest_proxy_backoff_secs), up to 300 s.
       if [ "$run_rc" = 0 ]; then heartbeat loop; else heartbeat backoff; sleep "$(tartci_guest_proxy_backoff_secs "$POLL")"; fi
       CURRENT_LABELS="$LABELS"
-      # A denied warm hand-off leaves the VM parked on its own reservation.
-      if [ -z "$WARM_VM" ] || [ "$resv" != "$WARM_RESV" ]; then
-        rm -f "$resv" 2>/dev/null || true
-      fi
-      CURRENT_RESV=""
     elif [ "$sp" -eq 1 ]; then
       # Outranked for the free slot by a lane that can boot now. Still demand
       # this lane saw and did not place, so it is sampled like slot_full. Its
@@ -4653,6 +4661,7 @@ else
     || die "storage health refused one-shot admission"
   tartci_pool_admission_open || die "pool $(tartci_pool_read_state): refusing one-shot admission"
   ! declare -F tartci_host_mode_apply >/dev/null || tartci_host_mode_apply
+  tartci_publish_startup_macos_cap || note "could not publish macOS startup cap"
   # Loop mode claims the host-wide Apple guest slot before calling run_one.
   # --once enters run_one directly, so make the same atomic reservation here;
   # the inventory value is bounded and must be numeric before it can be used.
@@ -4680,6 +4689,7 @@ else
   note "ephemeral macOS runner ONCE; golden=$GOLDEN labels=$selected_labels workflow_tier=$selected_tier"
   run_rc=0
   run_one 1 "$selected_labels" "$selected_tier" || run_rc=$?
+  tartci_release_unused_macos_slot
   ! declare -F tartci_runner_breaker_after_run >/dev/null || tartci_runner_breaker_after_run
   # --once has no loop-tail accounting pass. Release a granted probe when the
   # one-shot turn returned before cloning, exactly as loop mode does.

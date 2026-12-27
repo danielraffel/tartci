@@ -26,6 +26,21 @@ VALID_ROLES = ("dedicated-builder", "dev-overflow", "light")
 PER_COMPILE_JOB_MEM_MB = 1536
 
 
+def read_macos_cap(cap_file: Path) -> int | None:
+    # Match the runner's live cap file and the macOS guest ceiling.
+    try:
+        digits = "".join(ch for ch in cap_file.read_text() if ch in "0123456789")[:2]
+        if digits and int(digits) >= 1:
+            return min(int(digits), 2)
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+
+def effective_macos_cap(cap_file: Path, default: int = 2) -> int:
+    return read_macos_cap(cap_file) or max(1, min(default, 2))
+
+
 @dataclass(frozen=True)
 class RoleDefaults:
     headroom_cores: int
