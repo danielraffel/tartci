@@ -7624,6 +7624,34 @@ class AnchorCanaryAndRefusalReadTests(Base):
     def test_a_missing_class_in_the_canary_is_not_enough(self) -> None:
         self.assertIn("refuses untried", self.canary(["m1"], {"m1": self.row(("other",))}))
 
+    # What m3 (host id studio) and m5studio had installed on 2026-12-28.
+    ANCHOR_CLASSES = ("pulp-build-merge-group", "pulp-build-pr-head", "pulp-release-pr-gate",
+                      "pulp-release-tagged", "vellum-build-macos",
+                      "vellum-build-macos-merge-group", "vellum-sterile-consumer")
+
+    @testing_support.requires_tomllib
+    def test_an_anchors_profile_asks_for_no_class_only_it_would_try(self) -> None:
+        """A class no other host serves keeps an anchor from every later update.
+
+        The two anchors sat 10 and 19 commits behind for one that no job used.
+        Add a class to ANCHOR_CLASSES once the anchors have it installed.
+        """
+        self.cfg.installed_profile.write_text("[[lane]]\nid = \"lane\"\n" + "".join(
+            f"[[lane.tier]]\nlabel = \"{name}\"\n" for name in self.ANCHOR_CLASSES))
+        with mock.patch.object(su, "published_hosts", return_value=[]):
+            for me, name in (("studio", "m3"), ("m5studio", "m5studio")):
+                profile = ROOT / "profiles" / f"{name}-macos-fleet.toml"
+                with self.subTest(host=me):
+                    self.assertIsNone(su.anchor_canary_reason(
+                        self.cfg, self.sys, me, self.TARGET, profile))
+                    # Control: one class more is refused by name.
+                    more = Path(self.cfg.installed_profile).with_name("more.toml")
+                    more.write_text(testing_support.with_release_class(profile.read_text())
+                                    if name == "m5studio" else
+                                    profile.read_text().replace("vellum-sterile-consumer", "x-class"))
+                    self.assertIn("refuses untried lane class(es)", su.anchor_canary_reason(
+                        self.cfg, self.sys, me, self.TARGET, more))
+
     def test_corrupt_local_refusal_file_fails_closed(self) -> None:
         self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
         (self.cfg.state_dir / su.FLEET_REFUSALS_NAME).write_text("{not json")

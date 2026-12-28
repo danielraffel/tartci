@@ -29,6 +29,27 @@ REASON = "needs tomllib (Python 3.11+); the hosts' /usr/bin/python3 is 3.9"
 requires_tomllib = unittest.skipUnless(HAVE_TOMLLIB, REASON)
 
 
+RELEASE_CLASS = "vellum-build-macos-release"
+
+
+def with_release_class(profile_text: str) -> str:
+    """A host profile whose first Vellum lane also serves a release class.
+
+    No checked-in profile serves one, so the tests of last_slot_yield's
+    release_labels add it here: the first tier of the lane, and the list.
+    """
+    tier = '[[lane.tier]]\nlabel = "vellum-sterile-consumer"\n'
+    end = "] }\nmin_queued_age_seconds"
+    if tier not in profile_text or profile_text.count(end) != 1:
+        raise AssertionError("the profile's Vellum lane no longer has the expected shape")
+    labels = "".join(f'  "{label}",\n' for label in (
+        "self-hosted", "macOS", "ARM64", "pulp-build", "pulp-build-vm", "pulp-build-merge-group"))
+    return profile_text.replace(
+        end, "], release_labels = [\n" + labels + end).replace(
+        tier, f'[[lane.tier]]\nlabel = "{RELEASE_CLASS}"\n'
+        'workflow = "Locked macOS GPU proof"\nrunner_group_id = 8\n\n' + tier, 1)
+
+
 def skip_module_without_tomllib() -> None:
     """Skip the importing test module under Python < 3.11 (call before its imports)."""
     if not HAVE_TOMLLIB:

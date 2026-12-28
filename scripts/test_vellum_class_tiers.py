@@ -40,7 +40,7 @@ PR_FIRST_HOSTS: tuple = ()
 # the larger forced-discovery share that covers its peak holds.
 YIELD_HOSTS = ("m3",)
 STERILE = "vellum-sterile-consumer"
-RELEASE = "vellum-build-macos-release"
+RELEASE = testing_support.RELEASE_CLASS
 MERGE_GROUP = "vellum-build-macos-merge-group"
 PR_HEAD = "vellum-build-macos"
 WORKFLOW = "Locked macOS GPU proof"
@@ -73,12 +73,10 @@ class ProfileTests(unittest.TestCase):
                     classes = (MERGE_GROUP, PR_HEAD)
                 self.assertEqual([(t["label"], t["workflow"], t["runner_group_id"])
                                   for t in lane["tier"]],
-                                 # m1 leaves the release tag's proof to the others.
-                                 ([] if host == "m1" else [(RELEASE, WORKFLOW, 8)])
-                                 + [(STERILE, WORKFLOW, 8)]
+                                 [(STERILE, WORKFLOW, 8)]
                                  + [(c, WORKFLOW, 8) for c in classes])
                 # No class label in the base: a runner carries exactly one.
-                for label in (RELEASE, STERILE, MERGE_GROUP, PR_HEAD):
+                for label in (STERILE, MERGE_GROUP, PR_HEAD):
                     self.assertNotIn(label, lane["labels"])
                 # Every proof queues a journey as it ends: rescan after any serve,
                 # except on m1, whose 300 s minimum queue age hides a fresh journey.
@@ -93,7 +91,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_m5studio_serves_merge_group_before_pr_head(self) -> None:
         self.assertEqual([t["label"] for t in vellum_lane("m5studio")["tier"]],
-                         [RELEASE, STERILE, MERGE_GROUP, PR_HEAD])
+                         [STERILE, MERGE_GROUP, PR_HEAD])
 
     def test_rendered_lane_registers_one_class_per_tier(self) -> None:
         import plistlib
@@ -103,7 +101,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(env["TARTCI_RUNNER_LABELS"],
                          "self-hosted,macOS,ARM64,vellum-host-m5studio")
         self.assertEqual(env["TARTCI_RUNNER_WORKFLOW_TIERS"].splitlines(),
-                         [f"{RELEASE}|{WORKFLOW}", f"{STERILE}|{WORKFLOW}", f"{MERGE_GROUP}|{WORKFLOW}",
+                         [f"{STERILE}|{WORKFLOW}", f"{MERGE_GROUP}|{WORKFLOW}",
                           f"{PR_HEAD}|{WORKFLOW}"])
         self.assertEqual(env["TARTCI_JOB_CLAIM_LABELS"], "self-hosted,macOS,ARM64")
         self.assertEqual(env["TARTCI_REFRESH_AFTER_EVERY_SERVE"], "1")
@@ -486,12 +484,12 @@ class RefreshAfterEveryServeTests(unittest.TestCase):
             "TARTCI_REFRESH_AFTER_EVERY_SERVE=1 "
             f"refresh_after_serve 1 \"$LABELS,{MERGE_GROUP}\""), "1")
 
-    def test_the_real_tier_order_refreshes_after_every_class_but_the_journey(self) -> None:
-        """The rule is the class, not its place: the release tag's proof is the
-        first class on these lanes and queues a journey as it ends."""
+    def test_every_class_but_the_journey_refreshes(self) -> None:
+        """The rule is the class, not its place: a release tag's proof served
+        ahead of the journey queues a journey as it ends."""
         for host in REFRESH_HOSTS:
-            tiers = [t["label"] for t in vellum_lane(host)["tier"]]
-            self.assertEqual(tiers[:2], [RELEASE, STERILE], host)
+            tiers = [RELEASE] + [t["label"] for t in vellum_lane(host)["tier"]]
+            self.assertEqual(tiers[1], STERILE, host)
             config = "\\n".join(tiers)
             for label in tiers:
                 with self.subTest(host=host, served=label):

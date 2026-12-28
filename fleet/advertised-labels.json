@@ -9,7 +9,7 @@
       "profiles/m5-macos-fleet.toml",
       "profiles/m5studio-macos-fleet.toml"
     ],
-    "profiles_sha256": "7eeb244683544a04fd62c8627d1ec528f1a93b149062b0a1d3531e07ae6edefa"
+    "profiles_sha256": "f23bf0b79b1b7819ca8eaa50f7876bcecae05844148b4827c59247b13b648434"
   },
   "registrations": [
     {
@@ -286,24 +286,6 @@
       "lane": "vellum-gate",
       "repo": "Generous-Corp/vellum",
       "assignment_mode": "legacy",
-      "class_label": "vellum-build-macos-release",
-      "labels": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "vellum-host-m3",
-        "vellum-build-macos-release"
-      ],
-      "workflows": [
-        "Locked macOS GPU proof"
-      ]
-    },
-    {
-      "profile": "m3-macos-fleet",
-      "host_id": "studio",
-      "lane": "vellum-gate",
-      "repo": "Generous-Corp/vellum",
-      "assignment_mode": "legacy",
       "class_label": "vellum-sterile-consumer",
       "labels": [
         "self-hosted",
@@ -347,24 +329,6 @@
         "ARM64",
         "vellum-host-m3",
         "vellum-build-macos"
-      ],
-      "workflows": [
-        "Locked macOS GPU proof"
-      ]
-    },
-    {
-      "profile": "m3-macos-fleet",
-      "host_id": "studio",
-      "lane": "vellum-gate-pr",
-      "repo": "Generous-Corp/vellum",
-      "assignment_mode": "legacy",
-      "class_label": "vellum-build-macos-release",
-      "labels": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "vellum-host-m3",
-        "vellum-build-macos-release"
       ],
       "workflows": [
         "Locked macOS GPU proof"
@@ -500,24 +464,6 @@
       "workflows": [
         "build",
         "protected macOS build"
-      ]
-    },
-    {
-      "profile": "m5-macos-fleet",
-      "host_id": "m5",
-      "lane": "vellum-gate",
-      "repo": "Generous-Corp/vellum",
-      "assignment_mode": "legacy",
-      "class_label": "vellum-build-macos-release",
-      "labels": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "vellum-host-m5",
-        "vellum-build-macos-release"
-      ],
-      "workflows": [
-        "Locked macOS GPU proof"
       ]
     },
     {
@@ -688,24 +634,6 @@
       "workflows": [
         "build",
         "protected macOS build"
-      ]
-    },
-    {
-      "profile": "m5studio-macos-fleet",
-      "host_id": "m5studio",
-      "lane": "vellum-gate",
-      "repo": "Generous-Corp/vellum",
-      "assignment_mode": "legacy",
-      "class_label": "vellum-build-macos-release",
-      "labels": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "vellum-host-m5studio",
-        "vellum-build-macos-release"
-      ],
-      "workflows": [
-        "Locked macOS GPU proof"
       ]
     },
     {
