@@ -2354,7 +2354,9 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             quiet is not None
             and not getattr(args, "quiet_exempt", False)
             and priority < cfg["gate_priority"]
-            and build_class in ("background", "interactive", "check")
+            # A build that names no class is still a build. A VM lease is not
+            # one: it can carry a required check, and the pool switch stops it.
+            and (build_class is not None or not is_vm_kind(args.kind))
         ):
             until = quiet["until"]
             reason_text = quiet["reason"]
