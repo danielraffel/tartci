@@ -1482,6 +1482,7 @@ fair_share_demand_probe(){
   tartci_heartbeat_keepalive_start
   selection="$(select_work)"
   tartci_heartbeat_keepalive_stop
+  LEASE_WAIT_SELECTION="$selection"
   IFS='|' read -r fq flabels ftier <<< "$selection"
   tartci_fair_share_demand_seen "$fq" "$flabels" "$(fair_share_detail_file "$ftier")"
   case "$fq" in ''|*[!0-9]*) ;; *) event fair_share_demand_probe "queued=$fq labels=$flabels tier=$ftier" ;; esac
@@ -1510,6 +1511,102 @@ fair_share_hold_probe(){
   tartci_fair_share_demand_seen "$fq" "$flabels" "$(fair_share_detail_file "$ftier")"
   event fair_share_hold_probe "queued=$fq labels=$flabels tier=$ftier"
   return 0
+}
+
+# rank_selection <queued> <labels> <tier>: sets SLOT_RANK_LABELS and
+# SLOT_RANK_TIER, the class this lane is ranked (and yields) as while it wants a
+# slot for that selection. It is the selected class, with one exception.
+#
+# A lane that serves a short job's class first (a journey of two minutes ahead
+# of a proof of forty) selects that class whenever such a job is queued. When
+# the job is not a merge group's, the lane would rank as `other` (or as
+# `pull_request`) although its next job is a merge group's, and the merge-group
+# job would lose its place on the host to every other repository's. So a lane
+# whose selected class holds nothing but declared short jobs, the oldest not a
+# merge group's, is ranked as its next class with queued work when that is a
+# merge group's. The lane still boots the short job first: that costs the merge
+# group minutes, where the reverse would cost the short job, which may gate a
+# release, a whole proof. Only the next class counts: with a pull request's
+# proof in between, the merge-group job is not what follows.
+#
+# One more scan, only while such a short job is selected; it shares the
+# discovery snapshot. Any doubt keeps the selected class. Must run in the
+# supervisor's own shell.
+SLOT_RANK_LABELS=""
+SLOT_RANK_TIER=0
+rank_selection(){
+  local q="$1" labels="$2" selected="$3" tier_labels tier=0 next_q was="$SLOT_RANK_LABELS"
+  SLOT_RANK_LABELS="$labels"
+  SLOT_RANK_TIER="$selected"
+  [ -n "${TARTCI_SHORT_JOBS:-}" ] && [ -n "$TIER_LABELS_CONFIG" ] || return 0
+  [ "$ASSIGNMENT_MODE" != event-class-v2 ] || return 0
+  printf '%s|%s' "$q" "$selected" | grep -qxE '[1-9][0-9]*\|[0-9]+' || return 0
+  tartci_slot_priority_enabled || return 0
+  case "$(tartci_slot_priority_demand "$selected")" in
+    "other short"|"pull_request short") ;;
+    *) return 0 ;;
+  esac
+  while IFS= read -r tier_labels; do
+    [ -n "$tier_labels" ] || continue
+    if [ "$tier" -gt "$selected" ]; then
+      next_q="$(tier_queued_work "$tier_labels" 0)" || return 0
+      printf '%s' "$next_q" | grep -qxE '[0-9]+' || return 0
+      if [ "$next_q" -gt 0 ]; then
+        case "$(tartci_slot_priority_demand "$tier")" in "merge_group "*) ;; *) return 0 ;; esac
+        SLOT_RANK_LABELS="$LABELS,$tier_labels"
+        SLOT_RANK_TIER="$tier"
+        [ "$was" = "$SLOT_RANK_LABELS" ] || event slot_rank_carried \
+          "short job selected (labels=$labels tier=$selected); ranked as the waiting merge-group job (labels=$SLOT_RANK_LABELS tier=$tier)"
+        return 0
+      fi
+    fi
+    tier=$((tier + 1))
+  done <<< "$TIER_LABELS_CONFIG"
+}
+
+# A lane whose lease does not fit never reaches the scan, so a lane that began
+# waiting for cores straight after a job had no slot-priority intent: the next
+# freed slot went to a job queued after its own. While lease_fit says not_now,
+# scan at once when the wait begins and then every
+# TARTCI_SLOT_PRIORITY_WAIT_SCAN_SECS (default 180, below the 300 s after which
+# demand detail reads as unknown), and record the class for
+# tartci_slot_priority_lease_wait, which writes the intent with the job's own
+# queue time. Only a scan made during the wait proves demand: a detail file left
+# by an earlier scan may describe the job this lane has just run. No queued work,
+# or a class whose JIT admission is blocked, withdraws the intent; a failed scan
+# creates none and is retried after 60 s.
+SLOT_WAIT_SCAN_AT=0
+LEASE_WAIT_SELECTION=""
+slot_priority_wait_scan(){
+  local now selection q labels tier group every="${TARTCI_SLOT_PRIORITY_WAIT_SCAN_SECS:-180}"
+  tartci_slot_priority_enabled || return 0
+  [ "${LEASE_FIT_LAST_VERDICT:-}" = not_now ] || return 0
+  case "$every" in ''|*[!0-9]*|0) every=180 ;; esac
+  now="$(date +%s)"
+  [ $((now - SLOT_WAIT_SCAN_AT)) -ge "$every" ] || return 0
+  SLOT_WAIT_SCAN_AT="$now"
+  # The fair-share probe may have scanned in this same pass.
+  selection="$LEASE_WAIT_SELECTION"
+  tartci_heartbeat_keepalive_start
+  [ -n "$selection" ] || selection="$(select_work)"
+  IFS='|' read -r q labels tier <<< "$selection"
+  if ! printf '%s' "$q" | grep -qxE '[0-9]+'; then
+    tartci_heartbeat_keepalive_stop
+    SLOT_WAIT_SCAN_AT=$((now - every + 60))
+    return 0
+  fi
+  if [ "$q" -gt 0 ]; then
+    group="$(runner_group_id_for_tier "$tier")" || group=""
+    if [ -n "$group" ] && ! jit_admission_denied "$group" "$labels"; then
+      rank_selection "$q" "$labels" "$tier"
+      _tartci_slot_priority_mark "$SLOT_RANK_LABELS" "$SLOT_RANK_TIER"
+      event slot_priority_wait_scan "queued=$q labels=$labels tier=$tier ranked_tier=$SLOT_RANK_TIER"
+      tartci_heartbeat_keepalive_stop
+      return 0
+    fi
+  fi
+  tartci_heartbeat_keepalive_stop
+  tartci_slot_priority_withdraw
 }
 
 select_work(){
@@ -1787,7 +1884,9 @@ yield_labels_for_selection(){
     esac
   fi
   if [ -n "$YIELD_LABELS_MERGE_GROUP" ]; then
-    case ",${selected_labels:-$LABELS}," in
+    # SLOT_RANK_LABELS: a short job selected ahead of a waiting merge group's
+    # does not widen the yield (rank_selection).
+    case ",${selected_labels:-$LABELS},${SLOT_RANK_LABELS:-}," in
       *-merge-group,*) printf '%s\n' "$YIELD_LABELS_MERGE_GROUP"; return 0 ;;
     esac
     if selection_has_merge_group_demand; then
@@ -4242,17 +4341,22 @@ if [ "$LOOP" = 1 ]; then
       # A lane whose acquire was denied is still waiting for exactly this
       # capacity: keep its ranked waiter alive (bounded; no-op when off).
       tartci_vm_lease_waiter_hold
+      LEASE_WAIT_SELECTION=""
       # Fair share: a lane held off by the lease budget never scans, so its
       # clock could never start; one throttled scan starts it. A starved lane
       # then stays visible to other repositories.
       fair_share_demand_probe
       tartci_fair_share_wait "${TARTCI_QUEUE_LANE_ID:-$RUNNER_NAME-$SLOT}" tart-macos-vm tart-macos
-      # Waiting for lease capacity it still wants the next slot, so its slot
-      # priority intent stays fresh; a lease that never fits withdraws it.
+      # Waiting for lease capacity it still wants the next slot: scan for the
+      # job it wants one for, then write or refresh its slot priority intent. A
+      # lease that never fits withdraws it.
+      slot_priority_wait_scan
       tartci_slot_priority_lease_wait
       sleep "$POLL"
       continue
     fi
+    # The next lease wait is a new one: it scans at once.
+    SLOT_WAIT_SCAN_AT=0
     # The scan can outlast the heartbeat staleness window; keep this lane's
     # current phase fresh until the next heartbeat (heartbeat-keepalive.lib.sh).
     tartci_heartbeat_keepalive_start
@@ -4345,6 +4449,7 @@ if [ "$LOOP" = 1 ]; then
     # about) to decide whether to yield a slot we wouldn't use anyway. Stays 0
     # when there's no work, and the feature is off entirely for the gate runner.
     p=0
+    rank_selection "$q" "$selected_labels" "$selected_tier"
     if [ "${q:-0}" -gt 0 ]; then
       p="$(yield_demand)"
       fair_share_note_yield_lifted
@@ -4400,7 +4505,7 @@ if [ "$LOOP" = 1 ]; then
     sp=0
     if [ "${q:-0}" -gt 0 ] && { [ "${p:-0}" -eq 0 ] || [ "${yb:-0}" -gt 0 ]; } \
        && [ "${hh:-0}" -eq 0 ] && [ "$ws" -eq 0 ] && [ -z "$WARM_VM" ]; then
-      tartci_slot_priority_gate "$cap" "$r" "$selected_labels" "$selected_tier" || sp=1
+      tartci_slot_priority_gate "$cap" "$r" "$SLOT_RANK_LABELS" "$SLOT_RANK_TIER" || sp=1
     fi
     # PR-class yield (opt-in, pr-class-yield.lib.sh): a PR-class claim makes one
     # fresh read for the repository's queued merge-group runs and, when one is

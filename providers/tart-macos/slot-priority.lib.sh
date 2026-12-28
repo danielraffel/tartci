@@ -27,8 +27,10 @@
 # when that frees), and withdrawn on every other path that stops wanting one.
 #
 # Non-preemptive: this only decides who takes a FREE slot; it never touches a
-# running VM, a lease or a reservation. It makes no GitHub call: the event class
-# and queue age come from the scan the lane already made (--detail-file).
+# running VM, a lease or a reservation. This file makes no GitHub call: the event
+# class and queue age come from the lane's scans (--detail-file); runner.sh adds
+# one while the lane waits for cores (slot_priority_wait_scan) and one while a
+# short job is selected ahead of a merge group's (rank_selection).
 # Every failure claims first-come.
 
 SLOT_PRIORITY_DEFER_SINCE=0
@@ -146,13 +148,23 @@ _tartci_slot_priority_decide(){
     </dev/null 2>/dev/null || true
 }
 
+# `<event class> <short|long>` of a tier's last scan: the class of its oldest
+# queued job, and `short` when every job it counted is a declared short job.
+# `unknown long` without a fresh detail file.
+tartci_slot_priority_demand(){
+  python3 "$TARTCI_ROOT/scripts/slot_priority.py" demand --demand-file \
+    "$(tartci_slot_priority_detail_file "$(tartci_slot_priority_key "$1")")" \
+    </dev/null 2>/dev/null || true
+}
+
 # A lane waiting on lease capacity (lease-fit not_now) still wants the next slot
 # for the class it last asked for: keep its intent fresh, with no free slot to
 # decide on. Anything else the lease-fit gate says withdraws it.
 tartci_slot_priority_lease_wait(){
   tartci_slot_priority_enabled || return 0
-  # Only an intent that already exists is kept; a lease wait proves no demand,
-  # so it never creates one.
+  # A lease wait proves no demand by itself: only an intent that already exists,
+  # or a class a scan made during the wait has marked (runner.sh
+  # slot_priority_wait_scan), is written.
   if [ "${LEASE_FIT_LAST_VERDICT:-}" = not_now ] && [ "$SLOT_PRIORITY_HAS_INTENT" = 1 ] \
      && [ -n "$SLOT_PRIORITY_LAST_LABELS" ]; then
     _tartci_slot_priority_mark "$SLOT_PRIORITY_LAST_LABELS" "$SLOT_PRIORITY_LAST_TIER"
