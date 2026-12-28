@@ -34,7 +34,8 @@ SHORT = "example-journey"
 MERGE = "example-build-merge-group"
 PR = "example-build"
 SHORT_JOBS = "Proof|journey"
-FUNCTIONS = ("select_work", "rank_selection", "slot_priority_wait_scan",
+FUNCTIONS = ("tier_workflow_args", "tier_force_once", "select_work", "next_selection",
+             "fair_share_hold_probe", "rank_selection", "slot_priority_wait_scan",
              "fair_share_demand_probe", "fair_share_detail_file",
              "selection_has_merge_group_demand", "yield_labels_for_selection")
 
@@ -87,6 +88,7 @@ set -euo pipefail
 TARTCI_ROOT={str(ROOT)!r}; STATE_DIR={str(state)!r}
 RUNNER_NAME=lane-r; SLOT=1; REPO=example/a; TARTCI_QUEUE_LANE_ID=me-lane; POLL=0
 LABELS=self-hosted,x; ASSIGNMENT_MODE=legacy; WORKFLOW_TIERS=configured
+SCAN_REFRESH_NEXT=0; SCAN_REFRESH_RUN=""; FAIR_SHARE_HOLD_PROBE_AT=0
 TIER_LABELS_CONFIG=$'{chr(10).join(tiers)}'
 TARTCI_SHORT_JOBS={short_jobs!r}
 YIELD_LABELS=wide; YIELD_LABELS_MERGE_GROUP=narrow; YIELD_LABELS_RELEASE=""
@@ -113,6 +115,9 @@ tartci_claim_delay_seconds(){{ echo 0; }}
 source {str(LIB)!r}
 tier_queued_work(){{
   echo "$1" >> {str(self.scans)!r}
+  [ "${{2:-0}}" != 1 ] || : > "{state}/refreshed"
+  # `newer`: the jobs are newer than the shared snapshot until a forced scan.
+  [ ! -f "{fixtures}/newer" ] || [ -f "{state}/refreshed" ] || {{ echo 0; return 0; }}
   [ -f "{fixtures}/$1" ] || {{ echo 0; return 0; }}
   [ ! -f "{fixtures}/$1.json" ] \\
     || cp "{fixtures}/$1.json" "$(tartci_slot_priority_detail_file "$1")"
@@ -242,6 +247,41 @@ class LeaseWaitTests(LoopTests):
             "tartci_fair_share_enabled(){ return 0; }; TARTCI_FAIR_DEMAND_SINCE=0"))
         self.assertEqual(self.scans.read_text().split(), [SHORT, MERGE])
         self.assertEqual(self.wish()["event_class"], "merge_group")
+
+
+class JobQueuedAsTheLastOneEndedTests(LoopTests):
+    """A proof queues its journey as it ends, so the shared snapshot is older than it."""
+
+    QUEUE = {SHORT: (job("merge_group", 30, True),)}
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.root / "queue").mkdir()
+        (self.root / "queue" / "newer").write_text("")
+
+    def test_the_wait_after_a_served_job_sees_it(self) -> None:
+        served = "SCAN_REFRESH_NEXT=1; SCAN_REFRESH_RUN=7"
+        fair = served + "; tartci_fair_share_enabled(){ return 0; }; TARTCI_FAIR_DEMAND_SINCE=0"
+        for name, preset in (("wait scan", served), ("fair-share probe first", fair)):
+            with self.subTest(name):
+                (self.root / "state" / "refreshed").unlink(missing_ok=True)
+                self.lane("lease_wait", queue=self.QUEUE, preset=preset)
+                self.assertEqual(self.wish()["event_class"], "merge_group")
+        # Control, same instrument: with no job served the snapshot is trusted.
+        (self.root / "state" / "refreshed").unlink()
+        self.lane("lease_wait", queue=self.QUEUE, preset=(
+            f"rm -f {str(self.store / 'slot-intents.json')!r}"))
+        self.assertIsNone(self.wish())
+
+    def test_the_probe_before_a_fair_share_yield_sees_it(self) -> None:
+        for served, seen in ((1, 1), (0, 0)):
+            with self.subTest(served=served):
+                (self.root / "state" / "refreshed").unlink(missing_ok=True)
+                out = self.lane("fair_share_hold_probe; echo \"$SCAN_REFRESH_NEXT\"",
+                                queue=self.QUEUE, preset=f"SCAN_REFRESH_NEXT={served}")
+                self.assertEqual(out.split(), ["0"])
+                self.assertIn(f"fair_share_hold_probe|queued={seen} ", self.log())
+                self.events.unlink()
 
 
 class ShortJobTests(LoopTests):

@@ -691,7 +691,9 @@ default `off`) ranks the lanes on one host that want the next free slot
   freed in that time went to a merge-group job queued later than its own. No
   queued work, or a class with blocked JIT admission, withdraws the intent; a
   failed scan creates none and is retried after 60 s. A detail file left by an
-  earlier scan is never taken as demand.
+  earlier scan is never taken as demand. The first such look after a served job
+  skips the scan caches, as the ordinary one does (`refresh_after_serve`): a job
+  that the served one queued as it ended is newer than the shared snapshot.
 - **A short job does not hide a merge-group job**: a lane that lists a short
   job's class first (`short_jobs`) selects that class whenever such a job is
   queued. When every job counted there is a declared short job and the oldest is

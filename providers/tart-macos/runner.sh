@@ -1480,7 +1480,11 @@ fair_share_demand_probe(){
   [ $((now - FAIR_SHARE_PROBE_AT)) -ge "${TARTCI_FAIR_SHARE_PROBE_SECS:-300}" ] || return 0
   FAIR_SHARE_PROBE_AT="$now"
   tartci_heartbeat_keepalive_start
-  selection="$(select_work)"
+  # The first look after a served job skips the scan caches here too: the job
+  # that one queued as it ended is newer than the shared snapshot
+  # (refresh_after_serve).
+  selection="$(SCAN_PRIORITY_RUN="${SCAN_REFRESH_RUN:-}" next_selection "${SCAN_REFRESH_NEXT:-0}")"
+  SCAN_REFRESH_NEXT=0
   tartci_heartbeat_keepalive_stop
   LEASE_WAIT_SELECTION="$selection"
   IFS='|' read -r fq flabels ftier <<< "$selection"
@@ -1505,7 +1509,11 @@ fair_share_hold_probe(){
   fi
   FAIR_SHARE_HOLD_PROBE_AT="$now"
   tartci_heartbeat_keepalive_start
-  selection="$(select_work)"
+  # The first look after a served job skips the scan caches here too: the job
+  # that one queued as it ended is newer than the shared snapshot
+  # (refresh_after_serve).
+  selection="$(SCAN_PRIORITY_RUN="${SCAN_REFRESH_RUN:-}" next_selection "${SCAN_REFRESH_NEXT:-0}")"
+  SCAN_REFRESH_NEXT=0
   tartci_heartbeat_keepalive_stop
   IFS='|' read -r fq flabels ftier <<< "$selection"
   tartci_fair_share_demand_seen "$fq" "$flabels" "$(fair_share_detail_file "$ftier")"
@@ -1588,7 +1596,10 @@ slot_priority_wait_scan(){
   # The fair-share probe may have scanned in this same pass.
   selection="$LEASE_WAIT_SELECTION"
   tartci_heartbeat_keepalive_start
-  [ -n "$selection" ] || selection="$(select_work)"
+  if [ -z "$selection" ]; then
+    selection="$(SCAN_PRIORITY_RUN="${SCAN_REFRESH_RUN:-}" next_selection "${SCAN_REFRESH_NEXT:-0}")"
+    SCAN_REFRESH_NEXT=0
+  fi
   IFS='|' read -r q labels tier <<< "$selection"
   if ! printf '%s' "$q" | grep -qxE '[0-9]+'; then
     tartci_heartbeat_keepalive_stop
