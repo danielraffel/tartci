@@ -4406,7 +4406,11 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   and still claims first-come; on logs `slot_priority_deferred` and skips the
   claim for one poll, at most `TARTCI_SLOT_PRIORITY_MAX_DEFER_SECS` (default
   300) in a row. Intents live in `slot-intents.json` beside `leases.json`
-  (`scripts/slot_priority.py status`). Full rules and limits:
+  (`scripts/slot_priority.py status`). A lane waiting for cores scans when the
+  wait begins and every `TARTCI_SLOT_PRIORITY_WAIT_SCAN_SECS` (default 180) and
+  keeps its intent (`slot_priority_wait_scan`); a lane that selected a short job
+  ahead of a waiting merge-group job is ranked as the merge-group job
+  (`slot_rank_carried`). Full rules and limits:
   `docs/assignment-v2-rollout.md`, "Slot priority".
 - **PR-head yield to another repository's merge group (per lane slot,
   opt-in)**: `[[lane]] yield_pr_head_to = [{ repo = "OWNER/REPO", class =
@@ -5319,11 +5323,12 @@ Each lane logs `host_mode mode=...` when it sees a change. The runner breaker
 below applies in every mode.
 
 **Quiet window for a measurement.** `tartci host quiet on --until 45m
---reason "audio measurement"` atomically refuses new background and interactive
-agent leases at the TartCI lease broker. Gate leases and already-granted leases
-continue. The measurement command may opt in with `leased-build --quiet-exempt`.
-Check or end the window with `tartci host quiet status --json` and `tartci host
-quiet off`. The state expires at its deadline.
+--reason "audio measurement"` atomically refuses new build leases below gate
+priority at the TartCI lease broker, also those that name no `--class`. Gate
+leases, VM leases and already-granted leases continue; to keep new VMs off the
+host as well, take it out of the pool with `tartci pool`. The measurement
+command may opt in with `leased-build --quiet-exempt`. Check or end the window
+with `tartci host quiet status --json` and `tartci host quiet off`. The state expires at its deadline.
 
 **Overflow mode: take only work that has already waited.** Add one line under
 `[host]` in the host's fleet profile and re-install the profile:
