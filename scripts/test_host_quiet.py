@@ -40,11 +40,14 @@ class HostQuietTests(unittest.TestCase):
                               capture_output=True, text=True, check=False)
 
     def acquire(self, lease_id: str, *extra: str) -> subprocess.CompletedProcess[str]:
+        return self.acquire_as(lease_id, "agent-build", "build", "--class", "background", *extra)
+
+    def acquire_as(self, lease_id: str, kind: str, priority: str, *extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(LEASES), "acquire", "--store-dir", str(self.home / "leases"),
-             "--capacity", "8", "--capacity-mem-mb", "0", "--id", lease_id,
-             "--cores", "1", "--priority", "build", "--class", "background",
-             "--kind", "agent-build", "--pid", str(os.getpid()), "--json", *extra],
+             "--capacity", "8", "--reserved-gate-cores", "2", "--capacity-mem-mb", "0",
+             "--id", lease_id, "--cores", "1", "--kind", kind,
+             "--priority", priority, "--pid", str(os.getpid()), "--json", *extra],
             env=self.env, capture_output=True, text=True, check=False,
         )
 
@@ -58,15 +61,24 @@ class HostQuietTests(unittest.TestCase):
         self.assertEqual(exempt.returncode, 0, exempt.stderr)
         self.assertTrue(json.loads(exempt.stdout)["lease"]["quiet_exempt"])
 
-    def test_gate_is_granted_during_quiet(self) -> None:
+    def test_a_build_that_names_no_class_is_refused_too(self) -> None:
+        before = self.acquire_as("before", "ci-build", "build")
+        self.assertEqual(before.returncode, 0, before.stdout)
         self.assertEqual(self.run_quiet("on", "--until", "1h", "--reason", "measurement").returncode, 0)
-        proc = subprocess.run(
-            [sys.executable, str(LEASES), "acquire", "--store-dir", str(self.home / "leases"),
-             "--capacity", "8", "--capacity-mem-mb", "0", "--id", "gate", "--cores", "1",
-             "--priority", "gate", "--kind", "gate-command", "--pid", str(os.getpid()), "--json"],
-            env=self.env, capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for kind, priority in (("ci-build", "build"), ("ci-build", "99"), ("agent-build", "background")):
+            with self.subTest(kind=kind, priority=priority):
+                refused = self.acquire_as("unclassified", kind, priority)
+                self.assertEqual(refused.returncode, 75, refused.stdout)
+                self.assertEqual(json.loads(refused.stdout)["reason"], "quiet_window")
+        exempt = self.acquire_as("exempt", "ci-build", "build", "--quiet-exempt")
+        self.assertEqual(exempt.returncode, 0, exempt.stdout)
+
+    def test_gate_and_vm_are_granted_during_quiet(self) -> None:
+        self.assertEqual(self.run_quiet("on", "--until", "1h", "--reason", "measurement").returncode, 0)
+        for kind, priority, *extra in (("gate-command", "gate"), ("linux-vm", "vm", "--disk-path", self.tmp.name)):
+            with self.subTest(kind=kind):
+                proc = self.acquire_as(kind, kind, priority, *extra)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_expiry_and_status_json(self) -> None:
         current = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
