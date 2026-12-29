@@ -54,6 +54,8 @@ import time
 from typing import Any, Callable, Optional
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import checkout_outputs  # noqa: E402  (enclosing_checkout)
+import hand_made  # noqa: E402
 import scratch_dirs  # noqa: E402  (remove_tree, size_bytes)
 
 try:
@@ -90,7 +92,6 @@ SETTINGS_KEYS = frozenset({ROOTS_KEY, *KEYS.values()})
 PROTECTED_IDLE_DAYS = 7
 FIND_TIMEOUT_S = 120
 PS_TIMEOUT_S = 60
-LIST_LIMIT = 20
 PROTECTED_RE = re.compile(r"^(w-.*|\.fleet-pass-.*)$")
 
 Runner = Callable[..., Any]
@@ -357,6 +358,9 @@ def scan(settings: dict[str, Any], *, fix: bool, runner: Runner = subprocess.run
             if not idle:
                 keep("protected_lane_recent" if days > settings["idle_days"] else "recent")
                 continue
+            if hand_made.found(path, checkout_outputs.enclosing_checkout(path)) is not None:
+                keep("hand_made_file")
+                continue
             size = scratch_dirs.size_bytes(path, runner)
             if size is None:
                 keep("size_unknown")
@@ -392,8 +396,7 @@ def scan(settings: dict[str, Any], *, fix: bool, runner: Runner = subprocess.run
                     continue
             report["removed"] += 1
             report["removed_bytes"] += size or 0
-            if len(report["removed_paths"]) < LIST_LIMIT:
-                report["removed_paths"].append(str(path))
+            report["removed_paths"].append(str(path))
             verb = "removed" if fix else "would remove"
             log(f"worktree_outputs: {verb} {path} ({(size or 0) / GIB:.1f} GiB, "
                 f"idle >= {days}d, {entry['state']})")

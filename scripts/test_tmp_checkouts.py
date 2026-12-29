@@ -8,6 +8,8 @@ Every fixture is a real git repository under a temp dir standing in for
 from __future__ import annotations
 
 import testing_support  # noqa: E402
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -108,6 +110,19 @@ class GateTests(Fixture):
         # The worktree went through git, so the parent forgot it.
         self.assertNotIn(str(wt), git(self.parent, "worktree", "list"))
         self.assertGreater(report["removed_bytes"], 0)
+
+    def test_every_removed_path_is_listed_and_printed(self) -> None:
+        names = [f"done-{number:02d}" for number in range(tc.LIST_LIMIT + 3)]
+        for name in names:
+            (self.tmp / name / ".git").mkdir(parents=True)
+        report = {"removed": 0, "removed_bytes": 0, "removed_paths": [], "mode": "fix",
+                  "root": str(self.tmp), "kept": {}, "orphaned_paths": [], "broken_paths": []}
+        with contextlib.redirect_stderr(io.StringIO()) as printed:
+            for name in names:
+                tc.count_removed(report, self.tmp / name, 0, None)
+        paths = [str(self.tmp / name) for name in names]
+        self.assertEqual(tc.combine([report], True, 48)["removed_paths"], paths)
+        self.assertEqual([line.split()[2] for line in printed.getvalue().splitlines()], paths)
 
     def test_dry_run_removes_nothing_but_counts(self) -> None:
         clone = self.clone("done-clone")

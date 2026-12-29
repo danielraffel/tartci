@@ -595,6 +595,25 @@ class MainTests(unittest.TestCase):
         code, out = self.run_main("--json", *argv)
         return code, json.loads(out)
 
+    def test_a_pass_keeps_and_counts_the_folders_its_search_time_does_not_reach(self):
+        for name in ("one", "two"):
+            make_build_tree(self.root / name / "build", age_days=400)
+        limits = []
+
+        def slow(*_args, limit_s):
+            limits.append(limit_s)
+            time.sleep(0.05)
+
+        with unittest.mock.patch.object(dr, "HAND_MADE_BUDGET_S", 0.01), \
+                unittest.mock.patch.object(dr.hand_made, "found", slow):
+            _, report = self.run_json("--min-age-days", "7", "--pressure-free-gb", "0")
+            _, text = self.run_main("--min-age-days", "7", "--pressure-free-gb", "0")
+        self.assertEqual(len(limits), 2, "one search in each pass")
+        self.assertLessEqual(max(limits), 0.01)
+        self.assertEqual(report["hand_made_search"]["unchecked"], 1)
+        self.assertEqual([k["reason"] for k in report["kept"]], ["hand_made_unchecked"])
+        self.assertIn("1 old build folder(s) stay unchecked", text)
+
     def test_dry_run_deletes_nothing(self):
         stale = make_build_tree(self.root / "wt" / "build", age_days=400)
         code, out = self.run_main("--min-age-days", "7", "--pressure-free-gb", "0")
