@@ -476,6 +476,45 @@ class HiddenWork(Fixture):
         (clone / ".git" / "modules" / "planning").mkdir(parents=True)
         self.assertEqual(mc.clone_reason(clone, subprocess.run), "clone_submodules")
 
+    def test_a_clone_whose_commits_only_a_reflog_or_an_odd_ref_holds_is_kept(self) -> None:
+        def clone_of(name: str) -> pathlib.Path:
+            clone = self.base / name
+            git(self.base, "clone", "-q", URL, str(clone))
+            return clone
+
+        def reason(clone: pathlib.Path) -> str | None:
+            head = mc.head_of(clone, subprocess.run)
+            assert head
+            return mc.work_reason(clone, "clone", "main", head, subprocess.run)
+
+        def commit(clone: pathlib.Path) -> None:
+            (clone / "work.txt").write_text("work\n")
+            git(clone, "add", "work.txt")
+            git(clone, "commit", "-qm", "work")
+
+        self.assertIsNone(reason(clone_of("plain")))
+        reset = clone_of("reset")
+        commit(reset)
+        git(reset, "reset", "-q", "--hard", "origin/main")
+        self.assertEqual(reason(reset), "reflog_only")
+        # The HEAD reflog is gone; the other branch's reflog still has the commit.
+        other = clone_of("other")
+        git(other, "switch", "-qc", "side")
+        commit(other)
+        git(other, "reset", "-q", "--hard", "origin/main")
+        git(other, "switch", "-q", "main")
+        (other / ".git" / "logs" / "HEAD").unlink()
+        self.assertEqual(reason(other), "reflog_only")
+        backup = clone_of("backup")
+        commit(backup)
+        git(backup, "update-ref", "refs/backup/one", "HEAD")
+        git(backup, "reset", "-q", "--hard", "origin/main")
+        git(backup, "reflog", "expire", "--expire=now", "--all")
+        self.assertEqual(reason(backup), "unpushed")
+        git(backup, "update-ref", "refs/pull/7/head", "refs/backup/one")
+        git(backup, "update-ref", "-d", "refs/backup/one")
+        self.assertIsNone(reason(backup))
+
 
 class SquashMerged(Fixture):
     def test_pr_merged_for_this_exact_head_is_removed_when_clean(self) -> None:

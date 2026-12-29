@@ -543,10 +543,11 @@ def ignored_reason(checkout: pathlib.Path, runner: Runner) -> str | None:
     return None
 
 
-def private_history_reason(checkout: pathlib.Path, runner: Runner) -> str | None:
-    """Commits only this worktree's own refs reach keep it.
+def private_history_reason(checkout: pathlib.Path, kind: str, runner: Runner) -> str | None:
+    """Commits only this checkout's own refs or reflogs reach keep it.
 
-    Removing a worktree deletes its HEAD reflog and its per-worktree refs
+    Removing a clone deletes the reflog of every branch; a branch that was
+    reset leaves its commits only there. Removing a worktree deletes its HEAD reflog and its per-worktree refs
     (refs/worktree/*, refs/bisect/*). A commit made on a detached HEAD and then
     left behind lives nowhere else. Amended or rebased-away commits that were
     never pushed count too: keeping them is the safe direction.
@@ -562,7 +563,8 @@ def private_history_reason(checkout: pathlib.Path, runner: Runner) -> str | None
         return "git_error"
     if refs.stdout.strip():
         return "worktree_refs"
-    log = git(checkout, "log", "-g", "--format=%H", "HEAD", runner=runner)
+    log = git(checkout, "log", "-g", "--format=%H", "HEAD",
+              *(["--branches"] if kind == "clone" else []), "--", runner=runner)
     if log.returncode != 0:
         return "git_error"
     shas = sorted({line for line in log.stdout.split() if SHA.fullmatch(line)})
@@ -612,8 +614,8 @@ def work_reason(checkout: pathlib.Path, kind: str, branch: str | None, head: str
     """
     reason = (clean_reason(checkout, runner) or stash_reason(checkout, branch, head, runner)
               or ignored_reason(checkout, runner))
-    if not reason and kind == "worktree":
-        reason = private_history_reason(checkout, runner)
+    if not reason:
+        reason = private_history_reason(checkout, kind, runner)
     if not reason and kind == "clone":
         reason = clone_reason(checkout, runner)
     return reason
@@ -673,17 +675,21 @@ def unmerged_reason(checkout: pathlib.Path, branch: str | None, head: str, proof
 
 
 def clone_reason(clone: pathlib.Path, runner: Runner) -> str | None:
-    """A clone takes its submodule git dirs and its tags with it when removed."""
+    """A clone takes its submodule git dirs, its tags and every other ref with it.
+
+    refs/pull/* came from GitHub. The caller checks the branches and the stash.
+    """
     modules = clone / ".git" / "modules"
     try:
         if modules.is_dir() and any(modules.iterdir()):
             return "clone_submodules"
     except OSError:
         return "clone_submodules"
-    tags = git(clone, "rev-list", "-1", "--tags", "--not", "--remotes", runner=runner)
-    if tags.returncode != 0:
+    refs = git(clone, "rev-list", "-1", "--exclude=refs/pull/*", "--exclude=HEAD", "--all",
+               "--not", "HEAD", "--remotes", runner=runner)
+    if refs.returncode != 0:
         return "git_error"
-    return "unpushed" if tags.stdout.strip() else None
+    return "unpushed" if refs.stdout.strip() else None
 
 
 # ── removal ─────────────────────────────────────────────────────────────────

@@ -119,6 +119,18 @@ class HandMade(unittest.TestCase):
         self.write("design.md")
         self.assertEqual(judge(), (False, "hand_made_file (design.md)"))
 
+    def test_git_gets_only_the_time_the_walk_left(self) -> None:
+        self.write("graph.tsv")
+        given = []
+
+        def git(*args, timeout: float, **_kw):
+            given.append(timeout)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        hand_made.found(self.tree, self.checkout, git, limit_s=5)
+        self.assertTrue(given)
+        self.assertLessEqual(max(given), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

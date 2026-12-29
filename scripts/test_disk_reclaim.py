@@ -595,6 +595,25 @@ class MainTests(unittest.TestCase):
         code, out = self.run_main("--json", *argv)
         return code, json.loads(out)
 
+    def test_a_pass_whose_search_time_is_used_up_goes_on_there_next_time(self):
+        for name in ("one", "two"):
+            make_build_tree(self.root / name / "build", age_days=400)
+        limits = []
+
+        def slow(*_args, limit_s):
+            limits.append(limit_s)
+            time.sleep(0.05)
+
+        with unittest.mock.patch.object(dr, "HAND_MADE_BUDGET_S", 0.01), \
+                unittest.mock.patch.object(dr.hand_made, "found", slow):
+            _, report = self.run_json("--min-age-days", "7", "--pressure-free-gb", "0")
+            _, text = self.run_main("--min-age-days", "7", "--pressure-free-gb", "0")
+        self.assertEqual(len(limits), 2, "one search in each pass")
+        self.assertEqual(report["deferred_candidates"], 1)
+        self.assertLessEqual(max(limits), 0.01)
+        self.assertTrue(report["hand_made_search"]["cut_off"])
+        self.assertIn("stopped early: the search for hand-made files", text)
+
     def test_dry_run_deletes_nothing(self):
         stale = make_build_tree(self.root / "wt" / "build", age_days=400)
         code, out = self.run_main("--min-age-days", "7", "--pressure-free-gb", "0")
