@@ -61,6 +61,7 @@ import boot_usage  # noqa: E402
 import checkout_outputs  # noqa: E402
 import denial_reclaim  # noqa: E402
 import gate_ccache_trim  # noqa: E402
+import keep_folders  # noqa: E402
 import scratch_dirs  # noqa: E402
 import tmp_checkouts  # noqa: E402
 import worktree_outputs  # noqa: E402
@@ -95,6 +96,8 @@ SETTINGS_KEYS = frozenset({"pulp_worktree_builds", "repo", "worktrees_root",
                            # read by disk_reclaim.py (checkout_outputs.py)
                            "checkout_build_outputs",
                            "checkout_build_output_idle_hours",
+                           # read by keep_folders.py, for every tier but Pulp's reapers
+                           "keep_folders",
                            # read by worktree_outputs.py
                            *worktree_outputs.SETTINGS_KEYS})
 # How long a merged worktree's build tree must sit unwritten before the worktree
@@ -217,6 +220,7 @@ def validate_table(table: Any) -> list[str]:
     if type(idle) is not int or not MIN_IDLE_HOURS <= idle <= MAX_IDLE_HOURS:
         problems.append("reclaim.worktree_build_idle_hours must be an integer from "
                         f"{MIN_IDLE_HOURS} through {MAX_IDLE_HOURS}")
+    problems.extend(keep_folders.validate(table))
     problems.extend(tmp_checkouts.validate(table))
     problems.extend(scratch_dirs.validate(table))
     problems.extend(gate_ccache_trim.validate(table))

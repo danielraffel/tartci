@@ -87,6 +87,7 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - launchd hosts run 3.11+
     tomllib = None  # type: ignore[assignment]
 
+import keep_folders  # noqa: E402
 import merged_checkouts  # noqa: E402
 
 DEFAULT_ROOT = "/private/tmp"
@@ -202,6 +203,7 @@ def settings_from_table(table: Any, where: str) -> tuple[dict[str, Any] | None, 
         roots.append(table["worktrees_root"])
     extra = [r for r in table.get("extra_worktree_roots", []) if r not in roots]
     return {"idle_hours": table.get("tmp_checkout_idle_hours", DEFAULT_IDLE_HOURS),
+            "keep_folders": keep_folders.of(table),
             "roots": roots + extra, "worktrees_only": extra, "merged": merged}, "enabled"
 
 
@@ -442,6 +444,7 @@ def scan(root: pathlib.Path, *, fix: bool, idle_hours: int,
          cache: dict | None = None, next_cache: dict | None = None,
          worktrees_only: bool = False, resume_after: str | None = None,
          merged: "merged_checkouts.Proof | None" = None,
+         keep_names: tuple[str, ...] = (),
          ) -> dict[str, Any]:
     """One pass over the git checkouts directly under `root`.
 
@@ -460,6 +463,8 @@ def scan(root: pathlib.Path, *, fix: bool, idle_hours: int,
     naming the checkout keeps it, and a squash-landed checkout is queued on
     `merged.pending` for the pass's one PR read (tmp_checkouts.run finishes it).
     `idle_hours` is then the merged rule's own gate.
+
+    A checkout whose name matches `keep_names` stays (keep_folders.py).
     """
     now = time.time() if now is None else now
     started = time.monotonic()
@@ -498,6 +503,9 @@ def scan(root: pathlib.Path, *, fix: bool, idle_hours: int,
         if not os.path.lexists(checkout / ".git"):
             continue
         report["checkouts"] += 1
+        if keep_folders.match((entry.name,), keep_names):
+            keep("keep_folders")
+            continue
         if time.monotonic() - started > budget_s:
             report["deferred"] += 1
             if report["next_cursor"] is None:
@@ -829,7 +837,8 @@ def run(*, fix: bool, profile: pathlib.Path,
                           worktrees_only=(not plan[str(one)] if is_merged
                                           else str(one) in settings.get("worktrees_only", [])),
                           resume_after=previous if isinstance(previous, str) else None,
-                          merged=proof if is_merged else None)
+                          merged=proof if is_merged else None,
+                          keep_names=settings.get("keep_folders", ()))
             if report.get("error") and isinstance(previous, str):
                 # An unlisted root or a blind pass examined nothing for real.
                 next_cursors[str(one)] = previous

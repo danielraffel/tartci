@@ -4728,6 +4728,10 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   unchanged. `doctor fleet` reports a problem (`reclaim_pass_degraded`) for the
   second case, and for a root without a full round in 24 hours.
 
+  `[reclaim] keep_folders = [".fleet-pass-*"]` lists folder names that no tier
+  touches, at any depth and age. Pulp's own reapers do not read it. A profile
+  whose list cannot be read fails the pass before anything is removed.
+
   Exit 3 means the pass ran and a scanned volume is still below the
   `--fail-below-gb` floor. `pool status` and `doctor fleet`
   (`reclaim_low_space`) name the volume and its free space instead of calling

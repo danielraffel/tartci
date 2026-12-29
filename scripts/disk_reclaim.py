@@ -80,6 +80,7 @@ import boot_usage
 import disk_available
 import checkout_outputs
 import hand_made
+import keep_folders
 import pulp_reapers
 import gate_ccache_trim
 import scratch_dirs
@@ -390,7 +391,8 @@ class Listing(NamedTuple):
 
 def list_root(root: pathlib.Path, maxdepth: int, output_kinds: bool = False,
               after: tuple[str, ...] = (), until: tuple[str, ...] | None = None,
-              skip: frozenset[pathlib.Path] = frozenset()) -> Listing:
+              skip: frozenset[pathlib.Path] = frozenset(),
+              keep: tuple[str, ...] = ()) -> Listing:
     """Build directories under `root`, depth first in name order.
 
     Does not descend into a candidate (a nested `build/` inside a build tree is
@@ -398,6 +400,7 @@ def list_root(root: pathlib.Path, maxdepth: int, output_kinds: bool = False,
     root itself. `after` and everything below it is left out, and only its
     ancestors are listed again. `until` is the last directory looked at, with
     everything below it. A directory in `skip` is another root and has its own walk.
+    One whose name matches `keep` stays, with everything in it (keep_folders.py).
     """
     found: list[pathlib.Path] = []
     position = after
@@ -427,7 +430,8 @@ def list_root(root: pathlib.Path, maxdepth: int, output_kinds: bool = False,
             if here <= after and (here == after or after[:len(here)] != here):
                 continue
             child = pathlib.Path(entry.path)
-            if not entry.is_dir(follow_symlinks=False) or child in skip:
+            if (not entry.is_dir(follow_symlinks=False) or child in skip
+                    or keep_folders.match((entry.name,), keep)):
                 continue
             if is_build_dir_name(entry.name) or (
                     output_kinds and checkout_outputs.kind_of(entry.name)):
@@ -486,13 +490,16 @@ class RootScan:
         self.position: tuple[str, ...] = ()
         self.examined = 0
 
-    def list(self, maxdepth: int, output_kinds: bool, skip: frozenset[pathlib.Path]) -> None:
-        part = list_root(self.root, maxdepth, output_kinds, after=self.after, skip=skip)
+    def list(self, maxdepth: int, output_kinds: bool, skip: frozenset[pathlib.Path],
+             keep: tuple[str, ...]) -> None:
+        part = list_root(self.root, maxdepth, output_kinds, after=self.after,
+                         skip=skip, keep=keep)
         self.found = part.found
         if not part.cut_off:
             self.to_the_end = len(part.found)
             if self.after:
-                part = list_root(self.root, maxdepth, output_kinds, until=self.after, skip=skip)
+                part = list_root(self.root, maxdepth, output_kinds, until=self.after,
+                                 skip=skip, keep=keep)
                 self.found = self.found + part.found
         self.cut_off, self.position = part.cut_off, part.position
 
@@ -1705,6 +1712,7 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
     # The root that got no turn in the last pass goes first, then the one whose
     # volume is under pressure, then the one with the least free space.
     free_by_device = {item.get("device"): item.get("free_bytes") for item in volumes_before}
+    keep = keep_folders.read(pulp_reapers.default_profile_path())
     saved_cursors = load_cursors(state_dir(args))
     scans = [RootScan(root, saved_cursors.get(str(root)), now) for root in roots]
 
@@ -1718,7 +1726,7 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
     for index, scan in enumerate(scans):
         started = time.monotonic()
         STEP_DEADLINE = started + max(0.0, listing_ends - started) / (len(scans) - index)
-        scan.list(args.maxdepth, bool(outputs and pressure), frozenset(roots))
+        scan.list(args.maxdepth, bool(outputs and pressure), frozenset(roots), keep)
     STEP_DEADLINE = None
     candidates = [(scan, path) for scan in scans for path in scan.found]
     tier_cwds: list[str] | None | bool = True
