@@ -4694,6 +4694,23 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   removing it. `TARTCI_RECLAIM_FOREGROUND=1` keeps a manual pass at normal
   priority. The `--on-lease-denial` reclaim is never demoted.
 
+  Listing the build directories has a budget of 300 seconds, shared between the
+  roots. Examining and removing then get the rest of the pass, and at least 600
+  seconds. A pass that runs out of either saves its position for each root in
+  `~/.tartci/state/reclaim/disk-reclaim-cursors.json`, and the next pass starts
+  there and wraps around at the end. The position never passes a build
+  directory that was not examined. A dry run does not move it. Delete the file
+  to start at the top. The root that got no turn in the last pass goes first,
+  then the one whose volume is under pressure.
+
+  The summary counts `examined`, `unmeasured` (could not be read, or took longer
+  than the whole budget) and `deferred` (not reached). The receipt's
+  `scan_by_root` has the position and the end of the last full round for each
+  root. The result is `incomplete` when the listing was cut off or more than
+  half of the examined directories were unmeasured; the exit codes are
+  unchanged. `doctor fleet` reports a problem (`reclaim_pass_degraded`) for the
+  second case, and for a root without a full round in 24 hours.
+
   Exit 3 means the pass ran and a scanned volume is still below the
   `--fail-below-gb` floor. `pool status` and `doctor fleet`
   (`reclaim_low_space`) name the volume and its free space instead of calling

@@ -33,6 +33,8 @@ import sys
 import time
 from typing import Any
 
+# Within this time the hourly passes together must reach every build directory.
+FULL_ROUND_HOURS = 24
 GIB = 1024 ** 3
 # The agent runs hourly and a pass that runs both Pulp reapers can take up to
 # ~80 minutes under their own timeouts, so a healthy host's newest receipt is
@@ -103,6 +105,13 @@ def status(state_dir: pathlib.Path | None = None, *, now: float | None = None,
         if isinstance(receipt.get("scratch_dirs"), dict) else None,
         boot_usage=receipt.get("boot_usage")
         if isinstance(receipt.get("boot_usage"), dict) else None,
+        result=receipt.get("result"),
+        examined_candidates=receipt.get("examined_candidates", 0),
+        unmeasured_candidates=receipt.get("unmeasured_candidates", 0),
+        deferred_candidates=receipt.get("deferred_candidates", 0),
+        listing_cut_off=bool(receipt.get("listing_cut_off")),
+        scan_by_root=receipt.get("scan_by_root")
+        if isinstance(receipt.get("scan_by_root"), dict) else {},
     )
     if age > stale_after_s:
         out["state"] = "stale"
@@ -137,7 +146,14 @@ def describe(value: dict[str, Any]) -> str:
         pulp = ", pulp reapers off"
     warnings = degraded(value)
     body = (f"last pass {hours:.1f}h ago, exit {value.get('exit_code')}, "
-            f"reclaimed {(value.get('reclaimed_bytes') or 0) / GIB:.1f} GiB{pulp}")
+            f"reclaimed {(value.get('reclaimed_bytes') or 0) / GIB:.1f} GiB{pulp}; "
+            f"examined {value.get('examined_candidates', 0)}, "
+            f"unmeasured {value.get('unmeasured_candidates', 0)}, "
+            f"deferred {value.get('deferred_candidates', 0)}")
+    for root, scan in (value.get("scan_by_root") or {}).items():
+        if scan.get("cut_off") or scan.get("deferred"):
+            body += (f"; {root} continues after {scan.get('after') or 'the top'}, "
+                     f"last full round {_round_age(value, scan)}")
     if warnings:
         body = "; ".join(warnings) + "; " + body
     if state == "stale":
@@ -164,9 +180,24 @@ def describe(value: dict[str, Any]) -> str:
                 f"temp dir); {body}")
     if state == "failed":
         return f"reclaim: LAST PASS FAILED; {body}"
+    if value.get("result") == "incomplete":
+        return f"reclaim: INCOMPLETE; {body}"
     if warnings:
         return f"reclaim: WARN {body}"
     return f"reclaim: ok; {body}"
+
+
+def _hours_since(value: dict[str, Any], stamp: Any) -> float | None:
+    """Hours from `stamp` to the end of the pass."""
+    finished = value.get("finished_ts")
+    if type(stamp) not in (int, float) or type(finished) not in (int, float):
+        return None
+    return max(0.0, (finished - stamp) / 3600.0)
+
+
+def _round_age(value: dict[str, Any], scan: dict[str, Any]) -> str:
+    hours = _hours_since(value, scan.get("full_round"))
+    return "never" if hours is None else f"{hours:.1f}h before"
 
 
 def degraded(value: dict[str, Any]) -> list[str]:
@@ -177,6 +208,15 @@ def degraded(value: dict[str, Any]) -> list[str]:
     with the reason in a parenthesis nobody reads.
     """
     out = []
+    examined = int(value.get("examined_candidates") or 0)
+    unmeasured = int(value.get("unmeasured_candidates") or 0)
+    if unmeasured and unmeasured * 2 > examined:
+        out.append(f"reclaim scan: DEGRADED ({unmeasured}/{examined} candidates unmeasured)")
+    for root, scan in (value.get("scan_by_root") or {}).items():
+        # A new install has no full round yet: count from its first pass.
+        hours = _hours_since(value, scan.get("full_round") or scan.get("first_seen"))
+        if hours is not None and hours >= FULL_ROUND_HOURS:
+            out.append(f"reclaim scan: {root} had no full round in {hours:.0f}h")
     error = value.get("pulp_error")
     failures = value.get("pulp_consecutive_failures", 0)
     if value.get("pulp_reapers_enabled") and failures:

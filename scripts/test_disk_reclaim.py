@@ -896,14 +896,15 @@ class SpentPassDeadlineTests(unittest.TestCase):
 
     def test_a_pass_that_outruns_its_deadline_still_checks_the_floor(self):
         make_build_tree(self.root / "wt" / "build", age_days=400)
-        real = dr.find_candidates
+        real = dr.list_root
 
-        def slow_scan(roots, maxdepth):
-            found = real(roots, maxdepth)
+        def slow_scan(*args, **kwargs):
+            found = real(*args, **kwargs)
             dr.PASS_DEADLINE = time.monotonic() - 1   # the scan used it all
             return found
         buffer = io.StringIO()
-        with unittest.mock.patch.object(dr, "find_candidates", slow_scan), \
+        with unittest.mock.patch.object(dr, "list_root", slow_scan), \
+                unittest.mock.patch.object(dr, "MIN_EXAMINE_BUDGET_S", -1), \
                 redirect_stdout(buffer), redirect_stderr(io.StringIO()):
             code = dr.main(["--roots", str(self.root), "--json", "--fix",
                             "--min-age-days", "7", "--pressure-free-gb", "0",
@@ -926,10 +927,10 @@ class PulpReapersOwnBudgetTests(unittest.TestCase):
 
     def run_with_spent_scan(self):
         seen: list = []
-        real = dr.find_candidates
+        real = dr.list_root
 
-        def slow_scan(roots, maxdepth):
-            found = real(roots, maxdepth)
+        def slow_scan(*args, **kwargs):
+            found = real(*args, **kwargs)
             dr.PASS_DEADLINE = time.monotonic() - 1   # the scan used it all
             return found
 
@@ -937,7 +938,8 @@ class PulpReapersOwnBudgetTests(unittest.TestCase):
             seen.append(kwargs.get("deadline"))
             return {"enabled": False, "reason": "stub"}
 
-        with unittest.mock.patch.object(dr, "find_candidates", slow_scan), \
+        with unittest.mock.patch.object(dr, "list_root", slow_scan), \
+                unittest.mock.patch.object(dr, "MIN_EXAMINE_BUDGET_S", -1), \
                 unittest.mock.patch.object(dr.pulp_reapers, "run", fake_run), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             dr.main(["--roots", str(self.root), "--json", "--fix", "--min-age-days", "7",
