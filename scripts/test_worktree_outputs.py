@@ -92,6 +92,14 @@ class Selection(Fixture):
         self.scan(pressure_used_pct=90)
         self.assertEqual([o.exists() for o in outs], [False] * 4)
 
+    def test_a_document_in_the_output_keeps_it(self):
+        out = self.output("lane-a")
+        (out / "plan.md").write_text("the only copy\n")
+        backdate(out, 10)
+        report = self.scan()
+        self.assertTrue((out / "plan.md").exists())
+        self.assertEqual(report["kept"], {"hand_made_file": 1})
+
     def test_recent_output_is_kept(self):
         out = self.output("lane-a", age=1)
         report = self.scan()

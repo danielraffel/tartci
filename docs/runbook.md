@@ -4618,8 +4618,25 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   A worktree whose parent repository is gone (orphaned) and a `.git`
   directory without a HEAD (broken) are counted and listed, never removed.
   An unreadable process table removes nothing. The `reclaim_pass` event's
-  detail and fields carry what was removed, what was kept by reason, and the
-  orphaned and broken counts.
+  detail and fields carry what was removed (`removed_paths` names every path),
+  what was kept by reason, and the orphaned and broken counts.
+
+  Before any removal, with or without disk pressure, the checkout passes one
+  check for work that git's plain status does not show
+  (`merged_checkouts.work_reason`): edits hidden by assume-unchanged or
+  skip-worktree (`hidden_changes`), ignored files that are not build output
+  (`ignored_files`), an ignored clone with local work
+  (`nested_repo_unpushed`), a stash, commits only the worktree's reflog
+  reaches (`reflog_only`), and a clone's submodules and local tags.
+
+  A build folder is build output only when its content shows it. Every cleaner
+  that removes one (this sweep, disk_reclaim, `scripts/worktree_outputs.py`)
+  first looks for a document or other hand-made file in it
+  (`scripts/hand_made.py`): a `design.md` beside the `CMakeCache.txt` keeps the
+  folder and its worktree. Files that the build's own lists name, that git
+  tracks with the same content, or that a tracked build script writes do not.
+  When git cannot answer, the file counts as hand-made. The build-folder pass
+  reports `hand_made_file (<path>)`; move or delete that file to free the folder.
 
   `worktree_root_checkouts = true` applies the same rules to `worktrees_root`
   (enabled on m3 only, where that root is agent territory; on m1 and m5 it is
@@ -4647,7 +4664,7 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   `[github_scan_app]`; without it squash-landed checkouts stay); `git status
   --porcelain --untracked-files=normal --ignore-submodules=none` is empty and
   no assume-unchanged/skip-worktree entry hides an edit; every ignored path is
-  build output, a tool cache, or a nested clone that is clean and pushed; no
+  build output without a hand-made file, a tool cache, or a nested clone that is clean and pushed; no
   commit is reachable only from its own HEAD reflog or per-worktree refs; no
   stash entry names its branch or sits on its HEAD; no process cwd is inside it
   and no running command line (`ps`, every command) names it; its lineage is not
