@@ -103,8 +103,14 @@ py_floor() {
   git ls-files -z '*.py' | xargs -0 "$py311" -m py_compile
 }
 
+# Apple's 3.9 keeps compiled files in ~/Library/Caches, where a sandboxed caller
+# may not write. The check needs no cache, so it gets a temporary one.
 py_compile_39() {
-  git ls-files -z '*.py' | xargs -0 "$PY39" -m py_compile
+  local cache rc=0
+  cache="$(mktemp -d "${TMPDIR:-/tmp}/tartci-py39.XXXXXX")" || return 1
+  git ls-files -z '*.py' | PYTHONPYCACHEPREFIX="$cache" xargs -0 "$PY39" -m py_compile || rc=$?
+  rm -rf "$cache"
+  return "$rc"
 }
 
 # Every test module must import under the 3.9: an unguarded `import tomllib`

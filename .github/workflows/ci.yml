@@ -24,16 +24,16 @@ env:
   GIT_CONFIG_KEY_1: gc.auto
   GIT_CONFIG_VALUE_1: "0"
 
-# A new push to a pull request supersedes the run for its previous head, and a
-# new commit on main supersedes the still-running run for the previous main
-# commit (every main commit already passed its own PR run, so the tip run is
-# the one that matters when merges land minutes apart). merge_group runs get a
-# group of their own (keyed by run id): a group holds at most one pending run
-# and drops older pending ones even without cancel-in-progress, so sharing a
-# group would drop queued runs.
+# A new push to a pull request supersedes the run for its previous head. A run
+# on main finishes: hosts install only a main commit with green checks, so when
+# merges cancelled each other's runs, no commit was installable until a run's
+# length after the last merge. Main commits that land meanwhile wait, and only
+# the newest of them runs next. merge_group runs get a group of their own (keyed
+# by run id): a group holds at most one pending run and drops older pending
+# ones, so sharing a group would drop queued runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name != 'merge_group' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:

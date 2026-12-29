@@ -55,7 +55,7 @@ class CiLaneTests(unittest.TestCase):
         step = job.split("Run the unit tests under Python 3.9", 1)[1]
         self.assertIn("if: github.event_name != 'push'", step.split("run:", 1)[0])
 
-    def test_pull_request_and_main_runs_are_superseded_but_not_merge_group(self) -> None:
+    def test_only_pull_request_runs_are_superseded_not_main_or_merge_group(self) -> None:
         text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         # merge_group runs must key on the run id: a shared group would drop
         # pending queued runs even without cancel-in-progress.
@@ -64,8 +64,10 @@ class CiLaneTests(unittest.TestCase):
             " && github.ref || github.run_id }}",
             text,
         )
+        # Hosts install only a main commit with green checks, so a merge must
+        # not cancel the run of the main commit before it.
         self.assertIn(
-            "cancel-in-progress: ${{ github.event_name != 'merge_group' }}", text
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}", text
         )
 
 
