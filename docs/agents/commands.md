@@ -56,7 +56,7 @@ would do; **write** changes host state.
 | `tartci pool undrain` | exact inverse of a drain: re-enables the agents and reopens admission; also resets the runner breaker (`scripts/runner_breaker.py`), and succeeds when only the breaker is holding the host | pool is not `draining` and the runner breaker holds nothing |
 | `tartci pool off [--now]` | closes admission and boots out owned agents immediately | capacity floor; a lane is mid-job (exit 12) unless `--now` |
 | `tartci host mode [auto\|home\|away]` | writes `~/.tartci/state/host-mode`; lanes apply it on their next poll (`away`: every lane takes only jobs queued at least the overflow age, default 1200 s) | an unknown mode (exit 2); `away` on a Mac with no internal battery whose profile has neither `[host] mobile = true` nor `overflow = true` (exit 3) |
-| `tartci host quiet on --until <ISO\|duration> --reason TEXT` | atomically refuses new non-gate agent leases until the deadline | invalid deadline or empty reason |
+| `tartci host quiet on --until <ISO\|duration> --reason TEXT` | atomically refuses new non-gate build leases, with or without a `--class`, until the deadline; VM leases continue | invalid deadline or empty reason |
 | `tartci host quiet off` | ends the host quiet window | |
 | `tartci host quiet status [--json]` | reads the current quiet window, expiring it at its deadline | |
 | `tartci pool on` | restores exactly the services the fleet profile receipt names | receipt rejected |
