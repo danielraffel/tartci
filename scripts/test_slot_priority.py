@@ -361,6 +361,27 @@ class StarvationTests(Base):
         self.assertEqual([k[-1] for k in sorted(keys)], ["a", "b", "c"])
 
 
+class EqualIntentTests(Base):
+    def test_two_equal_merge_group_intents_never_hold_each_other_back(self) -> None:
+        # Two waiting merge-group lanes with one free slot, registered in either
+        # order and polled in either order: exactly one of them may claim.
+        pids = {"a-gate": self.owner(), "b-gate": self.owner()}
+        queued = ("--queued-at", ago(600))
+
+        def poll(lane: str, free: int) -> str:
+            return self.decide(lane, event_class="merge_group", free=free,
+                               pid=pids[lane], extra=queued)["decision"]
+
+        for first, second in (("a-gate", "b-gate"), ("b-gate", "a-gate")):
+            for order in ((first, second), (second, first)):
+                with self.subTest(registered=first, polled=order):
+                    (self.store / "slot-intents.json").unlink(missing_ok=True)
+                    for lane in (first, second):
+                        poll(lane, 0)
+                    answers = [poll(lane, 1) for lane in order]
+                    self.assertEqual(sorted(answers), ["claim", "defer"])
+
+
 class AgeFloorTests(Base):
     def test_a_long_refused_lane_with_a_young_witness_still_ages(self) -> None:
         # The lane's scan saw only a fresh PR job (a witness), but the lane has
@@ -1041,6 +1062,30 @@ echo "rc=$rc"
         self.outrank()
         rc, log = self.gate("on", preset="SLOT_PRIORITY_DEFER_SINCE=$(( $(date +%s) - 400 ))")
         self.assertEqual(rc, "rc=0")
+        self.assertIn("slot_priority_defer_expired|", log)
+
+    # The gate's first poll runs with one of two slots free; `poll N` repeats it
+    # with N running VMs, and `age S` lets S seconds pass.
+    POLL = ("poll(){ rc=0; tartci_slot_priority_gate 2 \"$1\" self-hosted,x 0 || rc=$?; }\n"
+            "age(){ SLOT_PRIORITY_DEFER_SINCE=$((SLOT_PRIORITY_DEFER_SINCE - $1)); }\n")
+
+    def test_a_full_host_ends_the_deferral(self) -> None:
+        # Seen live: one deferral, then a full host for half an hour. The first
+        # free slot must go to the merge-group lane, not to the lane that waited.
+        self.outrank()
+        rc, log = self.gate("on", preset=self.POLL, tail=(
+            "poll 2; [ \"$SLOT_PRIORITY_DEFER_SINCE\" = 0 ] || age 2000; poll 1"))
+        self.assertEqual(rc, "rc=75", log)
+        self.assertNotIn("slot_priority_defer_expired|", log)
+        self.assertEqual(log.count("slot_priority_deferred|"), 2)
+
+    def test_a_reservation_that_never_boots_does_not_end_the_deferral(self) -> None:
+        # The preferred lane keeps reserving the last slot and boots nothing.
+        self.outrank()
+        rc, log = self.gate("on", preset=self.POLL, tail=(
+            "tartci_count_reservations(){ echo 2; }; poll 1; age 400\n"
+            "tartci_count_reservations(){ echo 0; }; poll 1"))
+        self.assertEqual(rc, "rc=0", log)
         self.assertIn("slot_priority_defer_expired|", log)
 
     def test_helper_failure_claims_first_come(self) -> None:
