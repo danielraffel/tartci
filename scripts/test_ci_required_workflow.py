@@ -53,6 +53,11 @@ class CiRequiredWorkflowTest(unittest.TestCase):
     def test_every_ci_job_is_needed(self):
         self.assertEqual(missing_from_needs(_read()), set())
 
+    def test_a_merge_does_not_cancel_the_run_of_the_main_commit_before_it(self):
+        # Hosts install only a main commit whose checks are green.
+        m = re.search(r"^  cancel-in-progress: (.*)$", _read(), re.M)
+        self.assertEqual(m and m.group(1), "${{ github.event_name == 'pull_request' }}")
+
     def test_gate_derives_jobs_from_needs_not_a_second_list(self):
         block = job_blocks(_read())[AGGREGATE]
         self.assertIn("toJSON(needs)", block)
