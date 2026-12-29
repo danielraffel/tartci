@@ -7,6 +7,7 @@ import os
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -15,6 +16,7 @@ import pulp_reapers  # noqa: E402
 import test_disk_reclaim_budget as budget  # noqa: E402
 import test_tmp_checkouts as checkouts  # noqa: E402
 import test_worktree_outputs as outputs  # noqa: E402
+import testing_support  # noqa: E402
 
 setUpModule = budget.setUpModule
 tearDownModule = budget.tearDownModule
@@ -22,6 +24,7 @@ NAMES = (".pass-*", "special-*")
 
 
 class BuildDirectories(budget.PassCase):
+    @testing_support.requires_tomllib
     def test_a_kept_folder_keeps_its_build_directories_at_any_depth(self) -> None:
         kept = [self.tree(".pass-1", "wt", "build"), self.tree("lanes", "special-a", "build")]
         gone = [self.tree("other", "build"), self.tree("not-special-a", "build")]
@@ -40,6 +43,16 @@ class BuildDirectories(budget.PassCase):
             self.run_pass()
         self.assertTrue(last.exists())
 
+    def test_a_profile_without_a_toml_reader_stops_the_reclaim_pass(self) -> None:
+        build = self.tree("worktree", "build")
+        profile = self.base / "profile.toml"
+        profile.write_text('[reclaim]\nkeep_folders = ["worktree"]\n')
+        with mock.patch.dict(os.environ, {"TARTCI_FLEET_PROFILE": str(profile)}), \
+                mock.patch.object(keep_folders, "tomllib", None):
+            with self.assertRaisesRegex(ValueError, "no tomllib"):
+                self.run_pass()
+        self.assertTrue(build.exists())
+
 
 class Checkouts(checkouts.Fixture):
     def test_a_finished_checkout_on_the_list_stays(self) -> None:
@@ -52,7 +65,8 @@ class Checkouts(checkouts.Fixture):
 class WorktreeOutputs(outputs.Fixture):
     def test_build_output_in_a_folder_on_the_list_stays(self) -> None:
         kept, gone = self.output("special-a"), self.output("other")
-        report = self.scan(keep_folders=NAMES)
+        with mock.patch.object(outputs.wo, "command_lines", return_value=""):
+            report = self.scan(keep_folders=NAMES)
         self.assertEqual((kept.exists(), gone.exists()), (True, False), report)
 
 
