@@ -169,7 +169,9 @@ def reap_tagged(tag: str, pgids: frozenset = frozenset(), timeout: float = 5.0) 
             if pgid != own_pgid:
                 os.killpg(pgid, signal.SIGKILL)
             os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # macOS answers EPERM for a group whose processes have all exited but
+            # are not collected yet. The loop below waits for any that is still alive.
             pass
     deadline = time.monotonic() + timeout
     while processes_tagged(tag, pgids) and time.monotonic() < deadline:
