@@ -19,7 +19,8 @@
 #   poll. A lane that has deferred for TARTCI_SLOT_PRIORITY_MAX_DEFER_SECS
 #   (default 300) in a row claims anyway (`slot_priority_defer_expired`): the
 #   lane it is waiting for is not taking the slot, and a free slot must not
-#   idle.
+#   idle. The time starts again whenever running VMs fill every slot: then the
+#   slot was taken, and the next free one goes to the highest-ranked lane.
 #
 # An intent is a lane that would take a free slot now. It is refreshed at the
 # claim point and while the lane waits for lease capacity (lease-fit `not_now`:
@@ -268,7 +269,11 @@ tartci_slot_priority_gate(){
       return 0
       ;;
     *)
-      # `full`, or anything unexpected: no decision to act on.
+      # `full`, or anything unexpected: no decision to act on. Running VMs in
+      # every slot end the deferral. Reservations alone do not: a lane that
+      # reserves the slot again and again without booting must still run into
+      # the bound.
+      [ "$running" -lt "$cap" ] || SLOT_PRIORITY_DEFER_SINCE=0
       return 0
       ;;
   esac

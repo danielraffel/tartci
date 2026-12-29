@@ -692,6 +692,8 @@ default `off`) ranks the lanes on one host that want the next free slot
   `reason=slot_priority`). After `TARTCI_SLOT_PRIORITY_MAX_DEFER_SECS` (default
   300) of consecutive deferrals it claims anyway (`slot_priority_defer_expired`):
   the lane it waits for is not taking the slot, and a free slot must not idle.
+  Running VMs in every slot end the deferral, so time spent on a full host never
+  counts towards the bound. Reservations without a running VM do not end it.
 - **No extra GitHub call**: the event class and age come from the scan the lane
   already made. With the knob on, `queue_scan.py` and `assignment_scan.py` get
   `--detail-file` and write the matched jobs' run `event` and oldest
