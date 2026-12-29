@@ -56,22 +56,21 @@ BUILD_LISTS = ("build.ninja", "Makefile", "install_manifest.txt", ".ninja_log")
 CMAKE_TEXT = re.compile(r"(CMakeCache|install_manifest[\w.-]*|TargetDirectories|CTestCostData|CTestCheckpoint)\.txt")
 CONFIG = re.compile(r"(?<=.{8})[-_](?:Release|Debug|RelWithDebInfo|MinSizeRel)\.")
 MAX_ENTRIES = 300_000
+#: For one folder, the git questions included.
 TIME_LIMIT_S = 120.0
-GIT_TIMEOUT_S = 120
 WRITTEN = (".txt", ".tsv", ".csv", ".py", ".sh", ".js", ".svg", ".png", ".html", ".wav")
 #: Tracked files that can write one of the WRITTEN kinds during a build.
 SCRIPTS = ("CMakeLists.txt", "*/CMakeLists.txt", "*.cmake", "*.cmake.in", "*.py", "*.sh", "*.js",
            "*.mjs", "*.rs")
 
 
-def _documents(folder: pathlib.Path, clock: Callable[[], float]) -> list[str] | None:
+def _documents(folder: pathlib.Path, left: Callable[[], float]) -> list[str] | None:
     """Relative paths of the documents in `folder`, or None when not all could be read."""
     found: list[str] = []
     skip = TOOL_DIRS | KIND_DIRS.get(folder.name, frozenset())
     # Every folder in node_modules is a package.
     flat = folder.name == "node_modules"
     seen = 0
-    started = clock()
     stack = [(str(folder), "")]
     while stack:
         current, prefix = stack.pop()
@@ -84,7 +83,7 @@ def _documents(folder: pathlib.Path, clock: Callable[[], float]) -> list[str] | 
         except OSError:
             return None
         seen += len(entries)
-        if seen > MAX_ENTRIES or clock() - started > TIME_LIMIT_S:
+        if seen > MAX_ENTRIES or left() <= 0:
             return None
         for entry in entries:
             try:
@@ -122,14 +121,14 @@ def _named_by_build(folder: pathlib.Path, documents: list[str]) -> set[str]:
 
 
 def _tracked(folder: pathlib.Path, documents: list[str], checkout: pathlib.Path | None,
-             runner: Runner) -> set[str]:
+             runner: Runner, left: Callable[[], float]) -> set[str]:
     """The documents git tracks with the same content, and those of the WRITTEN kinds a build script names."""
     if checkout is None or not documents:
         return set()
 
     def git(*args: str, stdin: str | None = None) -> str:
         proc = runner(["git", "--no-optional-locks", "-C", str(checkout), *args],
-                      capture_output=True, text=True, timeout=GIT_TIMEOUT_S, check=False,
+                      capture_output=True, text=True, timeout=max(0.1, left()), check=False,
                       input=stdin)
         return proc.stdout if proc.returncode == 0 else ""
 
@@ -154,14 +153,20 @@ def _tracked(folder: pathlib.Path, documents: list[str], checkout: pathlib.Path 
 
 def found(folder: pathlib.Path, checkout: pathlib.Path | None = None,
           runner: Runner = subprocess.run,
-          clock: Callable[[], float] = time.monotonic) -> str | None:
+          clock: Callable[[], float] = time.monotonic,
+          limit_s: float = TIME_LIMIT_S) -> str | None:
     """The first hand-made file in `folder`, UNREADABLE, or None when it holds none."""
-    documents = _documents(folder, clock)
+    deadline = clock() + min(limit_s, TIME_LIMIT_S)
+
+    def remaining() -> float:
+        return deadline - clock()
+
+    documents = _documents(folder, remaining)
     if documents is None:
         return UNREADABLE
     if not documents:
         return None
     named = _named_by_build(folder, documents)
     left = [d for d in documents if d not in named]
-    tracked = _tracked(folder, left, checkout, runner)
+    tracked = _tracked(folder, left, checkout, runner, remaining)
     return next((d for d in left if d not in tracked), None)

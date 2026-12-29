@@ -4626,8 +4626,9 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   (`merged_checkouts.work_reason`): edits hidden by assume-unchanged or
   skip-worktree (`hidden_changes`), ignored files that are not build output
   (`ignored_files`), an ignored clone with local work
-  (`nested_repo_unpushed`), a stash, commits only the worktree's reflog
-  reaches (`reflog_only`), and a clone's submodules and local tags.
+  (`nested_repo_unpushed`), a stash, commits only a reflog
+  reaches (`reflog_only`; a clone's branches included), and a clone's
+  submodules, local tags and other refs.
 
   A build folder is build output only when its content shows it. Every cleaner
   that removes one (this sweep, disk_reclaim, `scripts/worktree_outputs.py`)
@@ -4636,7 +4637,9 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   folder and its worktree. Files that the build's own lists name, that git
   tracks with the same content, or that a tracked build script writes do not.
   When git cannot answer, the file counts as hand-made. The build-folder pass
-  reports `hand_made_file (<path>)`; move or delete that file to free the folder.
+  reports `hand_made_file (<path>)`; commit or move that file to free the folder.
+  The search gets 300 s per build-folder pass; a folder it does not reach stays
+  as `hand_made_unchecked`, and the summary's `hand_made_search` counts it.
 
   `worktree_root_checkouts = true` applies the same rules to `worktrees_root`
   (enabled on m3 only, where that root is agent territory; on m1 and m5 it is

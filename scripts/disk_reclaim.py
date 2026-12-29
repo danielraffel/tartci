@@ -127,6 +127,11 @@ PROGRESS_INTERVAL_S = 300.0
 ROOT_PROBE_TIMEOUT_S = 15.0
 PASS_TIMEOUT_S = 900.0
 PASS_DEADLINE: float | None = None
+# The search for hand-made files gets a third of the pass, over all old build
+# folders together (203 folders: median 0.2 s, worst 25 s, 91 s in all). A
+# folder it does not reach stays, and the summary counts it.
+HAND_MADE_BUDGET_S = 300.0
+HAND_MADE_SEARCH: dict[str, float] = {"spent_s": 0.0, "unchecked": 0}
 # Pulp's reapers each run for up to 1800 s and 3000 s (pulp_reapers.REAPER_TIMEOUT_S), so the
 # 900 s pass deadline can never contain them. They get a budget of their own, measured from when
 # their stage starts: on m3 the candidate scan alone spent the whole pass deadline first, the
@@ -727,7 +732,13 @@ def classify(
         return False, "active_build", age_days
     if age_days < min_age_days:
         return False, "too_recent", age_days
-    hand = hand_made.found(path, checkout_outputs.enclosing_checkout(path))
+    left = HAND_MADE_BUDGET_S - HAND_MADE_SEARCH["spent_s"]
+    if left <= 0:
+        HAND_MADE_SEARCH["unchecked"] += 1
+        return False, "hand_made_unchecked", age_days
+    started = time.monotonic()
+    hand = hand_made.found(path, checkout_outputs.enclosing_checkout(path), limit_s=left)
+    HAND_MADE_SEARCH["spent_s"] += time.monotonic() - started
     if hand is not None:
         return False, f"hand_made_file ({hand})", age_days
     return True, f"reclaimable ({marker}, idle {age_days:.1f}d)", age_days
@@ -1139,6 +1150,7 @@ def pass_summary(receipt: dict[str, Any], code: int | None) -> dict[str, Any]:
                       if receipt.get("mode") == "fix" else 0)
     summary["boot_volume"] = report.get("boot_volume")
     summary["scan_timeouts"] = report.get("scan_timeouts") or []
+    summary["hand_made_search"] = report.get("hand_made_search")
     summary["reclaimed_bytes"] = (int(summary["tartci_reclaimed_bytes"] or 0)
                                   + int(summary["pulp_reapers"]["reclaimed_bytes"] or 0)
                                   + tmp_freed + scratch_freed + worktree_freed)
@@ -1421,6 +1433,7 @@ def main(argv: list[str] | None = None) -> int:
 def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
     global PASS_DEADLINE
     PASS_DEADLINE = time.monotonic() + PASS_TIMEOUT_S
+    HAND_MADE_SEARCH.update(spent_s=0.0, unchecked=0)
     # Every other knob widens or narrows what is examined. These two decide
     # whether anything is examined at all: a zero age gate deletes every
     # generated tree the scan reaches the moment it reaches it, and a
@@ -1788,6 +1801,8 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
         # Directories whose listing did not return in time; nothing under them
         # was judged or removed.
         "scan_timeouts": list(SCAN_TIMEOUTS),
+        "hand_made_search": {"spent_s": round(HAND_MADE_SEARCH["spent_s"], 1),
+                             "unchecked": int(HAND_MADE_SEARCH["unchecked"])},
         "app_containers_skipped": list(APP_CONTAINERS_SKIPPED),
         "scan_refused": list(SCAN_REFUSED),
     }
@@ -1811,6 +1826,9 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
               + f"{freed_verb} {(reclaimed + worktree_bytes) / GIB:.1f} GiB; "
               f"free {free_text} "
               f"(pressure={'yes' if pressure else 'no'}, age gate {min_age:g}d)")
+        if HAND_MADE_SEARCH["unchecked"]:
+            print(f"disk_reclaim: {HAND_MADE_SEARCH['unchecked']} old build folder(s) stay "
+                  f"unchecked: the search for hand-made files used its {HAND_MADE_BUDGET_S:.0f} s.")
         if active is None:
             print("disk_reclaim: process scan unavailable, so nothing was "
                   "eligible for deletion this pass.", file=sys.stderr)
