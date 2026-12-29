@@ -345,6 +345,24 @@ def demand_from_detail(detail: Optional[Dict[str, Any]], promote_after: int, now
     return oldest[2], oldest[3]
 
 
+def only_short(detail: Optional[Dict[str, Any]]) -> bool:
+    """Every job the detail file counted is a declared short job (and there is one)."""
+    rows = [row for row in ((detail or {}).get("classes") or {}).values()
+            if isinstance(row, dict) and leases.record_int(row, "count") > 0]
+    return bool(rows) and not (detail or {}).get("witness_only") and all(
+        isinstance(row.get("short"), dict)
+        and leases.record_int(row["short"], "count") >= leases.record_int(row, "count")
+        for row in rows)
+
+
+def demand(args: argparse.Namespace) -> str:
+    """`<event class> <short|long>` of one detail file (runner.sh rank_selection)."""
+    detail = slot_demand.read_detail(args.demand_file or "", args.detail_max_age_secs)
+    now = slot_demand._utcnow().timestamp()
+    cls, _ = demand_from_detail(detail, promote_after_setting(None), now)
+    return f"{cls} {'short' if only_short(detail) else 'long'}"
+
+
 def effective_rank(cls: str, queued_epoch: Optional[float], promote_after: int,
                    now: float) -> int:
     rank = CLASS_RANK.get(cls, CLASS_RANK[slot_demand.PULL_REQUEST])
@@ -698,6 +716,10 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     d.add_argument("--short-job-first", choices=MODES)
     d.add_argument("--short-queued-at", default="")
 
+    q = sub.add_parser("demand", help="print the class of a scan's oldest queued job")
+    q.add_argument("--demand-file", required=True)
+    q.add_argument("--detail-max-age-secs", type=int, default=DEFAULT_DETAIL_MAX_AGE_SECS)
+
     w = sub.add_parser("withdraw", help="remove this lane's intent")
     common(w)
     w.add_argument("--lane", required=True)
@@ -709,6 +731,9 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.command == "demand":
+        print(demand(args))
+        return 0
     try:
         if args.command == "decide":
             result, rc = decide(args)

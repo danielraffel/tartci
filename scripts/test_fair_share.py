@@ -459,6 +459,7 @@ class ShellClockTests(unittest.TestCase):
             "FAIR_SHARE_PROBE_AT=0; SCANS=0\n"
             "tartci_heartbeat_keepalive_start(){ :; }\ntartci_heartbeat_keepalive_stop(){ :; }\n"
             "select_work(){ echo '2|self-hosted,vellum|0'; }\n"
+            + runner_function("next_selection") + "\n"
             + runner_function("fair_share_demand_probe") + "\n"
             "LEASE_FIT_LAST_VERDICT=not_now\n"
             "fair_share_demand_probe; echo \"since=$TARTCI_FAIR_DEMAND_SINCE\"\n"
@@ -1010,6 +1011,7 @@ class ShellQueueHeadHoldTests(unittest.TestCase):
             f"select_work(){{ echo SCAN >&2; printf '%s' '{fresh}' > "
             f"{self.tmp}/lane.slot-demand.vellum-build-macos-merge-group.json; "
             "echo '1|self-hosted,vellum-build-macos-merge-group|1'; }\n"
+            + runner_function("next_selection") + "\n"
             + runner_function("fair_share_hold_probe") + "\n"
         )
         proc = self.gate(body=body)
@@ -1073,6 +1075,7 @@ class ShellYieldStampSequencingTests(unittest.TestCase):
             f"select_work(){{ printf '%s' '{fresh}' > "
             f"{self.tmp}/lane.slot-demand.vellum-build-macos.json; "
             "echo '1|self-hosted,vellum-build-macos|1'; }\n"
+            + runner_function("next_selection") + "\n"
             + runner_function("fair_share_hold_probe") + "\n"
             "tartci_lease_fit_gate && echo GO || echo WAIT\n"
         )
