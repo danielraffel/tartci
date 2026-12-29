@@ -679,11 +679,32 @@ default `off`) ranks the lanes on one host that want the next free slot
   can never fit, and on every path that stops wanting a slot (yields, storage,
   pool drain, JIT denial, claim-delay backoff, blind scan, unknown inventory).
   Dead owners and intents not refreshed within 240 s count for nothing. The
-  store lock is taken with a 10 s bound; a timeout claims first-come. A lease
-  wait only keeps an intent the lane already has; it never creates one, and it
-  does not rescan, so after 300 s its class reads `unknown` and it ranks only
-  through its `waiting_since`. Withdrawing the lease waiter on a deferral also
-  gives up the lane's place in the lease-waiter order.
+  store lock is taken with a 10 s bound; a timeout claims first-come.
+  Withdrawing the lease waiter on a deferral also gives up the lane's place in
+  the lease-waiter order.
+- **A lane waiting for cores holds its place**: a lane whose lease does not fit
+  never reaches the ordinary scan. It therefore scans once when the wait begins
+  and then every `TARTCI_SLOT_PRIORITY_WAIT_SCAN_SECS` (default 180, below the
+  300 s after which demand detail reads as `unknown`), and writes its intent
+  with the queued job's own age (event `slot_priority_wait_scan`). Without this
+  a lane that began waiting straight after a job had no intent, and a slot
+  freed in that time went to a merge-group job queued later than its own. No
+  queued work, or a class with blocked JIT admission, withdraws the intent; a
+  failed scan creates none and is retried after 60 s. A detail file left by an
+  earlier scan is never taken as demand. The first such look after a served job
+  skips the scan caches, as the ordinary one does (`refresh_after_serve`): a job
+  that the served one queued as it ended is newer than the shared snapshot.
+- **A short job does not hide a merge-group job**: a lane that lists a short
+  job's class first (`short_jobs`) selects that class whenever such a job is
+  queued. When every job counted there is a declared short job and the oldest is
+  not a merge group's, the lane is ranked, and yields (`merge_group_labels`), as
+  its next class with queued work, if that is a merge group's (event
+  `slot_rank_carried`). It still boots the short job first. The trade-off:
+  the merge group waits for that short VM, and so may another repository's
+  merge group younger than this one; the other order would make the short job,
+  which may gate a release, wait for a whole proof. Another repository's older
+  merge group still goes first. A pull request's proof between the two classes
+  keeps the lane at its selected class.
 - **Non-preemptive and within the budgets**: it decides only who takes a FREE
   slot. It never reads or writes a lease, a reservation or a VM, never stops
   running work, and changes neither the cap nor any core or memory budget.
@@ -692,8 +713,10 @@ default `off`) ranks the lanes on one host that want the next free slot
   `reason=slot_priority`). After `TARTCI_SLOT_PRIORITY_MAX_DEFER_SECS` (default
   300) of consecutive deferrals it claims anyway (`slot_priority_defer_expired`):
   the lane it waits for is not taking the slot, and a free slot must not idle.
-- **No extra GitHub call**: the event class and age come from the scan the lane
-  already made. With the knob on, `queue_scan.py` and `assignment_scan.py` get
+- **Few extra GitHub calls**: the event class and age come from the scan the lane
+  already made. The two exceptions share the host's discovery snapshot: the
+  scan while a lane waits for cores, at most one per interval, and one scan of
+  the later classes per poll while a short job is selected. With the knob on, `queue_scan.py` and `assignment_scan.py` get
   `--detail-file` and write the matched jobs' run `event` and oldest
   `created_at` beside their count (`<state>/<runner>.slot-demand.<class>.json`).
   The cross-lane meeting point is the existing lease store

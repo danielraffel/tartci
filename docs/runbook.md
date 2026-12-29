@@ -4406,7 +4406,11 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   and still claims first-come; on logs `slot_priority_deferred` and skips the
   claim for one poll, at most `TARTCI_SLOT_PRIORITY_MAX_DEFER_SECS` (default
   300) in a row. Intents live in `slot-intents.json` beside `leases.json`
-  (`scripts/slot_priority.py status`). Full rules and limits:
+  (`scripts/slot_priority.py status`). A lane waiting for cores scans when the
+  wait begins and every `TARTCI_SLOT_PRIORITY_WAIT_SCAN_SECS` (default 180) and
+  keeps its intent (`slot_priority_wait_scan`); a lane that selected a short job
+  ahead of a waiting merge-group job is ranked as the merge-group job
+  (`slot_rank_carried`). Full rules and limits:
   `docs/assignment-v2-rollout.md`, "Slot priority".
 - **PR-head yield to another repository's merge group (per lane slot,
   opt-in)**: `[[lane]] yield_pr_head_to = [{ repo = "OWNER/REPO", class =
