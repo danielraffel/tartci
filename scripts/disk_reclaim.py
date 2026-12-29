@@ -79,6 +79,7 @@ from typing import Any, Iterable, Iterator, NamedTuple
 import boot_usage
 import disk_available
 import checkout_outputs
+import hand_made
 import pulp_reapers
 import gate_ccache_trim
 import scratch_dirs
@@ -861,6 +862,9 @@ def classify(
         return False, "active_build", age_days
     if age_days < min_age_days:
         return False, "too_recent", age_days
+    hand = hand_made.found(path, checkout_outputs.enclosing_checkout(path))
+    if hand is not None:
+        return False, f"hand_made_file ({hand})", age_days
     return True, f"reclaimable ({marker}, idle {age_days:.1f}d)", age_days
 
 
@@ -1250,7 +1254,8 @@ def pass_summary(receipt: dict[str, Any], code: int | None) -> dict[str, Any]:
     tmp = receipt.get("tmp_checkouts") or report.get("tmp_checkouts") or {}
     summary["tmp_checkouts"] = ({key: tmp.get(key) for key in (
         "enabled", "reason", "error", "mode", "idle_hours", "checkouts", "removed",
-        "removed_bytes", "kept", "deferred", "orphaned_worktrees", "orphaned_paths",
+        "removed_bytes", "removed_paths", "kept", "deferred", "orphaned_worktrees",
+        "orphaned_paths",
         "broken_checkouts", "broken_paths", "root", "by_root", "merged_worktrees")}
         if tmp else None)
     tmp_freed = int(tmp.get("removed_bytes") or 0) if receipt.get("mode") == "fix" else 0

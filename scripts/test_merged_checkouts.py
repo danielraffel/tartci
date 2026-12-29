@@ -336,6 +336,60 @@ class HiddenWork(Fixture):
         self.assertTrue(notes.exists())
         self.assertFalse(built.exists())
 
+    def test_the_same_work_is_kept_with_and_without_disk_pressure(self) -> None:
+        """The merged rule runs under pressure, the plain idle rule without it."""
+        document = self.worktree("document")
+        hidden = self.worktree("hidden")
+        nested = self.worktree("nested")
+        detached = self.worktree("detached")
+        built = self.worktree("built")
+        empty = self.worktree("empty")
+        for number, wt in enumerate((document, hidden, nested, detached, built, empty), 50):
+            self.merge(wt.name, number)
+            for pattern in ("build-*/", "/sdk/"):
+                self._ignore(wt, pattern)
+        for wt in (document, built):
+            (wt / "build-notes").mkdir()
+            (wt / "build-notes" / "CMakeCache.txt").write_text("cache\n")
+        (document / "build-notes" / "design.md").write_text("the only copy\n")
+        (built / "build-notes" / "a.o").write_text("object\n")
+        (empty / "build-empty").mkdir()
+        git(hidden, "update-index", "--assume-unchanged", "a.txt")
+        (hidden / "a.txt").write_text("edited\n")
+        git(self.base, "clone", "-q", URL, str(nested / "sdk"))
+        git(nested / "sdk", "commit", "-q", "--allow-empty", "-m", "local")
+        git(detached, "checkout", "-q", "--detach")
+        git(detached, "commit", "-q", "--allow-empty", "-m", "left behind")
+        git(detached, "checkout", "-q", "detached")
+        work = {"ignored_files": 1, "hidden_changes": 1, "nested_repo_unpushed": 1,
+                "reflog_only": 1}
+        for name, rule in (("pressure", self.proof()), ("no pressure", None)):
+            with self.subTest(name):
+                for child in self.root.iterdir():
+                    age(child, 3)
+                report = tc.scan(self.root, fix=False, idle_hours=24, in_use=lambda p: False,
+                                 cwds=["/"], merged=rule)
+                self.assertEqual(report["kept"], work, report)
+                self.assertEqual(report["removed_paths"], [str(built), str(empty)])
+        report = tc.scan(self.root, fix=True, idle_hours=24, in_use=lambda p: False, cwds=["/"])
+        self.assertEqual(report["removed_paths"], [str(built), str(empty)])
+        self.assertTrue((document / "build-notes" / "design.md").exists())
+
+    def test_ignored_files_that_git_cannot_list_keep_it(self) -> None:
+        wt = self.worktree("unlisted")
+        self.merge("unlisted", 60)
+        age(wt, 3)
+
+        def runner(argv, **kw):
+            if "--ignored" in argv:
+                return subprocess.CompletedProcess(argv, 128, "", "fatal")
+            return subprocess.run(argv, **kw)
+
+        report = tc.scan(self.root, fix=True, idle_hours=24, in_use=lambda p: False,
+                         cwds=["/"], runner=runner)
+        self.assertEqual((report["removed"], report["kept"]), (0, {"git_error": 1}))
+        self.assertTrue(wt.exists())
+
     def test_an_ignored_symlink_is_unlinked_and_its_target_survives(self) -> None:
         wt = self.worktree("linked")
         (wt / "external").mkdir()

@@ -77,6 +77,7 @@ import time
 from typing import Any, Callable
 import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import hand_made
 from git_object_id import full_object_id_pattern
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -474,8 +475,12 @@ def clean_reason(checkout: pathlib.Path, runner: Runner) -> str | None:
     return None
 
 
-def disposable(checkout: pathlib.Path, rel: str) -> bool:
-    """Whether an ignored path is regenerable output `worktree remove` may take."""
+def disposable(checkout: pathlib.Path, rel: str, runner: Runner = subprocess.run) -> bool:
+    """Whether an ignored path is regenerable output `worktree remove` may take.
+
+    A build folder needs its marker and no hand-made file in it: a name or a
+    marker does not vouch for a document somebody saved beside it.
+    """
     name = rel.rstrip("/").rsplit("/", 1)[-1]
     target = checkout / rel.rstrip("/")
     if os.path.islink(target):
@@ -487,10 +492,12 @@ def disposable(checkout: pathlib.Path, rel: str) -> bool:
     if name in CACHE_DIRS:
         return True
     if name in ("build", "out", "install") or name.startswith("build-"):
-        return any(os.path.lexists(target / marker) for marker in BUILD_DIR_MARKERS)
+        return any(os.path.lexists(target / marker) for marker in BUILD_DIR_MARKERS) \
+            and hand_made.found(target, checkout, runner) is None
     import checkout_outputs  # noqa: PLC0415 - avoids an import cycle
     rules = checkout_outputs.OUTPUT_KINDS.get(checkout_outputs.kind_of(name) or "")
-    return bool(rules) and any(os.path.lexists(target / m) for m in rules["markers"])
+    return bool(rules) and any(os.path.lexists(target / m) for m in rules["markers"]) \
+        and hand_made.found(target, checkout, runner) is None
 
 
 def repo_reason(repo: pathlib.Path, runner: Runner, reason: str) -> str | None:
@@ -524,7 +531,7 @@ def ignored_reason(checkout: pathlib.Path, runner: Runner) -> str | None:
         if not entry.startswith("!! "):
             continue
         rel = entry[3:]
-        if disposable(checkout, rel):
+        if disposable(checkout, rel, runner):
             continue
         nested = checkout / rel.rstrip("/")
         if rel.endswith("/") and os.path.lexists(nested / ".git"):
@@ -563,7 +570,9 @@ def private_history_reason(checkout: pathlib.Path, runner: Runner) -> str | None
         return None
     if len(shas) > REFLOG_LIMIT:
         return "reflog_only"
-    lost = git(checkout, "rev-list", "-1", *shas, "--not", "--remotes", "--branches",
+    # HEAD itself is proven on GitHub by the caller's rule, possibly by a ref
+    # this clone never fetched (refs/pull/N/head), so what it reaches is not lost.
+    lost = git(checkout, "rev-list", "-1", *shas, "--not", "HEAD", "--remotes", "--branches",
                "--tags", runner=runner)
     if lost.returncode != 0:
         return "git_error"
@@ -593,6 +602,29 @@ def stash_reason(checkout: pathlib.Path, branch: str | None, head: str,
     return None
 
 
+def work_reason(checkout: pathlib.Path, kind: str, branch: str | None, head: str,
+                runner: Runner) -> str | None:
+    """Work that removing this checkout would delete, or None.
+
+    The one check before every removal, whether the merged rule or the plain
+    idle rule of tmp_checkouts chose the checkout, and whatever the disk
+    pressure is.
+    """
+    reason = (clean_reason(checkout, runner) or stash_reason(checkout, branch, head, runner)
+              or ignored_reason(checkout, runner))
+    if not reason and kind == "worktree":
+        reason = private_history_reason(checkout, runner)
+    if not reason and kind == "clone":
+        reason = clone_reason(checkout, runner)
+    return reason
+
+
+def head_of(checkout: pathlib.Path, runner: Runner) -> str | None:
+    proc = git(checkout, "rev-parse", "--verify", "-q", "HEAD^{commit}", runner=runner)
+    head = proc.stdout.strip()
+    return head if proc.returncode == 0 and SHA.fullmatch(head) else None
+
+
 def judge(checkout: pathlib.Path, kind: str, proof: Proof,
           runner: Runner) -> tuple[str, Any]:
     """("ready", info) | ("pending", info) | ("keep", reason).
@@ -600,17 +632,11 @@ def judge(checkout: pathlib.Path, kind: str, proof: Proof,
     `info` carries what removal needs. Called after tmp_checkouts' in-use,
     idle, lineage and has-worktrees gates.
     """
-    head_proc = git(checkout, "rev-parse", "--verify", "-q", "HEAD^{commit}", runner=runner)
-    head = head_proc.stdout.strip()
-    if head_proc.returncode != 0 or not SHA.fullmatch(head):
+    head = head_of(checkout, runner)
+    if head is None:
         return "keep", "git_error"
     branch = branch_of(checkout, runner)
-    reason = (clean_reason(checkout, runner) or stash_reason(checkout, branch, head, runner)
-              or ignored_reason(checkout, runner))
-    if not reason and kind == "worktree":
-        reason = private_history_reason(checkout, runner)
-    if not reason and kind == "clone":
-        reason = clone_reason(checkout, runner)
+    reason = work_reason(checkout, kind, branch, head, runner)
     if reason:
         if reason in HOLDS_WORK:
             proof.note_holding(checkout, reason, branch, head)
