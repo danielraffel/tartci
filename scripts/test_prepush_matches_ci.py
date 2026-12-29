@@ -271,6 +271,25 @@ class FastModeCoversTodaysFailureClassesTest(unittest.TestCase):
         self.assertIn('"$PY39" -m py_compile', self.text)
         self.assertIn('"$py311" -m py_compile', self.text)
 
+    def test_the_39_compile_uses_a_temporary_cache_and_keeps_its_result(self):
+        # A repair in a sandbox may not write to the interpreter's own cache.
+        body = re.search(r"^py_compile_39\(\) \{\n.*?^\}\n", self.text, re.M | re.S).group(0)
+        for wanted in (0, 1):
+            with self.subTest(exit=wanted), tempfile.TemporaryDirectory() as tmp:
+                fake = os.path.join(tmp, "python39")
+                with open(fake, "w", encoding="utf-8") as fh:
+                    fh.write('#!/bin/bash\nprintf %%s "$PYTHONPYCACHEPREFIX" > "%s/seen"\n'
+                             'test -d "$PYTHONPYCACHEPREFIX" || exit 9\nexit %d\n' % (tmp, wanted))
+                os.chmod(fake, 0o755)
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONPYCACHEPREFIX"}
+                env.update(PY39=fake, TMPDIR=tmp)
+                proc = subprocess.run(["/bin/bash", "-uo", "pipefail", "-c", body + "py_compile_39"],
+                                      cwd=ROOT, env=env, stdin=subprocess.DEVNULL)
+                cache = _read(os.path.join(tmp, "seen"))
+                self.assertEqual(proc.returncode != 0, bool(wanted))
+                self.assertEqual(os.path.dirname(cache), tmp)
+                self.assertFalse(os.path.exists(cache))
+
     def test_every_test_module_is_import_checked_under_39(self):
         # An unguarded `import tomllib` in a test module fails CI's whole
         # discover run; fast mode loads (not runs) every test module under 3.9.
