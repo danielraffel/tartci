@@ -23,8 +23,10 @@ CACHE_ROOT="${TARTCI_CI_CACHE:-${PULP_CI_CACHE:-$HOME/.cache/pulp-ci}}"
 CTEST_ARGS="${TARTCI_CTEST_ARGS:-${PULP_CTEST_ARGS:---output-on-failure --exclude-regex AudioWorkgroup --label-exclude slow}}"
 CMAKE_ARGS="${TARTCI_CMAKE_ARGS:-${PULP_CMAKE_ARGS:--DPULP_BUILD_TESTS=ON -DPULP_BUILD_EXAMPLES=ON}}"
 KEEP=0
+GUEST_AGENT=0
 CLONED=0
 RPID=""
+boot_log=""
 SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o TCPKeepAlive=yes)
 
 note(){ printf '\033[36m• %s\033[0m\n' "$*" >&2; }
@@ -37,7 +39,10 @@ tart-macos/run.sh — run one build+test inside an ephemeral Tart macOS VM.
 Usage:
   providers/tart-macos/run.sh --src /path/to/checkout [--golden pulp-build-runner:latest]
       [--vm macos-job-N] [--build-type Release] [--build-target target]
-      [--cmake-args "..."] [--ctest-args "..."] [--keep]
+      [--cmake-args "..."] [--ctest-args "..."] [--guest-agent] [--keep]
+
+  --guest-agent  Run via Tart Guest Agent as the configured VM user.
+                 Requires an agent-enabled golden. Never falls back to SSH.
 
 Environment:
   TART_HOME defaults to ~/VMs. TARTCI_* env names have PULP_* fallbacks for Pulp.
@@ -45,7 +50,6 @@ USAGE
 }
 
 command -v tart >/dev/null 2>&1 || die "tart not installed (brew install openai/tools/tart)"
-command -v ssh >/dev/null 2>&1 || die "ssh not installed"
 
 while [ $# -gt 0 ]; do case "$1" in
   --golden) GOLDEN="$2"; shift 2;;
@@ -57,10 +61,15 @@ while [ $# -gt 0 ]; do case "$1" in
   --cache-root) CACHE_ROOT="$2"; shift 2;;
   --cmake-args) CMAKE_ARGS="$2"; shift 2;;
   --ctest-args) CTEST_ARGS="$2"; shift 2;;
+  --guest-agent) GUEST_AGENT=1; shift;;
   --keep) KEEP=1; shift;;
   -h|--help) usage; exit 0;;
   *) die "unknown arg: $1";;
 esac; done
+
+if [ "$GUEST_AGENT" = 0 ]; then
+  command -v ssh >/dev/null 2>&1 || die "ssh not installed"
+fi
 
 [ -d "$SRC" ] || die "--src <checkout-dir> must exist (got: $SRC)"
 SRC="$(cd "$SRC" && pwd)"
@@ -71,6 +80,7 @@ tartci_fetchcontent_snapshot "$FETCHCONTENT_SOURCE_ROOT" \
   || die "no stable copy of the FetchContent sources ($FETCHCONTENT_SOURCE_ROOT); try again"
 
 cleanup(){
+  if [ -n "${boot_log:-}" ]; then rm -f "$boot_log"; fi
   if [ "$KEEP" = 1 ]; then note "--keep: leaving $VM (delete with: tart delete $VM)"; return; fi
   [ "$CLONED" = 1 ] || return
   tart stop "$VM" >/dev/null 2>&1 || true
@@ -88,33 +98,64 @@ CLONED=1
 if [ -n "$DISK" ]; then tart set "$VM" --disk-size "$DISK"; note "disk → ${DISK}G"; fi
 
 note "booting with host mounts (src and fetchcontent ro, ccache rw); baked Skia expected in the golden"
-boot_log="$(mktemp -t "tart-macos-run-$VM")"
+boot_log="$(mktemp "${TMPDIR:-/tmp}/tart-macos-run.XXXXXXXX")"
 tart run --no-graphics ${audio_option:+"$audio_option"} \
   --dir="src:$SRC:ro" \
   --dir="ccache:$CACHE_ROOT/ccache" \
   --dir="fetchcontent:$FETCHCONTENT_MOUNT_ROOT:ro" \
   "$VM" >"$boot_log" 2>&1 & RPID=$!
 
-IP=""
-for _ in $(seq 1 60); do IP="$(tart ip "$VM" 2>/dev/null || true)"; [ -n "$IP" ] && break; sleep 2; done
-if [ -z "$IP" ]; then
-  note "no IP after 120s — last tart run lines:"; tail -10 "$boot_log" >&2 2>/dev/null || true
-  rm -f "$boot_log"
-  die "no IP for $VM"
-fi
-rm -f "$boot_log"
+if [ "$GUEST_AGENT" = 1 ]; then
+  # The local guest agent addresses the clone by name. No IP lookup,
+  # ssh-agent, host-key exception or SSH client identity on this path.
+  deadline=$((SECONDS + 180))
+  agent_ready=0
+  while [ "$SECONDS" -lt "$deadline" ] && kill -0 "$RPID" 2>/dev/null; do
+    if guest_user="$(python3 "$_TARTCI_MACOS_ROOT/scripts/bounded_command.py" \
+        --timeout 10 --operation macos_guest_user -- \
+        tart exec "$VM" /usr/bin/id -un 2>/dev/null)"; then
+      [ "$guest_user" = "$VM_USER" ] || die "Tart Guest Agent is not running as the configured VM user"
+      agent_ready=1
+      break
+    fi
+    sleep 2
+  done
+  [ "$agent_ready" = 1 ] || die "Tart Guest Agent did not become ready for $VM"
+  note "vm $VM ready via Tart Guest Agent"
+  # The agent may restart between probes. Recheck the effective user in
+  # the process that receives the build, before it reads any of stdin.
+  guest_command=(tart exec -i "$VM" /usr/bin/env "BUILD_TYPE=$BUILD_TYPE"
+    "BUILD_TARGET=$BUILD_TARGET" "CMAKE_ARGS=$CMAKE_ARGS" "CTEST_ARGS=$CTEST_ARGS"
+    /bin/bash -c '
+      if [ "$(/usr/bin/id -un)" != "$1" ] || [ -z "$1" ]; then
+        echo "tartci: Tart Guest Agent user changed before build" >&2
+        exit 1
+      fi
+      exec /bin/bash -s
+    ' tartci "$VM_USER")
+else
+  IP=""
+  for _ in $(seq 1 60); do IP="$(tart ip "$VM" 2>/dev/null || true)"; [ -n "$IP" ] && break; sleep 2; done
+  if [ -z "$IP" ]; then
+    note "no IP after 120s — last tart run lines:"; tail -10 "$boot_log" >&2 2>/dev/null || true
+    die "no IP for $VM"
+  fi
 
-sshok=0
-for _ in $(seq 1 90); do
-  if ssh -n ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$IP" true 2>/dev/null; then sshok=1; break; fi
-  sleep 2
-done
-[ "$sshok" = 1 ] || die "ssh did not become ready for $VM at $IP"
-note "vm $VM up at $IP — running build ($BUILD_TYPE) + ctest in guest"
+  sshok=0
+  for _ in $(seq 1 90); do
+    if ssh -n ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$IP" true 2>/dev/null; then sshok=1; break; fi
+    sleep 2
+  done
+  [ "$sshok" = 1 ] || die "ssh did not become ready for $VM at $IP"
+  note "vm $VM up at $IP"
+  # ssh-stdin: the build script below is sent on stdin.
+  guest_command=(ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$IP"
+    "BUILD_TYPE='$BUILD_TYPE' BUILD_TARGET='$BUILD_TARGET' CMAKE_ARGS='$CMAKE_ARGS' CTEST_ARGS='$CTEST_ARGS' bash -s")
+fi
+note "running build ($BUILD_TYPE) + ctest in guest"
 
 set +e
-ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} -i "$SSH_KEY_PRIV" "$VM_USER@$IP" \
-  "BUILD_TYPE='$BUILD_TYPE' BUILD_TARGET='$BUILD_TARGET' CMAKE_ARGS='$CMAKE_ARGS' CTEST_ARGS='$CTEST_ARGS' bash -s" <<'GUEST'
+${guest_command[@]+"${guest_command[@]}"} <<'GUEST'
 set -euo pipefail
 eval "$(/opt/homebrew/bin/brew shellenv)"
 SHARED="/Volumes/My Shared Files"
