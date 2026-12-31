@@ -243,6 +243,19 @@ macOS runner golden, mounts source read-only plus ccache/FetchContent, builds in
 `docs/runbook.md` for the from-scratch, gotcha-by-gotcha guide and
 `docs/new-repo-agent-guide.md` to onboard a new repo.
 
+For an on-demand macOS build with an agent-enabled golden, use
+`tartci up macos --src <checkout> --guest-agent`. This sends the build directly
+to the named local clone through `tart exec -i`. It needs neither an IP
+address nor an SSH identity. The agent must run as `TARTCI_VM_USER`
+(`PULP_VM_USER` or `admin` by default). The provider checks the account at
+startup and again before the build. A missing agent, an unexpected account
+or a failed command stops the build without retrying over SSH. The usual
+clone cleanup and `--keep` behavior apply.
+
+This option applies only to `up macos`. Omitting it keeps the SSH path.
+`serve macos` and `run-in-vm` still need their own SSH configuration.
+Keep existing VM identities available for those commands.
+
 **The fleet is not Macs-only.** An x86_64 Proxmox host can serve the lanes
 Apple Silicon structurally cannot: native x64 Linux and
 non-blocking Windows x64 validation. `tart-linux` provisions **arm64** guests
