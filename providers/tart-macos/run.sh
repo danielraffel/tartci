@@ -98,7 +98,7 @@ CLONED=1
 if [ -n "$DISK" ]; then tart set "$VM" --disk-size "$DISK"; note "disk → ${DISK}G"; fi
 
 note "booting with host mounts (src and fetchcontent ro, ccache rw); baked Skia expected in the golden"
-boot_log="$(mktemp -t "tart-macos-run-$VM")"
+boot_log="$(mktemp "${TMPDIR:-/tmp}/tart-macos-run.XXXXXXXX")"
 tart run --no-graphics ${audio_option:+"$audio_option"} \
   --dir="src:$SRC:ro" \
   --dir="ccache:$CACHE_ROOT/ccache" \

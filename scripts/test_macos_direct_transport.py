@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,17 @@ class DirectTransport(unittest.TestCase):
         self.ssh = [e for e in self.events if e[0] == "ssh"]
         self.ips = [e for e in self.events if e[:2] == ["tart", "ip"]]
         return result
+
+    def test_boot_log_uses_a_portable_template_and_is_cleaned_up(self):
+        # Exercise GNU mktemp on Macs with coreutils as well as on Linux CI.
+        gnu = shutil.which("gmktemp")
+        if gnu:
+            (self.root / "mktemp").symlink_to(gnu)
+        temp = self.root / "temporary logs"
+        temp.mkdir()
+        result = self.build("--guest-agent", TMPDIR=str(temp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(temp.glob("tart-macos-run*")), [])
 
     def test_ssh_stays_the_default(self):
         result = self.build(BUILD_RC="17")
