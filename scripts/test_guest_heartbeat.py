@@ -164,6 +164,8 @@ class GuestHeartbeatTests(unittest.TestCase):
         self.assertIn("job_timeout", events)
         self.assertNotIn("RUN_CANCEL_POSTED", events, "stop-runner never cancels the run")
         self.assertIn("runner_stopped reason=job_timeout", events)
+        # scripts/job_limit_alarm.py builds its message from these fields.
+        self.assertRegex(events, r"job_timeout .*elapsed_s=\d+ limit_s=2 repo=Generous-Corp/pulp")
 
     def test_a_timed_out_job_cancels_its_run_by_default(self) -> None:
         listener = Listener(self, ALIVE_LONG)
@@ -323,6 +325,44 @@ class GuestLauncherTests(unittest.TestCase):
                 if ".pulp-gate" in name:
                     with self.subTest(plist=name):
                         self.assertIn(b"TARTCI_GUEST_HEARTBEAT_STALE_SECS", body)
+
+
+class JobLimitProfileTests(unittest.TestCase):
+    """One lane's job limit is a lane key; every other lane keeps two hours."""
+
+    @testing_support.requires_tomllib
+    def test_the_limit_renders_for_its_lane_only_and_rejects_values_out_of_range(self) -> None:
+        import sys
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import macos_fleet_lanes as fleet
+        body = (ROOT / "profiles" / "m1-macos-fleet.toml").read_text()
+        marker = "guest_heartbeat_stale_seconds = 600\n"
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "m1.toml"
+            path.write_text(body.replace(marker, marker + "job_timeout_seconds = 9000\n", 1))
+            rendered = fleet.rendered_plists(fleet.load(path))
+            limited = sorted(name for name, plist in rendered.items()
+                             if b"<key>TARTCI_JOB_TIMEOUT_SECS</key>\n\t\t<string>9000</string>" in plist)
+            self.assertEqual([name.split(".m1.")[1] for name in limited],
+                             ["pulp-gate.plist", "pulp-gate.slot2.plist"])
+            for bad in ("1799", "10801", '"9000"', "true"):
+                path.write_text(body.replace(marker, marker + f"job_timeout_seconds = {bad}\n", 1))
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "job_timeout_seconds"):
+                    fleet.load(path)
+
+    def test_the_runner_warns_at_three_quarters_of_the_lane_limit(self) -> None:
+        source = RUNNER.read_text()
+        lines = []
+        for name in ("JOB_TIMEOUT", "JOB_WARN"):
+            start = source.index(f'{name}="${{TARTCI_{name}_SECS:-')
+            lines.append(source[start:source.index("esac\n", start) + len("esac\n")])
+        for value, expected in ((None, "7200 5400"), ("9000", "9000 6750"), ("nope", "7200 5400")):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("TARTCI_JOB_")}
+            if value is not None:
+                env["TARTCI_JOB_TIMEOUT_SECS"] = value
+            done = subprocess.run(["/bin/bash", "-uc", "".join(lines) + 'echo "$JOB_TIMEOUT $JOB_WARN"'],
+                                  env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(done.stdout.strip(), expected, value)
 
 
 class StaleActionProfileTests(unittest.TestCase):

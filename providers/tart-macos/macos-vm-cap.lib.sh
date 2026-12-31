@@ -7,7 +7,7 @@
 : "${TARTCI_MACOS_CAP_FILE:=$HOME/.config/tartci/macos-vm-cap}"
 : "${TARTCI_MACOS_LOCKDIR:=$HOME/.config/tartci/macos-vm.lock.d}"
 : "${TARTCI_MACOS_RESV_DIR:=$HOME/.config/tartci/macos-vm-reservations}"
-: "${TARTCI_MACOS_RESV_TTL:=7200}"   # prune a reservation older than this (crash safety); > any build
+: "${TARTCI_MACOS_RESV_TTL:=7200}"   # prune a reservation older than this (crash safety); a running job renews its own
 : "${TARTCI_MACOS_LOCK_TRIES:=30}"   # × 0.5s ≈ 15s before failing open
 : "${TARTCI_MACOS_HARD_MAX:=2}"      # Apple allows 2 macOS guests/host — a hard ceiling no source may exceed
 
@@ -82,6 +82,25 @@ tartci_active_reservations(){
     n=$((n+1))
   done
   printf '%s' "$n"
+}
+
+# Restamp this supervisor's own reservation once it is half its lifetime old, so
+# a job longer than TARTCI_MACOS_RESV_TTL keeps its slot counted. Only a live
+# supervisor watching a job calls it, so the TTL still ends an abandoned one.
+tartci_renew_macos_slot(){
+  local resv="$1" pid tok ts now tmp
+  [ -n "$resv" ] && [ -f "$resv" ] || return 0
+  read -r pid tok ts _ <"$resv" 2>/dev/null || true
+  [ "${pid:-}" = "$$" ] || return 0
+  case "${ts:-}" in ''|*[!0-9]*) return 0 ;; esac
+  now="$(date +%s)"
+  [ $(( (now - ts) * 2 )) -gt "$TARTCI_MACOS_RESV_TTL" ] || return 0
+  # Not named resv.*: no reader may count the half-made copy.
+  tmp="$TARTCI_MACOS_RESV_DIR/.renew.$$"
+  if printf '%s %s %s' "$pid" "$tok" "$now" >"$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$resv" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+  fi
+  return 0
 }
 
 # Count live reservations WITHOUT pruning, for reporting and for decisions taken

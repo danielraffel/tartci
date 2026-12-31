@@ -1852,6 +1852,22 @@ def blocked_lane_pass(now: float | None = None) -> str | None:
     return None
 
 
+def job_limit_pass(launch_agents_dir: str, now: float | None = None) -> str | None:
+    """Tell the lead about a job near this host's own job limit, or ended by it
+    (scripts/job_limit_alarm.py). Never raises.
+    """
+    try:
+        import job_limit_alarm  # noqa: PLC0415 - sibling module
+        out = job_limit_alarm.alert_pass(launch_agents_dir, now=now)
+    except Exception as exc:  # noqa: BLE001 - the heal pass must go on
+        return (f"{_iso(utcnow())} launchd-watchdog: WARN job-limit check FAILED "
+                f"({type(exc).__name__}: {exc}); a job near its limit would not be reported")
+    lines = out["told"] + [f"{text} Lead message NOT sent ({why})." for text, why in out["failed"]]
+    if lines:
+        return f"{_iso(utcnow())} launchd-watchdog: WARN job limit: " + " ".join(lines)
+    return None
+
+
 def peer_stall_pass(now: float | None = None) -> str | None:
     """Tell someone when a PEER's launchd has stalled (scripts/peer_stall_alert.py).
 
@@ -2575,6 +2591,9 @@ def main(argv: list[str] | None = None) -> int:
         blocked_lane_line = blocked_lane_pass()
         if blocked_lane_line:
             print(blocked_lane_line)
+        job_limit_line = job_limit_pass(args.launch_agents_dir)
+        if job_limit_line:
+            print(job_limit_line)
         tailnet_line = tailnet_pass()
         if tailnet_line:
             print(tailnet_line)

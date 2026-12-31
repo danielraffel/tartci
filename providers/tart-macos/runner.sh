@@ -275,6 +275,7 @@ case "$STORAGE_HEALTH_TIMEOUT" in
 esac
 [ "$STORAGE_HEALTH_TIMEOUT" -le 30 ] || STORAGE_HEALTH_TIMEOUT=30
 JOB_TIMEOUT="${TARTCI_JOB_TIMEOUT_SECS:-7200}"
+case "$JOB_TIMEOUT" in ''|*[!0-9]*|0) JOB_TIMEOUT=7200 ;; esac
 TEARDOWN_STEP_TIMEOUT="${TARTCI_TEARDOWN_STEP_TIMEOUT_SECS:-5}"
 case "$TEARDOWN_STEP_TIMEOUT" in
   ''|*[!0-9]*|0) printf 'invalid TARTCI_TEARDOWN_STEP_TIMEOUT_SECS: expected 1-20\n' >&2; exit 1 ;;
@@ -312,7 +313,8 @@ PENDING_DELETE_ATTEMPTS=0
 PENDING_DELETE_SINCE=""
 PENDING_DELETE_LAST_SEEN=""
 CURRENT_TEARDOWN_PENDING=""
-JOB_WARN="${TARTCI_JOB_WARN_SECS:-5400}"
+JOB_WARN="${TARTCI_JOB_WARN_SECS:-$((JOB_TIMEOUT * 3 / 4))}"
+case "$JOB_WARN" in ''|*[!0-9]*|0) JOB_WARN=$((JOB_TIMEOUT * 3 / 4)) ;; esac
 IDLE_TIMEOUT="${TARTCI_RUNNER_IDLE_TIMEOUT_SECS:-900}"
 # The idle clock above starts when the guest runner prints "Listening for
 # Jobs", not when it is launched: GitHub's listener needs 40-68 s to get there
@@ -3098,13 +3100,20 @@ run_runner_until_done_unlayered(){
     fi
     if [ "$assigned" = 1 ]; then
       job_elapsed=$((now - assigned_at))
+      # A lane's limit may be longer than a reservation's lifetime.
+      ! declare -F tartci_renew_macos_slot >/dev/null || tartci_renew_macos_slot "${CURRENT_RESV:-}"
       [ -n "$CURRENT_RUN_ID" ] || capture_current_job || true
       if [ "$warned" = 0 ] && [ "$job_elapsed" -ge "$JOB_WARN" ]; then
         warned=1
-        event job_warn "elapsed=${job_elapsed}s"
+        # scripts/job_limit_alarm.py reads both events and tells the lead.
+        event job_warn "elapsed=${job_elapsed}s limit=${JOB_TIMEOUT}s run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-}" \
+          "elapsed_s=$job_elapsed" "limit_s=$JOB_TIMEOUT" "repo=$REPO" \
+          "run_id=${CURRENT_RUN_ID:-}" "job_id=${CURRENT_JOB_ID:-}"
       fi
       if [ "$job_elapsed" -ge "$JOB_TIMEOUT" ]; then
-        event job_timeout "elapsed=${job_elapsed}s run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-} rerun_eligible=pending-revalidation observation=$CURRENT_JOB_CAPTURE_STATUS stale_action=$(tartci_stale_action)"
+        event job_timeout "elapsed=${job_elapsed}s run_id=${CURRENT_RUN_ID:-} job_id=${CURRENT_JOB_ID:-} rerun_eligible=pending-revalidation observation=$CURRENT_JOB_CAPTURE_STATUS stale_action=$(tartci_stale_action) limit=${JOB_TIMEOUT}s" \
+          "elapsed_s=$job_elapsed" "limit_s=$JOB_TIMEOUT" "repo=$REPO" \
+          "run_id=${CURRENT_RUN_ID:-}" "job_id=${CURRENT_JOB_ID:-}"
         handle_stalled_assignment job_timeout
         # A cancelled run gives the listener something to exit on; a stopped
         # runner has nothing to wait for.

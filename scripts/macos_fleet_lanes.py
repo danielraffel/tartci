@@ -151,7 +151,7 @@ LANE_KEYS = {
     "fallback_preferred_hosts",
     "fallback_peer_max_age_seconds",
     "warm_vm", "warm_vm_max_park_seconds", "guest_heartbeat_stale_seconds",
-    "stale_action",
+    "stale_action", "job_timeout_seconds",
     "admission_precheck_overlap", "admission_precheck_overlap_backoff_seconds",
     "v2_gate_classes", "queue_merge_group_quota", "refresh_after_every_serve",
     "forced_discoveries_per_hour",
@@ -1428,6 +1428,14 @@ def load(path: Path) -> dict:
         if stale_action is not None and stale_action not in ("cancel-run", "stop-runner"):
             fail(
                 f"lane {lane_id}: stale_action must be \"cancel-run\" or \"stop-runner\""
+            )
+        # Three hours: self-update and pool usage assume no VM lives longer.
+        job_timeout = lane.get("job_timeout_seconds")
+        if job_timeout is not None and (
+                type(job_timeout) is not int or not 1800 <= job_timeout <= 10800):
+            fail(
+                f"lane {lane_id}: job_timeout_seconds must be an integer from "
+                "1800 through 10800"
             )
         idle_timeout = lane.get("runner_idle_timeout_seconds")
         if idle_timeout is not None and (
@@ -4162,6 +4170,8 @@ def lane_plist(
         env["TARTCI_GUEST_HEARTBEAT_STALE_SECS"] = str(lane["guest_heartbeat_stale_seconds"])
     if "stale_action" in lane:
         env["TARTCI_STALE_ACTION"] = lane["stale_action"]
+    if "job_timeout_seconds" in lane:
+        env["TARTCI_JOB_TIMEOUT_SECS"] = str(lane["job_timeout_seconds"])
     if "runner_idle_timeout_seconds" in lane:
         env["TARTCI_RUNNER_IDLE_TIMEOUT_SECS"] = str(
             lane["runner_idle_timeout_seconds"]
