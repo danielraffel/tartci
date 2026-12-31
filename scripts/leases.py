@@ -2749,7 +2749,7 @@ def attach_guardian_writer(
         write_records(store_dir, records)
 
 
-def finish_guard_run(
+def finish_guard_run_once(
     args: argparse.Namespace,
     guardian: dict[str, Any],
     writer: dict[str, Any] | None,
@@ -2784,6 +2784,25 @@ def finish_guard_run(
             for field in GUARDIAN_FIELDS:
                 target.pop(field, None)
         write_records(store_dir, records)
+
+
+def finish_guard_run(
+    args: argparse.Namespace,
+    guardian: dict[str, Any],
+    writer: dict[str, Any] | None,
+) -> None:
+    """finish_guard_run_once, retried for as long as the store lock stays busy.
+
+    Giving up would leave a dead guardian on the record once this process
+    exits, and the next reclaim would drop a live supervisor's lease. While
+    this process waits it is a live guardian, so the lease is kept.
+    """
+    while True:
+        try:
+            return finish_guard_run_once(args, guardian, writer)
+        except lease_lock.LockTimeout as exc:
+            print(f"guard-run: waiting to hand lease {args.id} back: {exc}",
+                  file=sys.stderr, flush=True)
 
 
 def guard_exec(args: argparse.Namespace) -> int:
@@ -3416,7 +3435,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         result = {"ok": False, "error": str(exc)}
         rc = 2
-    if result.get("reason") in ("lease_lock_timeout", external_only_policy.REASON,
+    if result.get("reason") in (external_only_policy.REASON,
                                  external_only_policy.REASON_UNREADABLE):
         print(result["message"], file=sys.stderr)
     if args.command == "release" and rc != 0:

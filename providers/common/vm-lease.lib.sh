@@ -1219,7 +1219,15 @@ tartci_release_vm_lease(){
   tartci_stop_vm_lease_heartbeat
   # An acquired lease remains authoritative even if configuration changes.
   # Always release by exact ID; the current public enable knob is irrelevant.
-  python3 "$TARTCI_ROOT/scripts/leases.py" release --id "$lease_id" --json >/dev/null 2>&1 || rc=$?
+  # 75: the store lock stayed busy and nothing was released. Forgetting the id
+  # would hold the capacity for as long as this supervisor lives, so retry.
+  while :; do
+    rc=0
+    python3 "$TARTCI_ROOT/scripts/leases.py" release --id "$lease_id" --json >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 75 ] || break
+    tartci_vm_lease_note "lease store lock busy; retrying release of $lease_id"
+    sleep "${TARTCI_VM_LEASE_RELEASE_RETRY_SECS:-5}"
+  done
   [ "$rc" -eq 0 ] || tartci_vm_lease_note "lease release reported rc=$rc for $lease_id"
   TARTCI_ACTIVE_VM_LEASE_ID=""
   _tartci_vm_lease_bypass_state=()

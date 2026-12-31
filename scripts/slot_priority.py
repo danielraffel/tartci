@@ -149,11 +149,11 @@ def live_intents(
 
 @contextlib.contextmanager
 def store_lock(store_dir: pathlib.Path, timeout: float) -> Iterator[bool]:
-    """The lease store's own lock, but bounded: yields False when not got in time.
+    """The lease store's own lock, but yields False when not got in time.
 
-    `leases.locked_store` blocks without limit, which is right for a lease but
-    not here: a ranker that cannot get the lock claims first-come instead of
-    holding the lane loop.
+    `leases.locked_store` raises, which is right for a lease but not here: a
+    ranker that cannot get the lock claims first-come instead of holding the
+    lane loop.
     """
     if fcntl is None:  # pragma: no cover - tartci hosts are POSIX
         with leases.locked_store(store_dir):

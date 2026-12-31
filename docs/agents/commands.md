@@ -83,6 +83,7 @@ A lease command that cannot get the store lock exits 75 with reason
 `lease_lock_timeout` and names the holder. The limit is 10 s for `status` and
 `heartbeat`, 30 s for writes and `--wait-secs` for `acquire` (10 s at least).
 The lock is never broken: if the holder is stopped, resume it (`kill -CONT`).
+Releasing a VM lease and handing one back after `guard-run` keep retrying.
 
 ## Guard
 
