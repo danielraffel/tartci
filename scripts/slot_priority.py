@@ -74,6 +74,7 @@ except ImportError:  # pragma: no cover - tartci hosts are POSIX
     fcntl = None  # type: ignore[assignment]
 
 import host_profile
+import lease_lock
 import leases
 import slot_demand
 
@@ -148,32 +149,26 @@ def live_intents(
 
 @contextlib.contextmanager
 def store_lock(store_dir: pathlib.Path, timeout: float) -> Iterator[bool]:
-    """The lease store's own lock, but bounded: yields False when not got in time.
+    """The lease store's own lock, but yields False when not got in time.
 
-    `leases.locked_store` blocks without limit, which is right for a lease but
-    not here: a ranker that cannot get the lock claims first-come instead of
-    holding the lane loop.
+    `leases.locked_store` raises, which is right for a lease but not here: a
+    ranker that cannot get the lock claims first-come instead of holding the
+    lane loop.
     """
     if fcntl is None:  # pragma: no cover - tartci hosts are POSIX
         with leases.locked_store(store_dir):
             yield True
         return
     store_dir.mkdir(parents=True, exist_ok=True)
-    with (store_dir / "leases.lock").open("a+", encoding="utf-8") as handle:
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    yield False
-                    return
-                time.sleep(0.05)
-        try:
+    entered = False
+    try:
+        with lease_lock.held(store_dir / "leases.lock", max(0.0, timeout)):
+            entered = True
             yield True
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except lease_lock.LockTimeout:
+        if entered:
+            raise
+        yield False
 
 
 def mode_setting(override: Optional[str] = None) -> str:
