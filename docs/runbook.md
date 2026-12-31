@@ -4642,8 +4642,8 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   tracks with the same content, or that a tracked build script writes do not.
   When git cannot answer, the file counts as hand-made. The build-folder pass
   reports `hand_made_file (<path>)`; commit or move that file to free the folder.
-  The search gets 300 s per build-folder pass; a folder it does not reach stays
-  as `hand_made_unchecked`, and the summary's `hand_made_search` counts it.
+  The search gets 300 s per build-folder pass; then the pass stops
+  (`hand_made_search.cut_off`), and the next one goes on from that folder.
 
   `worktree_root_checkouts = true` applies the same rules to `worktrees_root`
   (enabled on m3 only, where that root is agent territory; on m1 and m5 it is
@@ -4717,6 +4717,27 @@ memory-bound/OOM — before this existed). Three pieces tie together:
   longer, and a per-command timeout then keeps a checkout rather than
   removing it. `TARTCI_RECLAIM_FOREGROUND=1` keeps a manual pass at normal
   priority. The `--on-lease-denial` reclaim is never demoted.
+
+  Listing the build directories has a budget of 300 seconds, shared between the
+  roots. Examining and removing then get the rest of the pass, and at least 600
+  seconds. A pass that runs out of either saves its position for each root in
+  `~/.tartci/state/reclaim/disk-reclaim-cursors.json`, and the next pass starts
+  there and wraps around at the end. The position never passes a build
+  directory that was not examined. A dry run does not move it. Delete the file
+  to start at the top. The root that got no turn in the last pass goes first,
+  then the one whose volume is under pressure.
+
+  The summary counts `examined`, `unmeasured` (could not be read, or took longer
+  than the whole budget) and `deferred` (not reached). The receipt's
+  `scan_by_root` has the position and the end of the last full round for each
+  root. The result is `incomplete` when the listing was cut off or more than
+  half of the examined directories were unmeasured; the exit codes are
+  unchanged. `doctor fleet` reports a problem (`reclaim_pass_degraded`) for the
+  second case, and for a root without a full round in 24 hours.
+
+  `[reclaim] keep_folders = [".fleet-pass-*"]` lists folder names that no tier
+  touches, at any depth and age. Pulp's own reapers do not read it. A profile
+  whose list cannot be read fails the pass before anything is removed.
 
   Exit 3 means the pass ran and a scanned volume is still below the
   `--fail-below-gb` floor. `pool status` and `doctor fleet`

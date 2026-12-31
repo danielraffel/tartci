@@ -56,6 +56,7 @@ from typing import Any, Callable, Optional
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import checkout_outputs  # noqa: E402  (enclosing_checkout)
 import hand_made  # noqa: E402
+import keep_folders  # noqa: E402
 import scratch_dirs  # noqa: E402  (remove_tree, size_bytes)
 
 try:
@@ -124,6 +125,7 @@ def settings_from_table(table: Any) -> tuple[Optional[dict[str, Any]], str]:
     if problems:
         return None, "; ".join(problems)
     settings: dict[str, Any] = {"roots": [pathlib.Path(r) for r in table[ROOTS_KEY]]}
+    settings[keep_folders.KEY] = keep_folders.of(table)
     for name, key in KEYS.items():
         settings[name] = table.get(key, DEFAULTS[name])
     return settings, "enabled"
@@ -331,6 +333,9 @@ def scan(settings: dict[str, Any], *, fix: bool, runner: Runner = subprocess.run
             if clock() - started > settings["budget_seconds"]:
                 report["capped"] = "budget_seconds"
                 break
+            if keep_folders.match(path.relative_to(root).parts, settings.get(keep_folders.KEY, ())):
+                keep("keep_folders")
+                continue
             days = PROTECTED_IDLE_DAYS if protected(path, root) else settings["idle_days"]
             days = max(days, settings["idle_days"])
             try:

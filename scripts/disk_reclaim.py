@@ -74,12 +74,13 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, NamedTuple
 
 import boot_usage
 import disk_available
 import checkout_outputs
 import hand_made
+import keep_folders
 import pulp_reapers
 import gate_ccache_trim
 import scratch_dirs
@@ -127,9 +128,13 @@ PROGRESS_INTERVAL_S = 300.0
 ROOT_PROBE_TIMEOUT_S = 15.0
 PASS_TIMEOUT_S = 900.0
 PASS_DEADLINE: float | None = None
+SCAN_BUDGET_S = 300.0
+MIN_EXAMINE_BUDGET_S = 600.0
+# The budget of the running step: listing one root, or examining the candidates.
+STEP_DEADLINE: float | None = None
 # The search for hand-made files gets a third of the pass, over all old build
-# folders together (203 folders: median 0.2 s, worst 25 s, 91 s in all). A
-# folder it does not reach stays, and the summary counts it.
+# folders together (203 folders: median 0.2 s, worst 25 s, 91 s in all). When it
+# is used up the pass stops, and the next one goes on from there.
 HAND_MADE_BUDGET_S = 300.0
 HAND_MADE_SEARCH: dict[str, float] = {"spent_s": 0.0, "unchecked": 0}
 # Pulp's reapers each run for up to 1800 s and 3000 s (pulp_reapers.REAPER_TIMEOUT_S), so the
@@ -373,43 +378,175 @@ def nested_source_marker(
     return None, True
 
 
-def find_candidates(roots: list[pathlib.Path], maxdepth: int,
-                    output_kinds: bool = False) -> list[pathlib.Path]:
-    """Directories under `roots` whose name looks like a build directory.
+class BudgetReached(OSError):
+    """Our own time ran out. It says nothing about the directory that was asked."""
+
+    def __init__(self, tried: bool) -> None:
+        super().__init__(errno.ETIMEDOUT, "reclaim time budget reached")
+        self.tried = tried
+
+
+class Listing(NamedTuple):
+    """`position` is the last directory that is done, with everything below it."""
+
+    found: list[pathlib.Path]
+    cut_off: bool
+    position: tuple[str, ...]
+
+
+def list_root(root: pathlib.Path, maxdepth: int, output_kinds: bool = False,
+              after: tuple[str, ...] = (), until: tuple[str, ...] | None = None,
+              skip: frozenset[pathlib.Path] = frozenset(),
+              keep: tuple[str, ...] = ()) -> Listing:
+    """Build directories under `root`, depth first in name order.
 
     Does not descend into a candidate (a nested `build/` inside a build tree is
-    reclaimed with its parent), does not follow symlinks, and never returns a
-    root itself.
+    reclaimed with its parent), does not follow symlinks, and never returns the
+    root itself. `after` and everything below it is left out, and only its
+    ancestors are listed again. `until` is the last directory looked at, with
+    everything below it. A directory in `skip` is another root and has its own walk.
+    One whose name matches `keep` stays, with everything in it (keep_folders.py).
     """
     found: list[pathlib.Path] = []
-    for root in roots:
-        if not root.is_dir():
-            continue
-        stack: list[tuple[pathlib.Path, int]] = [(root, 0)]
-        while stack:
-            current, depth = stack.pop()
-            if depth >= maxdepth:
+    position = after
+    asked: tuple[str, ...] = ()
+
+    def walk(current: pathlib.Path, relative: tuple[str, ...]) -> None:
+        nonlocal position, asked
+        if len(relative) >= maxdepth:
+            return
+        asked = relative
+        try:
+            entries = sorted(bounded_scandir(current), key=lambda entry: entry.name)
+        except BudgetReached:
+            raise
+        except OSError as error:
+            if error.errno in (errno.EPERM, errno.EACCES):
+                # A refusal is "could not look", never "empty": name it, so
+                # a directory that would prompt or is protected is visible.
+                SCAN_REFUSED.append(str(current))
+                print(f"disk_reclaim: skipped {current}: {os.strerror(error.errno)}",
+                      file=sys.stderr)
+            return
+        for entry in entries:
+            here = relative + (entry.name,)
+            if until is not None and here > until and here[:len(until)] != until:
+                return
+            if here <= after and (here == after or after[:len(here)] != here):
                 continue
-            try:
-                entries = bounded_scandir(current)
-            except OSError as error:
-                if error.errno in (errno.EPERM, errno.EACCES):
-                    # A refusal is "could not look", never "empty": name it, so
-                    # a directory that would prompt or is protected is visible.
-                    SCAN_REFUSED.append(str(current))
-                    print(f"disk_reclaim: skipped {current}: "
-                          f"{os.strerror(error.errno)}", file=sys.stderr)
+            child = pathlib.Path(entry.path)
+            if (not entry.is_dir(follow_symlinks=False) or child in skip
+                    or keep_folders.match((entry.name,), keep)):
                 continue
-            for entry in entries:
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                child = pathlib.Path(entry.path)
-                if is_build_dir_name(entry.name) or (
-                        output_kinds and checkout_outputs.kind_of(entry.name)):
-                    found.append(child)
-                    continue
-                stack.append((child, depth + 1))
-    return sorted(found)
+            if is_build_dir_name(entry.name) or (
+                    output_kinds and checkout_outputs.kind_of(entry.name)):
+                found.append(child)
+            else:
+                walk(child, here)
+            position = here
+
+    if not root.is_dir():
+        return Listing(found, False, ())
+    try:
+        walk(root, ())
+    except BudgetReached as reached:
+        if position == after and reached.tried and asked:
+            # One directory used up the whole turn. Leave it for the next round,
+            # or it would stop every pass at the same place.
+            print(f"disk_reclaim: {root.joinpath(*asked)} used up the listing time; "
+                  "skipped until the next round", file=sys.stderr)
+            position = asked
+        return Listing(found, True, position)
+    return Listing(found, False, position)
+
+
+def find_candidates(roots: list[pathlib.Path], maxdepth: int,
+                    output_kinds: bool = False) -> list[pathlib.Path]:
+    """Every build directory under `roots`, in one walk."""
+    return sorted(path for root in roots
+                  for path in list_root(root, maxdepth, output_kinds).found)
+
+
+class RootScan:
+    """One root's part of a pass, and where its next one starts.
+
+    A pass starts after the saved position, goes to the end of the root and then
+    from the top to that position. The position never passes a candidate that was
+    not examined, so passes that are cut off still reach every candidate.
+    """
+
+    def __init__(self, root: pathlib.Path, saved: Any, now: float) -> None:
+        saved = saved if isinstance(saved, dict) else {}
+
+        def stamp(key: str) -> float | None:
+            value = saved.get(key)
+            usable = type(value) in (int, float) and 0 <= value <= now
+            return float(value) if usable else None
+
+        after = saved.get("after")
+        self.root = root
+        self.after = pathlib.PurePath(after).parts if isinstance(after, str) else ()
+        self.first_seen = stamp("first_seen") or now
+        self.full_round = stamp("full_round")
+        self.last_turn = stamp("last_turn") or 0.0
+        self.found: list[pathlib.Path] = []
+        self.to_the_end: int | None = None
+        self.cut_off = False
+        self.position: tuple[str, ...] = ()
+        self.examined = 0
+
+    def list(self, maxdepth: int, output_kinds: bool, skip: frozenset[pathlib.Path],
+             keep: tuple[str, ...]) -> None:
+        part = list_root(self.root, maxdepth, output_kinds, after=self.after,
+                         skip=skip, keep=keep)
+        self.found = part.found
+        if not part.cut_off:
+            self.to_the_end = len(part.found)
+            if self.after:
+                part = list_root(self.root, maxdepth, output_kinds, until=self.after,
+                                 skip=skip, keep=keep)
+                self.found = self.found + part.found
+        self.cut_off, self.position = part.cut_off, part.position
+
+    def finish(self, now: float) -> None:
+        """Move the position over what was examined."""
+        if self.to_the_end is not None and self.examined >= self.to_the_end:
+            self.full_round = now
+        if self.examined < len(self.found):
+            if self.examined:
+                last = self.found[self.examined - 1]
+                self.after = last.relative_to(self.root).parts
+        else:
+            self.after = self.position if self.cut_off else ()
+        if self.examined or not self.found:
+            self.last_turn = now
+
+    def saved(self) -> dict[str, Any]:
+        return {"after": str(pathlib.PurePath(*self.after)) if self.after else None,
+                "first_seen": self.first_seen, "full_round": self.full_round,
+                "last_turn": self.last_turn}
+
+    def report(self) -> dict[str, Any]:
+        return {**self.saved(), "candidates": len(self.found), "examined": self.examined,
+                "deferred": len(self.found) - self.examined, "cut_off": self.cut_off}
+
+
+CURSORS_FILE = "disk-reclaim-cursors.json"
+
+
+def load_cursors(directory: pathlib.Path) -> dict[str, Any]:
+    """Unreadable state starts every root from the top."""
+    try:
+        value = json.loads((directory / CURSORS_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def scan_incomplete(report: dict[str, Any]) -> bool:
+    unmeasured = report.get("unmeasured_candidates") or 0
+    return bool(report.get("listing_cut_off")
+                or unmeasured * 2 > (report.get("examined_candidates") or 0))
 
 
 # Errnos that mean "this subtree exists and we were refused", which is the
@@ -458,17 +595,20 @@ def bounded_scandir(path: Any, timeout: float | None = None) -> list[os.DirEntry
 
     The listing runs on a daemon thread. A listing stuck in the kernel cannot
     be cancelled, so its thread is abandoned; being a daemon thread, it does
-    not keep the pass from exiting. Every abandoned path is recorded in
-    SCAN_TIMEOUTS and printed, so the directory that blocks is named.
+    not keep the pass from exiting. A directory timeout is recorded in
+    SCAN_TIMEOUTS and printed; a budget cutoff is only a deferred position.
     """
     if is_app_container(path):
         APP_CONTAINERS_SKIPPED.append(str(path))
         raise OSError(errno.EPERM, "another app's data container is never listed", str(path))
     limit = SCANDIR_TIMEOUT_S if timeout is None else timeout
-    if PASS_DEADLINE is not None:
-        remaining = PASS_DEADLINE - time.monotonic()
+    deadline = PASS_DEADLINE if STEP_DEADLINE is None else STEP_DEADLINE
+    budget_limited = False
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise OSError(errno.ETIMEDOUT, "reclaim pass deadline reached")
+            raise BudgetReached(tried=False)
+        budget_limited = remaining < limit
         limit = min(limit, remaining)
     result: dict[str, Any] = {}
 
@@ -482,6 +622,8 @@ def bounded_scandir(path: Any, timeout: float | None = None) -> list[os.DirEntry
     worker.start()
     worker.join(limit)
     if worker.is_alive():
+        if budget_limited:
+            raise BudgetReached(tried=True)
         SCAN_TIMEOUTS.append(str(path))
         print(f"disk_reclaim: SCAN TIMEOUT: listing {path} did not return in "
               f"{limit:.0f}s; skipped (nothing under it is deleted)", file=sys.stderr)
@@ -854,10 +996,14 @@ def discover_roots() -> list[pathlib.Path]:
 
 
 def parse_roots(raw: str | None) -> list[pathlib.Path]:
-    if not raw:
-        return discover_roots()
-    return [pathlib.Path(os.path.expanduser(part)).resolve()
-            for part in raw.split(":") if part]
+    roots = (discover_roots() if not raw else
+             [pathlib.Path(os.path.expanduser(part)).resolve()
+              for part in raw.split(":") if part])
+    unique: list[pathlib.Path] = []
+    for root in roots:
+        if root not in unique:
+            unique.append(root)
+    return unique
 
 
 def device_id(path: pathlib.Path) -> int | None:
@@ -1085,7 +1231,8 @@ def pass_summary(receipt: dict[str, Any], code: int | None) -> dict[str, Any]:
         "duration_s": round(finished - receipt.get("started_ts", finished), 1),
         "exit_code": code,
         # None is "the pass raised"; a receipt must still say it ran and failed.
-        "result": "ok" if code == 0 else "failed",
+        "result": ("failed" if code is None else "incomplete" if scan_incomplete(report)
+                   else "ok" if code == 0 else "failed"),
         "mode": receipt.get("mode"),
         "priority": receipt.get("priority"),
         "pressure": report.get("pressure"),
@@ -1150,6 +1297,11 @@ def pass_summary(receipt: dict[str, Any], code: int | None) -> dict[str, Any]:
                       if receipt.get("mode") == "fix" else 0)
     summary["boot_volume"] = report.get("boot_volume")
     summary["scan_timeouts"] = report.get("scan_timeouts") or []
+    summary["examined_candidates"] = report.get("examined_candidates", 0)
+    summary["unmeasured_candidates"] = report.get("unmeasured_candidates", 0)
+    summary["deferred_candidates"] = report.get("deferred_candidates", 0)
+    summary["listing_cut_off"] = bool(report.get("listing_cut_off"))
+    summary["scan_by_root"] = report.get("scan_by_root") or {}
     summary["hand_made_search"] = report.get("hand_made_search")
     summary["reclaimed_bytes"] = (int(summary["tartci_reclaimed_bytes"] or 0)
                                   + int(summary["pulp_reapers"]["reclaimed_bytes"] or 0)
@@ -1295,6 +1447,10 @@ def record_pass(args: argparse.Namespace, receipt: dict[str, Any],
         "event": "reclaim_pass",
         "detail": (f"exit {code}; reclaimed {summary['reclaimed_bytes'] / GIB:.1f} GiB "
                    f"(pulp {summary['pulp_reapers']['reclaimed_bytes'] / GIB:.1f} GiB)"
+                   f"; examined {summary.get('examined_candidates', 0)}"
+                   f", unmeasured {summary.get('unmeasured_candidates', 0)}"
+                   f", deferred {summary.get('deferred_candidates', 0)}"
+                   f", listing {'cut off' if summary.get('listing_cut_off') else 'complete'}"
                    + tmp_checkout_detail(summary.get("tmp_checkouts"))
                    + scratch_detail(summary.get("scratch_dirs"))
                    + worktree_outputs_detail(summary.get("worktree_outputs"))
@@ -1431,8 +1587,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
-    global PASS_DEADLINE
-    PASS_DEADLINE = time.monotonic() + PASS_TIMEOUT_S
+    global PASS_DEADLINE, STEP_DEADLINE
+    pass_started = time.monotonic()
+    PASS_DEADLINE = pass_started + PASS_TIMEOUT_S
+    STEP_DEADLINE = None
     HAND_MADE_SEARCH.update(spent_s=0.0, unchecked=0)
     # Every other knob widens or narrows what is examined. These two decide
     # whether anything is examined at all: a zero age gate deletes every
@@ -1564,8 +1722,26 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
     active = active_command_lines()
     # Only a pressured pass looks for the output kinds, so with no pressure the
     # walk (and which CMake trees it reaches) is exactly the tier-off walk.
-    candidates = (find_candidates(roots, args.maxdepth, output_kinds=True)
-                  if outputs and pressure else find_candidates(roots, args.maxdepth))
+    # The root that got no turn in the last pass goes first, then the one whose
+    # volume is under pressure, then the one with the least free space.
+    free_by_device = {item.get("device"): item.get("free_bytes") for item in volumes_before}
+    keep = keep_folders.read(pulp_reapers.default_profile_path())
+    saved_cursors = load_cursors(state_dir(args))
+    scans = [RootScan(root, saved_cursors.get(str(root)), now) for root in roots]
+
+    def turn(scan: RootScan) -> tuple[float, bool, float]:
+        free = free_by_device.get(device_id(scan.root))
+        return (scan.last_turn, not pressured(scan.root),
+                float("inf") if free is None else free)
+
+    scans.sort(key=turn)
+    listing_ends = time.monotonic() + SCAN_BUDGET_S
+    for index, scan in enumerate(scans):
+        started = time.monotonic()
+        STEP_DEADLINE = started + max(0.0, listing_ends - started) / (len(scans) - index)
+        scan.list(args.maxdepth, bool(outputs and pressure), frozenset(roots), keep)
+    STEP_DEADLINE = None
+    candidates = [(scan, path) for scan in scans for path in scan.found]
     tier_cwds: list[str] | None | bool = True
     tier_status: dict = {}
     progress.emit(f"scanned {len(candidates)} candidate(s)", force=True)
@@ -1574,7 +1750,15 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
     kept: list[dict[str, Any]] = []
     reclaimed = 0
 
-    for index, path in enumerate(candidates, start=1):
+    # Whatever the listing took, examining gets its own time, and so does each
+    # command it runs.
+    STEP_DEADLINE = time.monotonic() + max(
+        MIN_EXAMINE_BUDGET_S, PASS_DEADLINE - time.monotonic())
+    PASS_DEADLINE = max(PASS_DEADLINE, STEP_DEADLINE)
+    unread = 0
+    for index, (scan, path) in enumerate(candidates, start=1):
+        if time.monotonic() >= STEP_DEADLINE:
+            break
         progress.emit(
             f"{index}/{len(candidates)} examined, "
             f"{reclaimed / GIB:.1f} GiB so far")
@@ -1582,10 +1766,19 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
         if checkout_outputs.kind_of(path.name) and not pressured(path):
             # The output kinds belong to the checkout tier, which only runs on
             # a volume under pressure.
+            scan.examined += 1
             kept.append({"path": str(path), "reason": "no_pressure", "age_days": 0.0})
             continue
         delete, reason, age_days = classify(
             path, now=now, min_age_days=candidate_min_age, active=active)
+        if reason == "unmeasured":
+            if time.monotonic() >= STEP_DEADLINE and index > 1:
+                # Cut off by our budget: the next pass measures it.
+                break
+            unread += 1
+        if reason == "hand_made_unchecked":
+            break  # the next pass starts here, with new search time
+        scan.examined += 1
         if delete and checkout_tier(path, candidate_min_age):
             if tier_cwds is True:
                 tier_cwds = tmp_checkouts.process_cwds()
@@ -1660,6 +1853,20 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
         # first step every rollout starts with.
         reclaimed += size
         deleted.append(record)
+
+    STEP_DEADLINE = None
+    for scan in scans:
+        scan.finish(now)
+    if args.fix and active is not None:
+        try:
+            _atomic_write(state_dir(args) / CURSORS_FILE, json.dumps(
+                {str(scan.root): scan.saved() for scan in scans}, sort_keys=True) + "\n")
+        except OSError as error:
+            # The next pass then examines the same candidates again.
+            print(f"disk_reclaim: the scan position was not saved: {error}", file=sys.stderr)
+    examined = sum(scan.examined for scan in scans)
+    deferred = len(candidates) - examined
+    listing_cut_off = any(scan.cut_off for scan in scans)
 
     # Pulp's own reapers, when this host opted in. After tartci's pass rather
     # than before, so free_bytes_before stays the true start of the pass, and
@@ -1802,9 +2009,14 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
         # was judged or removed.
         "scan_timeouts": list(SCAN_TIMEOUTS),
         "hand_made_search": {"spent_s": round(HAND_MADE_SEARCH["spent_s"], 1),
-                             "unchecked": int(HAND_MADE_SEARCH["unchecked"])},
+                             "cut_off": bool(HAND_MADE_SEARCH["unchecked"])},
         "app_containers_skipped": list(APP_CONTAINERS_SKIPPED),
         "scan_refused": list(SCAN_REFUSED),
+        "examined_candidates": examined,
+        "unmeasured_candidates": unread,
+        "deferred_candidates": deferred,
+        "listing_cut_off": listing_cut_off,
+        "scan_by_root": {str(scan.root): scan.report() for scan in scans},
     }
     receipt["report"] = report
 
@@ -1826,9 +2038,15 @@ def _run(args: argparse.Namespace, receipt: dict[str, Any]) -> int:
               + f"{freed_verb} {(reclaimed + worktree_bytes) / GIB:.1f} GiB; "
               f"free {free_text} "
               f"(pressure={'yes' if pressure else 'no'}, age gate {min_age:g}d)")
+        print(f"disk_reclaim: examined {examined}, unmeasured {unread}, "
+              f"deferred {deferred}")
+        for scan in scans:
+            if scan.cut_off or scan.examined < len(scan.found):
+                print(f"disk_reclaim: {scan.root}: the next pass starts after "
+                      f"{'/'.join(scan.after) or 'the top'}")
         if HAND_MADE_SEARCH["unchecked"]:
-            print(f"disk_reclaim: {HAND_MADE_SEARCH['unchecked']} old build folder(s) stay "
-                  f"unchecked: the search for hand-made files used its {HAND_MADE_BUDGET_S:.0f} s.")
+            print("disk_reclaim: stopped early: the search for hand-made files used its "
+                  f"{HAND_MADE_BUDGET_S:.0f} s.")
         if active is None:
             print("disk_reclaim: process scan unavailable, so nothing was "
                   "eligible for deletion this pass.", file=sys.stderr)
