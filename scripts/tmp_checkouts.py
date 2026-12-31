@@ -78,6 +78,7 @@ import pathlib
 import signal
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any, Callable
 
@@ -559,6 +560,10 @@ def scan(root: pathlib.Path, *, fix: bool, idle_hours: int,
                 # A clone's other branches and stash die with it, so the merged
                 # rule still needs every one of them pushed (and HEAD merged).
                 reason = unpushed_reason(checkout, kind, runner)
+            if not reason and merged is None:
+                head = merged_checkouts.head_of(checkout, runner)
+                reason = "git_error" if head is None else merged_checkouts.work_reason(
+                    checkout, kind, merged_checkouts.branch_of(checkout, runner), head, runner)
             if not reason and merged is not None:
                 verdict, detail = merged_checkouts.judge(checkout, kind, merged, runner)
                 if verdict == "keep":
@@ -624,8 +629,10 @@ def count_removed(report: dict[str, Any], checkout: pathlib.Path, size: int | No
                   merged: "merged_checkouts.Proof | None") -> None:
     report["removed"] += 1
     report["removed_bytes"] += size or 0
-    if len(report["removed_paths"]) < LIST_LIMIT:
-        report["removed_paths"].append(str(checkout))
+    # Every path, not a sample: this list is how a wrong removal is found.
+    report["removed_paths"].append(str(checkout))
+    print(f"tmp_checkouts: {'removed' if report['mode'] == 'fix' else 'would remove'} "
+          f"{checkout} ({(size or 0) / 1024 ** 3:.1f} GiB)", file=sys.stderr, flush=True)
     if merged is not None:
         merged.status["removed"] = merged.status.get("removed", 0) + 1
         merged.status["removed_bytes"] = merged.status.get("removed_bytes", 0) + (size or 0)
@@ -727,7 +734,9 @@ def combine(reports: list[dict[str, Any]], fix: bool, idle_hours: int) -> dict[s
     for key in SUMMED:
         out[key] = sum(int(r.get(key) or 0) for r in reports)
     for key in LISTED:
-        out[key] = [p for r in reports for p in (r.get(key) or [])][:LIST_LIMIT]
+        out[key] = [p for r in reports for p in (r.get(key) or [])]
+        if key != "removed_paths":
+            out[key] = out[key][:LIST_LIMIT]
     errors = []
     for report in reports:
         for reason, count in (report.get("kept") or {}).items():
