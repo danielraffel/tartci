@@ -2631,6 +2631,14 @@ to that host's lanes in `profiles/<host>-macos-fleet.toml`, render and reload
 the lanes, then watch `runner_stopped` events in each lane's `events.jsonl`.
 Rollback is removing the key.
 
+**The limit itself** is two hours. The lane key `job_timeout_seconds` (1800
+through 10800) changes it for one lane; keep it above the longest usual run of
+the lane's jobs and below the workflow's own `timeout-minutes`. At three
+quarters of the limit the lane writes `job_warn`, and the watchdog tells the
+lead which job it is and when it will be stopped
+(`scripts/job_limit_alarm.py`). It sends a second message when the limit ends a
+job, because GitHub shows that job as a lost runner.
+
 **Recovery after `stop-runner`.** tartci never re-runs anything. GitHub fails
 the orphaned job once it stops hearing from the runner, with a check-run
 annotation like "The self-hosted runner: ... lost communication with the
