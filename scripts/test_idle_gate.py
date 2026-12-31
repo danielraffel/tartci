@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -221,13 +222,16 @@ esac
 
     def _release_demand(self, host: str, pulp_class: str, vellum_class: str,
                         with_release_labels: bool = True) -> str:
-        """The last-slot answer with this host's real rendered lane settings."""
+        """The last-slot answer with this host's lane settings plus a release class."""
         import plistlib
         import sys
         sys.path.insert(0, str(SCRIPT.parents[2] / "scripts"))
         import macos_fleet_lanes as fleet
-        rendered = fleet.rendered_plists(fleet.load(
-            SCRIPT.parents[2] / "profiles" / f"{host}-macos-fleet.toml"))
+        source = SCRIPT.parents[2] / "profiles" / f"{host}-macos-fleet.toml"
+        with tempfile.TemporaryDirectory() as td:
+            profile = Path(td) / source.name
+            profile.write_text(testing_support.with_release_class(source.read_text()))
+            rendered = fleet.rendered_plists(fleet.load(profile))
         lane = next(plistlib.loads(body)["EnvironmentVariables"]
                     for name, body in rendered.items() if f".{host}.vellum-gate" in name)
         env = {"TARTCI_RUNNER_REPO": "Generous-Corp/vellum",
@@ -245,7 +249,7 @@ esac
     def test_a_release_tag_yields_the_last_slot_to_a_merge_group_not_a_pr_head(self) -> None:
         for host in ("m5", "m5studio"):
             with self.subTest(host=host):
-                release = "vellum-build-macos-release"
+                release = testing_support.RELEASE_CLASS
                 self.assertEqual(self._release_demand(host, "pulp-build-pr-head", release), "0")
                 self.assertEqual(self._release_demand(host, "pulp-build-merge-group", release), "1")
                 # Controls: without the key the release yields to the PR head,

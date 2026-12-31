@@ -357,8 +357,8 @@ class MacosFleetLaneTests(unittest.TestCase):
             path = Path(td) / "m5studio.toml"
             for old, new in (
                     # Not a subset of labels: it could widen the yield.
-                    ('  "pulp-build-vm",\n], release_labels',
-                     '  "pulp-build-vm",\n  "pulp-other",\n], release_labels'),
+                    ('  "pulp-build-vm",\n] }',
+                     '  "pulp-build-vm",\n  "pulp-other",\n] }'),
                     # Missing a required base label.
                     (key, '], merge_group_labels = [\n  "macOS",\n  "ARM64",\n'),
                     # Duplicate labels.
@@ -372,12 +372,12 @@ class MacosFleetLaneTests(unittest.TestCase):
     def test_the_validator_checks_release_labels(self) -> None:
         key = '], release_labels = [\n  "self-hosted",\n  "macOS",\n  "ARM64",\n'
         for host in ("m5", "m5studio"):
-            body = HOST_CONFIGS[host].read_text()
+            body = testing_support.with_release_class(HOST_CONFIGS[host].read_text())
             self.assertEqual(body.count(key), 1)
             with tempfile.TemporaryDirectory() as td:
                 path = Path(td) / f"{host}.toml"
                 path.write_text(body)
-                fleet.load(path)  # control: the shipped list is accepted
+                fleet.load(path)  # control: the list is accepted
                 for new in ('], release_labels = [\n  "macOS",\n  "ARM64",\n',
                             key + '  "ARM64",\n',
                             key + '  "pulp-build-pr-head",\n'):
@@ -385,7 +385,7 @@ class MacosFleetLaneTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "release_labels must"):
                         fleet.load(path)
                 # No release tier: the list would never be used.
-                path.write_text(body.replace('"vellum-build-macos-release"',
+                path.write_text(body.replace(f'"{testing_support.RELEASE_CLASS}"',
                                              '"vellum-build-macos-tagged"'))
                 with self.assertRaisesRegex(ValueError, "release_labels must"):
                     fleet.load(path)
@@ -405,11 +405,11 @@ class MacosFleetLaneTests(unittest.TestCase):
         self.assertEqual(pr_first["vm_cores"], 7)
         self.assertEqual(
             [tier["label"] for tier in merge_first["tier"]],
-            ["vellum-build-macos-release", "vellum-sterile-consumer",
+            ["vellum-sterile-consumer",
              "vellum-build-macos-merge-group", "vellum-build-macos"])
         self.assertEqual(
             [tier["label"] for tier in pr_first["tier"]],
-            ["vellum-build-macos-release", "vellum-sterile-consumer",
+            ["vellum-sterile-consumer",
              "vellum-build-macos", "vellum-build-macos-merge-group"])
         # Apart from the id, the tier order, the retired slot-2 agent and the
         # discovery-budget settings (only vellum-gate carries them, see
@@ -450,14 +450,6 @@ class MacosFleetLaneTests(unittest.TestCase):
                     "ARM64",
                     "pulp-build",
                     "pulp-build-vm",
-                ],
-                "release_labels": [
-                    "self-hosted",
-                    "macOS",
-                    "ARM64",
-                    "pulp-build",
-                    "pulp-build-vm",
-                    "pulp-build-merge-group",
                 ],
             },
         )
@@ -4304,7 +4296,7 @@ replaces_launchd_labels=REPLACEMENT
                          ["pulp-build-merge-group", "pulp-build-pr-head"])
         self.assertEqual(
             [tier["label"] for tier in lanes["vellum-gate"]["tier"]],
-            ["vellum-build-macos-release", "vellum-sterile-consumer",
+            ["vellum-sterile-consumer",
              "vellum-build-macos-merge-group", "vellum-build-macos"],
         )
         self.assertEqual(lanes["spectr-gate"]["workflows"], ["Spectr M5 Product Acceptance", "Spectr Release"])
