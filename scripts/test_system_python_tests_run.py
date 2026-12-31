@@ -221,6 +221,10 @@ ALLOWED = {
      "ProfileModeTests"):
         "3.11-only: parses the shipped profiles/*.toml and renders them through "
         "macos_fleet_lanes",
+    ("test_keep_folders.py",
+     "BuildDirectories.test_a_kept_folder_keeps_its_build_directories_at_any_depth"):
+        ("3.11-only: parses keep_folders in the fleet profile with tomllib; "
+         "test_a_profile_without_a_toml_reader_stops_the_reclaim_pass covers refusal on 3.9"),
     ("test_host_off.py",
      "SurfaceTests.test_a_check_that_raises_is_a_problem_not_a_clean_bill"):
         LANES,

@@ -116,6 +116,8 @@ extra_worktree_roots = ["/Users/danielraffel/Code"]
 # and Chrome's code-sign clones (12 h idle, nothing open, no live process
 # naming it; 4 h while the boot volume is below its floor). scripts/scratch_dirs.py
 scratch_dirs = true
+# Working folders no reclaim tier may touch, at any age. scripts/keep_folders.py
+keep_folders = [".fleet-pass-*", "pulp-t3k-*"]
 # Regenerable build output (target, build, .build, node_modules) in agent lane
 # worktrees under these roots: removed oldest first once the volume is over 85%
 # used (all eligible at 92%), only when nothing in it changed for 3 days
