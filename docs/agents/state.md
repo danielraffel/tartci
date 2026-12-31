@@ -45,6 +45,7 @@ A git checkout of this repository is not what a host's supervisors run.
 | `state/host-quiet.json` | atomic quiet-window deadline and operator reason (`TARTCI_HOST_QUIET_FILE`); expired windows are removed on read |
 | `state/runner-breaker/breaker.json` | runner-unreachable breaker: `closed`, `open` or `probing`, the never-connected streak and evidence, the drain it made (`TARTCI_RUNNER_BREAKER_DIR`) |
 | `state/vm-dhcp/breaker.json` | VM DHCP breaker (`admission_blocked` while its verification probe is refused by VM admission) |
+| `state/leases/leases.lock`, `leases.lock.holder` | the lease store's flock and, while it is held, the holder's pid, command and start time (also `events.lock`) |
 | `state/reclaim/denial-reclaim.json`, `denial-reclaim.lock` | last lease-denial reclaim (its start time is the per-host cooldown) and its single-runner lock; each run also appends `reclaim_on_lease_denial` to `state/reclaim/events.jsonl` |
 | `runtime/` | runtime records when `TARTCI_RUNTIME_MEASURE=1` (`TARTCI_RUNTIME_STORE`) |
 

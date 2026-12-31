@@ -20,6 +20,7 @@ import external_only_policy
 import fair_share
 import host_profile
 import host_quiet
+import lease_lock
 import lease_cli
 from lease_disk import (
     disk_capacity,
@@ -453,12 +454,9 @@ def journal_lock(store_dir: pathlib.Path) -> Iterator[None]:
     if fcntl is None:
         yield
         return
-    with (store_dir / "events.lock").open("a+", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    timeout = lease_lock.lock_secs(lease_lock.READ_SECS)
+    with lease_lock.held(store_dir / "events.lock", timeout):
+        yield
 
 
 def default_store_dir() -> pathlib.Path:
@@ -555,16 +553,15 @@ def normalize_priority_class(priority_class: Any, priority: Any = None) -> str:
 
 
 @contextlib.contextmanager
-def locked_store(store_dir: pathlib.Path) -> Iterator[None]:
+def locked_store(store_dir: pathlib.Path, timeout: float | None = None) -> Iterator[None]:
+    """The store's one lock; raises lease_lock.LockTimeout past `timeout`."""
     store_dir.mkdir(parents=True, exist_ok=True)
     lock_path = store_dir / "leases.lock"
     if fcntl is not None:
-        with lock_path.open("a+", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        if timeout is None:
+            timeout = lease_lock.lock_secs(lease_lock.WRITE_SECS)
+        with lease_lock.held(lock_path, timeout):
+            yield
         return
 
     lock_dir = store_dir / "leases.lock.d"
@@ -1745,15 +1742,8 @@ def stamp_fair_share_yield(
             with locked_store(store_dir):
                 stamp_fair_share_yield_locked(store_dir, cfg, blocker)
             return
-        with (store_dir / "leases.lock").open("a+", encoding="utf-8") as lock_file:
-            try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return
-            try:
-                stamp_fair_share_yield_locked(store_dir, cfg, blocker)
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        with lease_lock.held(store_dir / "leases.lock", 0):
+            stamp_fair_share_yield_locked(store_dir, cfg, blocker)
     except Exception:  # noqa: BLE001 - lease_fit must still answer
         pass
 
@@ -2076,7 +2066,7 @@ def status_digest(args: argparse.Namespace | None = None) -> dict[str, Any]:
         args = parse_args(["status"])
     store_dir = pathlib.Path(args.store_dir).expanduser()
     cfg = capacity_config(args)
-    with locked_store(store_dir):
+    with locked_store(store_dir, lease_lock.lock_secs(lease_lock.READ_SECS)):
         records = load_records(store_dir)
         active, reaped, problems = reclaim(records, int(args.stale_secs), store_dir=store_dir)
         if len(active) != len(records):
@@ -2240,7 +2230,7 @@ def acquire(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         requested_disk_bytes = requested_disk_mb * 1024 * 1024
         disk_floor_bytes = disk_floor_mb * 1024 * 1024
 
-    with locked_store(store_dir):
+    with locked_store(store_dir, getattr(args, "lock_secs", None)):
         records = load_records(store_dir)
         active, reaped, problems = reclaim(records, int(args.stale_secs), store_dir=store_dir)
         quiet = host_quiet.read()
@@ -2705,7 +2695,7 @@ def attach_guardian(
     store_dir = pathlib.Path(args.store_dir).expanduser()
     if not identity["process_start_time"]:
         raise RuntimeError("cannot prove exact VM guardian process start identity")
-    with locked_store(store_dir):
+    with locked_store(store_dir, lease_lock.lock_secs(lease_lock.GUARDIAN_SECS)):
         records = load_records(store_dir)
         active, reaped, problems = reclaim(records, int(args.stale_secs), store_dir=store_dir)
         target = next((record for record in active if record.get("id") == args.id), None)
@@ -2740,7 +2730,7 @@ def attach_guardian_writer(
     if not writer["process_start_time"]:
         raise RuntimeError("cannot prove exact guarded writer process start identity")
     store_dir = pathlib.Path(args.store_dir).expanduser()
-    with locked_store(store_dir):
+    with locked_store(store_dir, lease_lock.lock_secs(lease_lock.GUARDIAN_SECS)):
         records = load_records(store_dir)
         target = next((record for record in records if record.get("id") == args.id), None)
         if target is None or not guardian_identity_matches(target, guardian):
@@ -2766,7 +2756,7 @@ def finish_guard_run(
 ) -> None:
     """Return ownership to a live supervisor, or remove the completed lease."""
     store_dir = pathlib.Path(args.store_dir).expanduser()
-    with locked_store(store_dir):
+    with locked_store(store_dir, lease_lock.lock_secs(lease_lock.GUARDIAN_SECS)):
         records = load_records(store_dir)
         target = next((record for record in records if record.get("id") == args.id), None)
         if target is None:
@@ -3112,7 +3102,7 @@ def heartbeat(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     store_dir = pathlib.Path(args.store_dir).expanduser()
     cfg = capacity_config(args)
     now = iso(utcnow())
-    with locked_store(store_dir):
+    with locked_store(store_dir, lease_lock.lock_secs(lease_lock.READ_SECS)):
         records = load_records(store_dir)
         active, reaped, problems = reclaim(records, int(args.stale_secs), store_dir=store_dir)
         updated = False
@@ -3251,6 +3241,10 @@ def journal_acquire_outcome(
         pass
 
 
+def lock_refusal(exc: Exception) -> dict[str, Any]:
+    return {"ok": False, "reason": "lease_lock_timeout", "message": str(exc), "error": str(exc)}
+
+
 def acquire_with_wait(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     """`acquire`, retried locally until it is granted or --wait-secs elapses.
 
@@ -3264,7 +3258,15 @@ def acquire_with_wait(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     attempts = 0
     while True:
         attempts += 1
-        result, rc = acquire(args)
+        # The lock wait comes out of --wait-secs, with a floor so that an
+        # acquire without one still rides out ordinary contention.
+        args.lock_secs = max(
+            deadline - time.monotonic(), lease_lock.lock_secs(lease_lock.READ_SECS)
+        )
+        try:
+            result, rc = acquire(args)
+        except lease_lock.LockTimeout as exc:
+            result, rc = lock_refusal(exc), 75
         if rc != 75 or time.monotonic() + WAIT_POLL_SECS > deadline:
             journal_acquire_outcome(args, result, rc, started=started, attempts=attempts)
             if attempts > 1:
@@ -3360,7 +3362,7 @@ def lease_stats(args: argparse.Namespace) -> dict[str, Any]:
     # Same live-record view as status: a provably dead owner's lease is not
     # capacity in use. Read only: nothing is written or journaled here.
     cfg = capacity_config(args)
-    with locked_store(store_dir):
+    with locked_store(store_dir, lease_lock.lock_secs(lease_lock.READ_SECS)):
         active, _, _ = reclaim(load_records(store_dir), int(args.stale_secs))
     capacity = usage(active, cfg)
     return {"since_secs": since_secs, "events": len(rows), "groups": table, "capacity": capacity}
@@ -3409,10 +3411,12 @@ def main(argv: list[str] | None = None) -> int:
             return guard_run(args)
         else:
             raise ValueError(f"unknown command {args.command}")
+    except lease_lock.LockTimeout as exc:
+        result, rc = lock_refusal(exc), 75
     except Exception as exc:  # noqa: BLE001
         result = {"ok": False, "error": str(exc)}
         rc = 2
-    if result.get("reason") in (external_only_policy.REASON,
+    if result.get("reason") in ("lease_lock_timeout", external_only_policy.REASON,
                                  external_only_policy.REASON_UNREADABLE):
         print(result["message"], file=sys.stderr)
     if args.command == "release" and rc != 0:

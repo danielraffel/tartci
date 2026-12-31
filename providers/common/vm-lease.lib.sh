@@ -626,7 +626,10 @@ tartci_start_vm_lease_heartbeat(){
   (
     while :; do
       sleep "$TARTCI_VM_LEASE_HEARTBEAT_SECS"
-      python3 "$TARTCI_ROOT/scripts/leases.py" heartbeat --id "$lease_id" --json >/dev/null 2>&1 || exit 0
+      rc=0
+      python3 "$TARTCI_ROOT/scripts/leases.py" heartbeat --id "$lease_id" --json >/dev/null 2>&1 || rc=$?
+      # 75: the store lock stayed busy. The lease is still ours; beat again.
+      [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ] || exit 0
     done
   ) &
   TARTCI_ACTIVE_VM_LEASE_HEARTBEAT_PID="$!"

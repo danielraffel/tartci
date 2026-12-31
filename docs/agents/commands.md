@@ -79,6 +79,11 @@ would do; **write** changes host state.
 | `tartci fleet-macos self-update --apply` | updates this host to main's tartci: drain, wait, off, install, on, verify; restores on failure | another host is draining, updating or unreadable (defers) |
 | `tartci gate-slot2 install [--apply]` | installs a second managed gate lane; without `--apply` it is a dry run; `pool on` activates it | pool admission is open, or its agent is loaded (exit 3) |
 
+A lease command that cannot get the store lock exits 75 with reason
+`lease_lock_timeout` and names the holder. The limit is 10 s for `status` and
+`heartbeat`, 30 s for writes and `--wait-secs` for `acquire` (10 s at least).
+The lock is never broken: if the holder is stopped, resume it (`kill -CONT`).
+
 ## Guard
 
 | command | effect |
