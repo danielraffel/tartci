@@ -10,16 +10,27 @@ not slow either, so the gap is the host. Each merge-group batch m1 took held the
 queue about 13 minutes longer, and a replay of the same arrivals without m1
 left median and p90 total time unchanged with merge-group p90 slightly better.
 M1 is now overflow-only: both slots serve PR-head work only once it has queued
-600 s (no `fallback_preferred_hosts`), plus release classes, and its spare
+2700 s while its build cache is cold, plus release classes. Its spare
 capacity goes to non-latency-critical work.
 
-An event-class-v2 lane may serve fewer classes only by naming the classes it keeps with `v2_gate_classes`. M1 declares PR-head only:
+m5 also serves PR-head jobs on both Pulp gate slots. m3 and m5studio
+serve Pulp merge groups. Queue-age limits apply to the entire lane, so adding
+one on m5 would delay PR-head jobs too.
+
+An event-class-v2 lane may serve fewer classes only by naming the classes it
+keeps with `v2_gate_classes`. Both m1 and m5 declare PR-head as their sole
+Pulp gate class:
 
 ```toml
 v2_gate_classes = ["pulp-build-pr-head"]
 ```
 
-The list must be a non-empty subset of those two classes, and the lane's leading tiers must match it exactly. Dropping a tier without the key, or keeping a tier the key omits, fails validation. M1's published supply therefore carries no merge-group registration. Rollback is to restore both classes, the merge-group tier and slot orders, and regenerate the published labels.
+The list must be a non-empty subset of those two classes, and the lane's
+leading tiers must match it exactly. Dropping a tier without the key, or
+keeping a tier the key omits, fails validation. Neither host advertises the
+Pulp merge-group class. To restore it, declare both classes, restore the
+merge-group tier and any explicit slot orders, and regenerate the published
+labels.
 
 V2 partitions Pulp's required macOS JIT capacity at GitHub's assignment
 boundary. A runner advertises the shared platform/base labels plus exactly one
@@ -418,10 +429,8 @@ configured order, so `fleet/advertised-labels.json` does not move. The startup
 `LOOP` line prints `tier_order=` so the effective order is visible in the slot
 log.
 
-The m1 profile is an explicit exception: it declares only
-`pulp-build-pr-head` for its two dedicated slots and does not advertise
-merge-group. This keeps the slower 3-core m1 guest out of merge batches while
-the merge-capable m3, m5 and m5studio slots protect merge-group demand.
+The m1 and m5 profiles declare `pulp-build-pr-head` as their sole Pulp gate
+class. Only m3 and m5studio advertise the merge-group gate class.
 
 ### Vellum's PR-first slot on m3 is a separate lane
 
@@ -495,18 +504,18 @@ values apply only to registrations carrying the gate base label
 `pulp-build-vm`; the legacy `pulp-release` lane (`pulp-build-vm-release`) keeps
 `gate`/`vm`.
 
-Every host's `pulp-gate` lane declares the classes, and each host has one
-release-first slot that puts both release classes before the gate classes:
+m1, m3 and m5studio declare both release classes in `pulp-gate`. Each has one
+release-first slot that puts both release classes before the gate classes.
+m3's slot 1 uses this order:
 
 ```toml
-assignment_slot_tier_order = { 2 = ["pulp-release-tagged", "pulp-release-pr-gate", "pulp-build-merge-group", "pulp-build-pr-head"] }
+assignment_slot_tier_order = { 1 = ["pulp-release-tagged", "pulp-release-pr-gate", "pulp-build-merge-group", "pulp-build-pr-head"] }
 ```
 
-That is m5's slot 2 and m1's slot 2; on m3 and m5studio it is slot 1. On m1,
-m3 and m5 the other slot orders both gate classes ahead of both release
-classes. On m5studio, the release-first canary ("Slot priority", "Release
-first"), the other slot also consults `pulp-release-tagged` first and then
-keeps merge-group ahead of PR-head and the release PR gate last.
+m1 gives release classes priority on slot 2. The other slot on m1 and m3
+orders the configured gate classes ahead of the release classes. Both
+m5studio slots put tagged releases first. Slot 2 then serves merge-group,
+PR-head, and release PR gates in that order.
 
 The pre-mint check admits a class only while every class the slot prefers
 over it is empty. On 2026-09-26 the release PR gate was ordered last on both
@@ -1056,14 +1065,14 @@ is made when the knob is off or when there is no young demand.
 
 ### Enabling it (m1 `pulp-gate`, preferring m3 only)
 
-m1's `pulp-gate` lane no longer sets the key (2026-10-16): as an overflow-only
-host it takes only work queued 600 s or more. Before that it set
+m1's `pulp-gate` lane stopped setting the key on 2026-10-16 and relied on a
+queue-age floor alone. Before that it set
 `fallback_preferred_hosts = ["studio"]`. m5 was left
 out on purpose: its `pool supply` report counts lease fit, not host load, so a
 starved m5 still reports free slots, and deferring to it keeps young work on the
-starved host. m5 is also unreachable over SSH at times while its runners still
-serve, and an unreadable peer turns every decision into a hold. Add `"m5"` back
-once m5 is reachable and healthy.
+starved host. m5 was also sometimes unreachable over SSH while its runners
+still served.
+An unreadable peer turns every decision into a hold.
 
 The general recipe follows.
 
@@ -1072,24 +1081,24 @@ Prerequisites, checked from the fallback host as the lane's user:
 ```bash
 # every preferred host runs a tartci generation with `pool supply`
 ssh -o BatchMode=yes m3 'cd ~ && ~/.local/bin/tartci pool supply --repo Generous-Corp/pulp --class pulp-build-merge-group --json'
-ssh -o BatchMode=yes m5 'cd ~ && ~/.local/bin/tartci pool supply --repo Generous-Corp/pulp --class pulp-build-merge-group --json'
+ssh -o BatchMode=yes m5s 'cd ~ && ~/.local/bin/tartci pool supply --repo Generous-Corp/pulp --class pulp-build-merge-group --json'
 ```
 
 Both must print a `tartci.gate-supply/v1` report with `"verdict": "ok"`.
 
-The exact profile lines, added to m1's `pulp-gate` lane in
-`profiles/m1-macos-fleet.toml` (the lane keeps `min_queued_age_seconds = 600`,
-which becomes the upper bound):
+For a fallback lane that serves these classes, set the preferred hosts and
+the queue age after which the lane can claim independently:
 
 ```toml
-fallback_preferred_hosts = ["studio", "m5"]
+min_queued_age_seconds = 600
+fallback_preferred_hosts = ["studio", "m5studio"]
 # optional; how old a peer report may be before it counts as unknown (30-300, default 60)
 fallback_peer_max_age_seconds = 60
 ```
 
 Host ids resolve to SSH targets from the peers' own profiles (`host.ssh`: m3 is
 `studio` reached as `m3`), else the `tartci-<host_id>` convention; the rendered
-LaunchAgent carries `TARTCI_FALLBACK_PEERS=studio=m3,m5=m5`. Validation refuses
+LaunchAgent carries `TARTCI_FALLBACK_PEERS=studio=m3,m5studio=m5s`. Validation refuses
 the key outside `event-class-v2`, with `min_queued_age_seconds = 0`, or naming
 the lane's own host. Render and reload through the normal `tartci fleet-macos`
 path at an idle boundary (a host self-update does this).

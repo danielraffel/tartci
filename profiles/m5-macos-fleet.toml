@@ -180,8 +180,8 @@ assignment_omit_labels = ["pulp-gate-fast"]
 assignment_scan_timeout_seconds = 180
 assignment_scan_max_workers = 4
 # Work-conserving idle retarget (trial, after m1 and m3): a runner unassigned
-# for 120 s re-observes both classes and is discarded only when its own class
-# has no queued job and the other class has admissible demand. Rollback is
+# for 120 s is discarded only when its class has no queued job and another
+# configured tier has admissible demand. Rollback is
 # removing this key. See docs/assignment-v2-rollout.md.
 assignment_idle_retarget_seconds = 120
 supervisors = 2
@@ -206,13 +206,8 @@ guest_heartbeat_stale_seconds = 600
 # each GitHub call several times slower while it holds the lock, starving
 # every other lane on the host. The validator refuses both values.
 process_type = "Standard"
-# m5 serves Pulp PR-head and merge-group jobs. It serves no release class: the
-# release tiers and the pulp-release lane stay on m1, m3 and m5studio.
-
-[[lane.tier]]
-label = "pulp-build-merge-group"
-workflow = "Build and Test"
-runner_group_id = 1
+# Keep the slower m5 gate slots out of the ordered Pulp merge queue.
+v2_gate_classes = ["pulp-build-pr-head"]
 
 [[lane.tier]]
 label = "pulp-build-pr-head"

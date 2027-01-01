@@ -60,18 +60,10 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(lane["min_queued_age_seconds"], 2700)
         self.assertNotIn("fallback_preferred_hosts", lane)
 
-    def test_the_other_gate_hosts_still_serve_merge_group(self) -> None:
-        # Control, same instrument: every other host's lane still carries it.
+    def test_m3_and_m5studio_still_serve_merge_group(self) -> None:
         for host in ("studio", "m5studio"):
             self.assertEqual(tier_labels(host)[:2], [MERGE_GROUP, PR_HEAD], host)
             self.assertNotIn("v2_gate_classes", pulp_gate(host), host)
-
-    def test_m5_serves_merge_group_and_pr_head(self) -> None:
-        # m5 serves both gate classes and no release class. Control: m1 still
-        # opts out, on the same instrument.
-        self.assertEqual(tier_labels("m5")[:2], [MERGE_GROUP, PR_HEAD])
-        self.assertNotIn("v2_gate_classes", pulp_gate("m5"))
-        self.assertEqual(pulp_gate("m1")["v2_gate_classes"], [PR_HEAD])
 
     def test_no_rendered_m1_gate_plist_names_merge_group(self) -> None:
         data = fleet.load(ROOT / "profiles" / PROFILES["m1"])
@@ -90,8 +82,8 @@ class PublishedSupplyTests(unittest.TestCase):
         return {row["host_id"] for row in value["registrations"]
                 if row.get("class_label") == MERGE_GROUP}
 
-    def test_the_published_supply_drops_m1_and_keeps_the_rest(self) -> None:
-        self.assertEqual(self.published(), {"studio", "m5", "m5studio"})
+    def test_only_m3_and_m5studio_advertise_pulp_merge_group(self) -> None:
+        self.assertEqual(self.published(), {"studio", "m5studio"})
 
 
 class ValidatorTests(unittest.TestCase):

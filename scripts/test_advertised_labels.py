@@ -141,13 +141,12 @@ class RegistrationRuleTests(unittest.TestCase):
                          ["self-hosted", "macOS", "ARM64", "pulp-build-vm",
                           "pulp-build-merge-group"])
 
-    def test_m5_registers_no_release_lane(self) -> None:
-        # m5 serves the gate classes only: no release lane and no release class.
+    def test_m5_registers_only_pr_head_for_pulp(self) -> None:
         snapshot = fleet.advertised_labels_snapshot([M5], None)
         self.assertEqual(_rows(snapshot, "pulp-release"), [])
         classes = {row["class_label"] for row in snapshot["registrations"]
                    if row["lane"] == "pulp-gate"}
-        self.assertEqual(classes, {"pulp-build-merge-group", "pulp-build-pr-head"})
+        self.assertEqual(classes, {"pulp-build-pr-head"})
 
     def test_non_tier_lane_mints_for_lane_workflows(self) -> None:
         rows = _rows(fleet.advertised_labels_snapshot([M3], None), "forge-gate")
