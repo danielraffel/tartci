@@ -3074,6 +3074,12 @@ until they are cancelled.
 fleet`), and check GitHub's job history against it with
 `scripts/supply_observed.py --repo OWNER/REPO`.
 
+For Pulp's `Build and Test` macOS gate, m3 and m5studio advertise
+`pulp-build-merge-group`. Both m5 gate slots advertise `pulp-build-pr-head`
+only. Check the installed profile with `tartci fleet-macos verify-supply`
+after an update. Use the self-update procedure below to change the profile
+after in-flight jobs finish.
+
 ### Keeping a host on main's tartci (`tartci fleet-macos self-update`)
 
 `tartci fleet-macos self-update [--plan|--apply] [--target REF]` is the
